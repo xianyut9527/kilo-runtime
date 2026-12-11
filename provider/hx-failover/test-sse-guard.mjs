@@ -8,7 +8,9 @@
 //   - 正常流字节保真（复杂帧+CRLF+注释行）完整消费；
 //   - 守卫 × reasoningGate relay 泵组合（gate 替换流也流经守卫）；
 //   - failover-events 落 sse_error_frame（code/type 分类，无 message 原文）；
-//   - sseGuard:false 显式关闭 → 回到「SDK 忽略 error 帧」的透传基线（问题存在性锁定）。
+//   - sseGuard:false / {enabled:false} 显式关闭 → 回到「SDK 忽略 error 帧」的透传基线（问题存在性锁定）；
+//   - content-type charset 变体仍激活；无换行超限残段 fail-closed；大 chunk 多短行不误杀；
+//   - "error" : 空白锚形态；CR-only 行终止；event: error 事件；BOM 首行；UTF-8 跨 chunk；中途 cancel 竞态；非流式 JSON 契约。
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtemp, readFile } from "node:fs/promises";
@@ -29,7 +31,7 @@ function streamOf(chunks) {
   let i = 0;
   return new ReadableStream({
     pull(controller) {
-      if (i < chunks.length) controller.enqueue(enc.encode(chunks[i++]));
+      if (i < chunks.length) controller.enqueue(typeof chunks[i] === "string" ? enc.encode(chunks[i++]) : chunks[i++]);
       else controller.close();
     },
   });
@@ -58,8 +60,12 @@ async function consumeExpectError(stream) {
 }
 const retryable = (err) =>
   err?.isRetryable === true ||
-  /SSE 流(内|尾)错误帧/.test(String(err?.message ?? "")) ||
+  /SSE 流(内|尾)错误帧|event/.test(String(err?.message ?? "")) ||
   /Failed to process successful response/i.test(String(err?.message ?? ""));
+async function eventCount() {
+  const raw = await readFile(join(dataDir, "kilo", "failover-events.jsonl"), "utf8").catch(() => "");
+  return raw.split(/\r?\n/).filter(Boolean).length;
+}
 
 async function makeStream(fetchFn, extra = {}) {
   const provider = createHxFailover({
@@ -168,6 +174,133 @@ async function makeStream(fetchFn, extra = {}) {
     sseResponse(contentFrame("半截正文") + errorFrame(429) + finishFrame + doneFrame), { sseGuard: false });
   const text = await consume(stream).catch(() => null);
   check("guard-disabled-baseline  :", text !== null && text.includes("半截正文"));
+}
+
+// ── 10b. sseGuard:{enabled:false} 对象形态关闭 → 与 false 同语义 ──────────
+{
+  const stream = await makeStream(async () =>
+    sseResponse(contentFrame("半截正文") + errorFrame(429) + finishFrame + doneFrame), { sseGuard: { enabled: false } });
+  const text = await consume(stream).catch(() => null);
+  check("guard-object-disabled     :", text !== null && text.includes("半截正文"));
+}
+
+// ── 10c. content-type 带参数（charset）仍激活守卫 ─────────────────────────
+{
+  const stream = await makeStream(async () =>
+    new Response(streamOf([contentFrame("x") + errorFrame(429) + doneFrame]), {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    }));
+  const { ok, err } = await consumeExpectError(stream);
+  check("charset-variant-guarded  :", !ok && retryable(err));
+}
+
+// ── 11. 无换行超限残段 → fail-closed（静默停检=检测绕过面，终审必修）──────
+{
+  const giant = "data: " + "a".repeat((1 << 20) + 4096); // 无换行，可藏 error 帧
+  const stream = await makeStream(async () =>
+    sseResponse(streamOf([contentFrame("x"), giant + "\n\n", doneFrame])));
+  const { ok, err } = await consumeExpectError(stream);
+  check("line-limit-fail-closed  :", !ok && retryable(err));
+}
+
+// ── 11b. 大 chunk 多短行（总量 >1MB）不得误杀（限长只针对无换行残段）──────
+{
+  const many = Array.from({ length: 4000 }, (_, i) =>
+    `data: ${JSON.stringify({ choices: [{ delta: { content: `分段${i}号` } }] })}\n\n`).join("");
+  const stream = await makeStream(async () => sseResponse(streamOf([many, finishFrame, doneFrame])));
+  const text = await consume(stream).catch(() => null);
+  check("big-multiline-chunk-ok  :", text !== null && text.includes("分段0号") && text.includes("分段3999号"));
+}
+
+// ── 12. 锚点空白形态 "error" : 冒号前带空格（\s* 锚锁定）──────────────────
+{
+  const frame = 'data: {"error" : {"code": 429, "type": "rate_limit_error"}}\n\n';
+  const stream = await makeStream(async () =>
+    sseResponse(contentFrame("x") + frame + doneFrame));
+  const { ok, err } = await consumeExpectError(stream);
+  check("anchor-whitespace-form  :", !ok && retryable(err));
+}
+
+// ── 13. CR-only 行终止（SSE 规范允许，不得退化为 EOF 兜底）────────────────
+{
+  const f = (o) => `data: ${JSON.stringify(o)}\r\r`;
+  const stream = await makeStream(async () =>
+    sseResponse(f({ choices: [{ delta: { content: "x" } }] }) + f({ error: { code: 429 } }) + "data: [DONE]\r\r"));
+  const { ok, err } = await consumeExpectError(stream);
+  check("cr-only-terminators     :", !ok && retryable(err));
+}
+
+// ── 14. UTF-8 多字节序列跨 chunk：检测解码正确 + 转发字节保真 ─────────────
+{
+  const frame = `data: ${JSON.stringify({ choices: [{ delta: { content: "🚀ok" } }] })}\n\n`;
+  const bytes = enc.encode(frame);
+  const cut = bytes.indexOf(0xf0) + 2; // 切在 4 字节 emoji 序列中间
+  const parts = [bytes.slice(0, cut), bytes.slice(cut)];
+  {
+    const stream = await makeStream(async () => sseResponse(streamOf([...parts, finishFrame, doneFrame])));
+    const text = await consume(stream).catch(() => null);
+    check("utf8-split-fidelity     :", text !== null && text.includes("🚀ok"));
+  }
+  {
+    const stream = await makeStream(async () => sseResponse(streamOf([...parts, errorFrame(429), doneFrame])));
+    const { ok, err } = await consumeExpectError(stream);
+    check("utf8-split-error-kept   :", !ok && retryable(err));
+  }
+}
+
+// ── 15. 非流式 200+JSON error → SDK 抛可重试错（无假成功，契约锁定防升级漂移）──
+{
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+    fetch: async () => new Response(JSON.stringify({ error: { code: 429, message: "rate limited" } }), {
+      status: 200, headers: { "content-type": "application/json" },
+    }),
+    failover: { chain: { models: [] } },
+  });
+  let threw = null;
+  try {
+    await provider.languageModel("kimi-k2.6").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }] });
+  } catch (err) { threw = err; }
+  check("json-error-throws-retryable :", threw !== null && (threw.isRetryable === true || /JSON/i.test(String(threw.message ?? ""))));
+}
+
+// ── 13b. event: error 事件（无顶层 error 键的 data）→ 命中 ────────────────
+{
+  const body = contentFrame("x") + "event: error\n" + `data: ${JSON.stringify({ message: "upstream failed" })}\n\n` + doneFrame;
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("event-error-line         :", !ok && retryable(err));
+}
+
+// ── 13c. BOM 开头的 data 行（trim 去 FEFF）仍命中 ─────────────────────────
+{
+  const body = contentFrame("x") + "\uFEFF" + errorFrame(429) + doneFrame;
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("bom-leading-frame        :", !ok && retryable(err));
+}
+
+// ── 13d. 中途 cancel 不崩溃、不误报（cancel 竞态回归）────────────────────
+{
+  await new Promise((r) => setTimeout(r, 200)); // 等此前用例的事件写队列落盘
+  const before = await eventCount();
+  const stream = await makeStream(async () => {
+    let i = 0;
+    return sseResponse(new ReadableStream({
+      pull(controller) {
+        if (i++ === 0) controller.enqueue(enc.encode(contentFrame("a") + contentFrame("b")));
+        else controller.close();
+      },
+    }));
+  });
+  // 消费一个 part 后取消
+  const reader = stream.getReader();
+  await reader.read();
+  await reader.cancel().catch(() => {});
+  await new Promise((r) => setTimeout(r, 150));
+  const after = await eventCount();
+  check("cancel-midstream-safe    :", after === before);
 }
 
 // ── 汇总 ────────────────────────────────────────────────────────────────

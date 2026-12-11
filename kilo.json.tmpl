@@ -407,6 +407,8 @@
         "reasoningGate": true,
         // 压缩请求强制 reasoning_effort=low。
         "compactionEffort": "low",
+        // SSE 守卫（缺省开）：200 流内 error 帧显式失败交会话级重试；false 关闭。
+        "sseGuard": true,
         // models 是当前模型之后的备用后缀；运行时会把当前模型置于链首再去重。
         // 末位固定实测快且视觉可用的模型：glm-5.3-flash 实测很慢，已撤出全部路由引用。
         "failover": {

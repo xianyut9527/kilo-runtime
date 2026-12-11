@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=d2a6257b84c4271b1e61187829a74da28f3baaf59b78f16f7c8a3512a4fb354e
+// kilo-build: src-sha256=986becf01463d99535cc4f7565a54ab65620005debd98ef2387f8def548e0fe3
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)
@@ -28536,6 +28536,7 @@ function withQueuedAckGuard(baseFetch) {
   };
 }
 var GUARD_LINE_LIMIT = 1 << 20;
+var LINE_BREAK = /\r\n|\r|\n/g;
 var GUARD_ERROR_ANCHOR = /"error"\s*:/;
 function guardErrorOf(payload) {
   if (!GUARD_ERROR_ANCHOR.test(payload)) return null;
@@ -28557,12 +28558,26 @@ function sseGuardStream(body, meta3) {
   const reader = body.getReader();
   const dec = new TextDecoder();
   let lineBuf = "";
-  let stopScan = false;
   let finished = false;
   const release = () => {
     finished = true;
     Promise.resolve(reader.cancel?.()).catch(() => {
     });
+  };
+  const failClosedLimit = (controller) => {
+    release();
+    logFailover({ action: "sse_guard_line_limit", via: "guard", ...meta3 }).catch(() => {
+    });
+    const e = new APICallError({
+      message: `SSE \u5B88\u536B\uFF1A\u5355\u884C\u8D85 ${GUARD_LINE_LIMIT} \u5B57\u7B26\uFF08\u7578\u5F62\u6D41\uFF09\uFF0Cfail-closed \u7EC8\u6B62`,
+      url: meta3?.url,
+      statusCode: 200,
+      isRetryable: true
+    });
+    try {
+      controller.error(e);
+    } catch {
+    }
   };
   return new ReadableStream({
     async pull(controller) {
@@ -28571,6 +28586,7 @@ function sseGuardStream(body, meta3) {
       try {
         r = await reader.read();
       } catch (err) {
+        if (finished) return;
         finished = true;
         try {
           controller.error(err);
@@ -28578,8 +28594,10 @@ function sseGuardStream(body, meta3) {
         }
         return;
       }
+      if (finished) return;
       if (r.done) {
-        const hit = stopScan ? null : guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
+        lineBuf += dec.decode();
+        const hit = guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
         finished = true;
         if (hit) {
           logFailover({ action: "sse_error_frame", via: "guard_eof", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
@@ -28602,24 +28620,20 @@ function sseGuardStream(body, meta3) {
         }
         return;
       }
-      if (!stopScan) {
-        lineBuf += dec.decode(r.value, { stream: true });
-        if (lineBuf.length > GUARD_LINE_LIMIT) {
-          lineBuf = "";
-          stopScan = true;
-        }
-        let nl;
-        while (!stopScan && (nl = lineBuf.indexOf("\n")) >= 0) {
-          const line = lineBuf.slice(0, nl).trim();
-          lineBuf = lineBuf.slice(nl + 1);
-          if (!line.startsWith("data:")) continue;
-          const hit = guardErrorOf(line.slice(5).trim());
-          if (hit) {
+      lineBuf += dec.decode(r.value, { stream: true });
+      LINE_BREAK.lastIndex = 0;
+      let start = 0, m;
+      while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
+        const line = lineBuf.substring(start, m.index).trim();
+        start = m.index + m[0].length;
+        if (line.length > GUARD_LINE_LIMIT) return failClosedLimit(controller);
+        if (line.startsWith("event:")) {
+          if (line.slice(6).trim() === "error") {
             release();
-            logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
+            logFailover({ action: "sse_error_frame", via: "guard_event", type: "event:error", ...meta3 }).catch(() => {
             });
             const e = new APICallError({
-              message: `SSE \u6D41\u5185\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
+              message: "SSE \u6D41\u5185 error \u4E8B\u4EF6\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8",
               url: meta3?.url,
               statusCode: 200,
               isRetryable: true
@@ -28630,8 +28644,29 @@ function sseGuardStream(body, meta3) {
             }
             return;
           }
+          continue;
+        }
+        if (!line.startsWith("data:")) continue;
+        const hit = guardErrorOf(line.slice(5).trim());
+        if (hit) {
+          release();
+          logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
+          });
+          const e = new APICallError({
+            message: `SSE \u6D41\u5185\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
+            url: meta3?.url,
+            statusCode: 200,
+            isRetryable: true
+          });
+          try {
+            controller.error(e);
+          } catch {
+          }
+          return;
         }
       }
+      if (start > 0) lineBuf = lineBuf.substring(start);
+      if (lineBuf.length > GUARD_LINE_LIMIT) return failClosedLimit(controller);
       try {
         controller.enqueue(r.value);
       } catch {
@@ -28661,7 +28696,9 @@ function withSseGuard(baseFetch, enabled) {
         headers.delete("content-length");
       } catch {
       }
-      return new Response(sseGuardStream(res.body, { url: typeof input2 === "string" ? input2 : void 0 }), {
+      const rawUrl = typeof input2 === "string" ? input2 : void 0;
+      const url2 = rawUrl && rawUrl.includes("?") ? rawUrl.slice(0, rawUrl.indexOf("?")) : rawUrl;
+      return new Response(sseGuardStream(res.body, { url: url2 }), {
         status: res.status,
         statusText: res.statusText,
         headers
@@ -29696,7 +29733,7 @@ function createHxFailover(options) {
   if (reasoningEcho) fetchFn = withReasoningEcho(fetchFn);
   if (gateCfg !== null) fetchFn = withReasoningGate(fetchFn, gateCfg);
   if (compactionEffort) fetchFn = withCompactionEffort(fetchFn, compactionEffort);
-  fetchFn = withSseGuard(fetchFn, options?.sseGuard !== false);
+  fetchFn = withSseGuard(fetchFn, options?.sseGuard !== false && options?.sseGuard?.enabled !== false);
   const sdkOptions = {
     ...rest,
     name: name15,

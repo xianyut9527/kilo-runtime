@@ -222,7 +222,8 @@ function withQueuedAckGuard(baseFetch) {
 // bodyTimeout 作用于 socket 层、chunkTimeout 看门狗在 part 层且 SDK 忽略
 // 注释行不产 part）——无真实防护对象；防隧道掐上游连接需 TCP keepalive/
 // 端点轮换（arch.multi_endpoint_rotation_design 独立改造）。
-const GUARD_LINE_LIMIT = 1 << 20; // 行缓冲封顶：上游不发换行时防无界增长（超限停检保透传，对齐裁决必修项）
+const GUARD_LINE_LIMIT = 1 << 20; // 单行封顶（完整行与无换行残段同限，JS 字符串口径）：超限=畸形流 fail-closed（静默停检=检测绕过面）
+const LINE_BREAK = /\r\n|\r|\n/g; // SSE 规范三种行终止（CR-only 流不得退化为 EOF 兜底；同步循环内独占，无重入）
 const GUARD_ERROR_ANCHOR = /"error"\s*:/;
 
 function guardErrorOf(payload) {
@@ -249,21 +250,32 @@ function sseGuardStream(body, meta) {
   const reader = body.getReader();
   const dec = new TextDecoder();
   let lineBuf = "";
-  let stopScan = false; // 行缓冲超限后停检（保透传，畸形流不再判定）
   let finished = false;
   const release = () => {
     finished = true;
     Promise.resolve(reader.cancel?.()).catch(() => { /* 取消幂等：流可能已结束 */ });
+  };
+  // 单行（完整行或残段）超限 fail-closed：畸形流可藏 error 帧，静默停检=检测绕过面
+  const failClosedLimit = (controller) => {
+    release();
+    logFailover({ action: "sse_guard_line_limit", via: "guard", ...meta }).catch(() => {});
+    const e = new APICallError({
+      message: `SSE 守卫：单行超 ${GUARD_LINE_LIMIT} 字符（畸形流），fail-closed 终止`,
+      url: meta?.url, statusCode: 200, isRetryable: true,
+    });
+    try { controller.error(e); } catch { /* 已终态 */ }
   };
   return new ReadableStream({
     async pull(controller) {
       if (finished) return;
       let r;
       try { r = await reader.read(); }
-      catch (err) { finished = true; try { controller.error(err); } catch { /* 已终态 */ } return; }
+      catch (err) { if (finished) return; finished = true; try { controller.error(err); } catch { /* 已终态 */ } return; }
+      if (finished) return; // cancel 竞态：await 期间下游取消，丢弃本 chunk 不再判定/转发
       if (r.done) {
-        // EOF 冲刷：残留缓冲是无换行尾帧（规范 SSE 事件以 \n 结尾，防御非规范上游）
-        const hit = stopScan ? null : guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
+        // EOF 冲刷：先冲刷解码器残留（截断的多字节序列），再对无换行尾帧补检
+        lineBuf += dec.decode();
+        const hit = guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
         finished = true;
         if (hit) {
           logFailover({ action: "sse_error_frame", via: "guard_eof", code: hit.code, type: hit.type, ...meta }).catch(() => {});
@@ -278,27 +290,43 @@ function sseGuardStream(body, meta) {
         return;
       }
       // 先检后转：旁路行检测命中即终止本跳（含其后字节），不得先透传
-      if (!stopScan) {
-        lineBuf += dec.decode(r.value, { stream: true });
-        if (lineBuf.length > GUARD_LINE_LIMIT) { lineBuf = ""; stopScan = true; }
-        let nl;
-        while (!stopScan && (nl = lineBuf.indexOf("\n")) >= 0) {
-          const line = lineBuf.slice(0, nl).trim(); // \r 一并 trim（CRLF 对齐 hx-client:774）
-          lineBuf = lineBuf.slice(nl + 1);
-          if (!line.startsWith("data:")) continue;
-          const hit = guardErrorOf(line.slice(5).trim());
-          if (hit) {
+      lineBuf += dec.decode(r.value, { stream: true });
+      LINE_BREAK.lastIndex = 0;
+      let start = 0, m;
+      while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
+        const line = lineBuf.substring(start, m.index).trim(); // 行尾杂散 \r 与首行 BOM 由 trim 兜底
+        start = m.index + m[0].length;
+        if (line.length > GUARD_LINE_LIMIT) return failClosedLimit(controller); // 完整行超限同样断流（畸形流）
+        if (line.startsWith("event:")) {
+          // SSE 事件名 error（部分网关以 event:error + 无顶层 error 键的 data 表达失败）
+          if (line.slice(6).trim() === "error") {
             release();
-            logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta }).catch(() => {});
+            logFailover({ action: "sse_error_frame", via: "guard_event", type: "event:error", ...meta }).catch(() => {});
             const e = new APICallError({
-              message: `SSE 流内错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
+              message: "SSE 流内 error 事件——半截内容不作完整交付",
               url: meta?.url, statusCode: 200, isRetryable: true,
             });
             try { controller.error(e); } catch { /* 已终态 */ }
             return;
           }
+          continue;
+        }
+        if (!line.startsWith("data:")) continue;
+        const hit = guardErrorOf(line.slice(5).trim());
+        if (hit) {
+          release();
+          logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta }).catch(() => {});
+          const e = new APICallError({
+            message: `SSE 流内错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
+            url: meta?.url, statusCode: 200, isRetryable: true,
+          });
+          try { controller.error(e); } catch { /* 已终态 */ }
+          return;
         }
       }
+      if (start > 0) lineBuf = lineBuf.substring(start);
+      // 拆行消费完整行后，仅对无换行残段限长（大 chunk 多短行不受影响；终审必修）
+      if (lineBuf.length > GUARD_LINE_LIMIT) return failClosedLimit(controller);
       try { controller.enqueue(r.value); }
       catch { release(); } // 下游已 cancel：归还上游连接
     },
@@ -324,7 +352,10 @@ function withSseGuard(baseFetch, enabled) {
       // body 已替换，content-length 必然失配——复制 headers 时剔除
       const headers = new Headers(res.headers);
       try { headers.delete("content-length"); } catch { /* 无该头 */ }
-      return new Response(sseGuardStream(res.body, { url: typeof input === "string" ? input : undefined }), {
+      // url 落事件前脱敏（去掉 query，防密钥/令牌入 failover-events）
+      const rawUrl = typeof input === "string" ? input : undefined;
+      const url = rawUrl && rawUrl.includes("?") ? rawUrl.slice(0, rawUrl.indexOf("?")) : rawUrl;
+      return new Response(sseGuardStream(res.body, { url }), {
         status: res.status,
         statusText: res.statusText,
         headers,
@@ -1756,11 +1787,11 @@ export function createHxFailover(options) {
   if (reasoningEcho) fetchFn = withReasoningEcho(fetchFn);
   if (gateCfg !== null) fetchFn = withReasoningGate(fetchFn, gateCfg);
   if (compactionEffort) fetchFn = withCompactionEffort(fetchFn, compactionEffort);
-  // SSE 守卫（恒开防线，options.sseGuard === false 显式关闭）：包在最外层——
+  // SSE 守卫（恒开防线，options.sseGuard === false 或 {enabled:false} 显式关闭）：包在最外层——
   // 所有内层（echo/gate/compactionEffort）处理后的字节必经此处，流内 error 帧
   // 检测两条路径（直通与 relay 泵输出）全覆盖。包装在 queuedAckGuard 之上：
   // 排队回执是 JSON（content-type 不匹配 text/event-stream），守卫不激活。
-  fetchFn = withSseGuard(fetchFn, options?.sseGuard !== false);
+  fetchFn = withSseGuard(fetchFn, options?.sseGuard !== false && options?.sseGuard?.enabled !== false);
   const sdkOptions = {
     ...rest,
     name,
