@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=3d46d39b21ca986b4aabfa9df4efe367e890a299384087a1d853b39fafa18856
+// kilo-build: src-sha256=a0a62e1baecc528081b51fbf0035386074a8924af5e543a09e2707ef32ad22cd
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)
@@ -28653,6 +28653,7 @@ function sseGuardStream(body, meta3) {
       if (finished) return;
       if (r.done) {
         lineBuf += dec.decode();
+        if (lineBuf.endsWith("\r")) lineBuf = lineBuf.slice(0, -1);
         if (lineBuf.length > GUARD_LINE_LIMIT) {
           failClosedLimit(controller);
           return;
@@ -28663,21 +28664,7 @@ function sseGuardStream(body, meta3) {
         }
         const d = dispatch();
         finished = true;
-        if (d) {
-          logFailover({ action: "sse_error_frame", via: "guard_eof", code: d.hit.code, type: d.hit.type, ...meta3 }).catch(() => {
-          });
-          const e = new APICallError({
-            message: `SSE \u6D41\u5C3E\u9519\u8BEF\u5E27\uFF08${d.hit.code ?? d.hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
-            url: meta3?.url,
-            statusCode: 200,
-            isRetryable: true
-          });
-          try {
-            controller.error(e);
-          } catch {
-          }
-          return;
-        }
+        if (d) return terminate(controller, d.hit, "guard_eof");
         try {
           controller.close();
         } catch {
@@ -28688,6 +28675,7 @@ function sseGuardStream(body, meta3) {
       LINE_BREAK.lastIndex = 0;
       let start = 0, m;
       while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
+        if (m[0] === "\r" && m.index + 1 === lineBuf.length) break;
         const raw = lineBuf.substring(start, m.index);
         start = m.index + m[0].length;
         if (raw.length > GUARD_LINE_LIMIT) {

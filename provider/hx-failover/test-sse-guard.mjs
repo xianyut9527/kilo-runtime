@@ -315,6 +315,15 @@ async function makeStream(fetchFn, extra = {}) {
   check("eof-multiline-detected   :", !ok && retryable(err));
 }
 
+// ── 13i. CRLF 恰跨 chunk 拆分（\r 尾\|\n 首）+ 多行 error JSON → 命中 ────
+// 四审高危：尾孤立 \r 必须留缓冲待下 chunk 判定，不得提前派发清块。
+{
+  const parts = ['data: {"error":', "\r", '\ndata: {"code":429}}\r\n\r\n', doneFrame];
+  const stream = await makeStream(async () => sseResponse(streamOf(parts)));
+  const { ok, err } = await consumeExpectError(stream);
+  check("crlf-split-chunk-multiline :", !ok && retryable(err));
+}
+
 // ── 13d. 中途 cancel 不崩溃、不误报（cancel 竞态回归）────────────────────
 {
   await new Promise((r) => setTimeout(r, 200)); // 等此前用例的事件写队列落盘

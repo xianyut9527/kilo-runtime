@@ -325,6 +325,7 @@ function sseGuardStream(body, meta) {
       if (r.done) {
         // EOF 冲刷：先冲刷解码器残留（截断的多字节序列）；残行按末行消费；EOF 视为隐式事件边界
         lineBuf += dec.decode();
+        if (lineBuf.endsWith("\r")) lineBuf = lineBuf.slice(0, -1); // 尾 \r 无后继可配成 \r\n，按行终止处理
         if (lineBuf.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; }
         if (lineBuf.length) {
           if (processLine(controller, lineBuf)) return; // 已终止/超限（finished 已由 release 置位）
@@ -332,15 +333,7 @@ function sseGuardStream(body, meta) {
         }
         const d = dispatch();
         finished = true;
-        if (d) {
-          logFailover({ action: "sse_error_frame", via: "guard_eof", code: d.hit.code, type: d.hit.type, ...meta }).catch(() => {});
-          const e = new APICallError({
-            message: `SSE 流尾错误帧（${d.hit.code ?? d.hit.type ?? "unknown"}）——半截内容不作完整交付`,
-            url: meta?.url, statusCode: 200, isRetryable: true,
-          });
-          try { controller.error(e); } catch { /* 已终态 */ }
-          return;
-        }
+        if (d) return terminate(controller, d.hit, "guard_eof");
         try { controller.close(); } catch { /* 已终态 */ }
         return;
       }
@@ -349,6 +342,8 @@ function sseGuardStream(body, meta) {
       LINE_BREAK.lastIndex = 0;
       let start = 0, m;
       while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
+        // 四审必修：chunk 尾孤立 \r 可能是跨 chunk 的 \r\n 前件——留缓冲待下 chunk 判定，不得提前当行终止
+        if (m[0] === "\r" && m.index + 1 === lineBuf.length) break;
         const raw = lineBuf.substring(start, m.index);
         start = m.index + m[0].length;
         if (raw.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 完整行超限断流（畸形流）
