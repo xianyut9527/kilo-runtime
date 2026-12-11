@@ -68,6 +68,12 @@ async function eventCount() {
   const raw = await readFile(join(dataDir, "kilo", "failover-events.jsonl"), "utf8").catch(() => "");
   return raw.split(/\r?\n/).filter(Boolean).length;
 }
+async function guardLimitCount() {
+  const raw = await readFile(join(dataDir, "kilo", "failover-events.jsonl"), "utf8").catch(() => "");
+  return raw.split(/\r?\n/).filter(Boolean)
+    .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((e) => e && e.action === "sse_guard_line_limit").length;
+}
 
 async function makeStream(fetchFn, extra = {}) {
   const provider = createHxFailover({
@@ -349,7 +355,7 @@ async function makeStream(fetchFn, extra = {}) {
 
 // ── 13m. 残留尾 \r 挂起期间 cancel → 不再 dispatch/close/error，不崩溃 ────
 {
-  await new Promise((r) => setTimeout(r, 100));
+  await new Promise((r) => setTimeout(r, 200));
   const before = await eventCount();
   const stream = await makeStream(async () =>
     sseResponse(streamOf([contentFrame("a") + "\r"]))); // 尾 \r 延迟驻留 lineBuf
@@ -360,6 +366,44 @@ async function makeStream(fetchFn, extra = {}) {
   const after = await eventCount();
   const next = await reader.read().catch(() => ({ done: true }));
   check("cancel-pending-cr-safe :", after === before && next.done === true);
+}
+
+// ── 13n. 共享 LINE_BREAK 正则跨流隔离：错误终止流后立即开新健康流 ─────────
+{
+  const s1 = await makeStream(async () => sseResponse(contentFrame("x") + errorFrame(429) + doneFrame));
+  const r1 = await consumeExpectError(s1);
+  const s2 = await makeStream(async () => sseResponse(contentFrame("健康流") + finishFrame + doneFrame));
+  const text2 = await consume(s2).catch(() => null);
+  check("second-stream-isolated :", !r1.ok && text2 !== null && text2.includes("健康流"));
+}
+
+// ── 13o. 单行恰好 LIMIT（不误杀）/ 超 LIMIT+1（fail-closed）──────────────
+{
+  const N = (1 << 20) - 6; // "data: " 前缀 6 字符 → 行总长恰为 LIMIT
+  const exact = await makeStream(async () =>
+    sseResponse(streamOf([`data: ${"x".repeat(N)}\n\n`, contentFrame("ok"), finishFrame, doneFrame])));
+  const t1 = await consume(exact).catch(() => null);
+  check("line-limit-exact-ok :", t1 !== null && t1.includes("ok"));
+  const over = await makeStream(async () =>
+    sseResponse(streamOf([`data: ${"y".repeat(N + 1)}\n\n`, doneFrame])));
+  const { ok, err } = await consumeExpectError(over);
+  check("line-limit-plus-one-fail-closed :", !ok && retryable(err));
+}
+
+// ── 13p. EOF 恰好 LIMIT + 尾 \r → 剥 \r 后不误判超限（不触发 fail-closed）──
+// 注：该流无 finish_reason，SDK 侧会报「ended without a finish reason」（合法）；
+// 断言仅针对守卫：不得出现 sse_guard_line_limit 事件、错误信息不得是超限文案。
+{
+  await new Promise((r) => setTimeout(r, 200));
+  const before = await guardLimitCount();
+  const N = (1 << 20) - 6;
+  const stream = await makeStream(async () =>
+    sseResponse(contentFrame("x") + `data: ${"z".repeat(N)}` + "\r"));
+  const { err } = await consumeExpectError(stream);
+  await new Promise((r) => setTimeout(r, 120));
+  const after = await guardLimitCount();
+  const noFailClosed = !/单行\/事件块超/.test(String(err?.message ?? "")) && after === before;
+  check("eof-limit-exact-trailing-cr-ok :", noFailClosed);
 }
 
 // ── 13d. 中途 cancel 不崩溃、不误报（cancel 竞态回归）────────────────────
