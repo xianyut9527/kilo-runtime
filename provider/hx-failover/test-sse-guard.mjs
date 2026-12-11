@@ -324,6 +324,44 @@ async function makeStream(fetchFn, extra = {}) {
   check("crlf-split-chunk-multiline :", !ok && retryable(err));
 }
 
+// ── 13j. 尾 \r 后接非 \n → 按 CR 单独终止（延迟分支直接实测）──────────────
+{
+  const parts = [`data: ${JSON.stringify({ error: { code: 429 } })}` + "\r", "\r", doneFrame];
+  const stream = await makeStream(async () => sseResponse(streamOf(parts)));
+  const { ok, err } = await consumeExpectError(stream);
+  check("cr-pending-then-cr-terminated :", !ok && retryable(err));
+}
+
+// ── 13k. EOF 剥尾 \r：无换行 error 帧以 \r 结尾仍命中 ────────────────────
+{
+  const body = contentFrame("x") + `data: ${JSON.stringify({ error: { code: 431 } })}` + "\r";
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("eof-trailing-cr-detected :", !ok && retryable(err));
+}
+
+// ── 13l. EOF 时缓冲仅剩 "\r" → 剥除后空派发 no-op，正常 close ────────────
+{
+  const stream = await makeStream(async () => sseResponse(contentFrame("x") + finishFrame + "\r"));
+  const text = await consume(stream).catch(() => null);
+  check("eof-cr-only-empty-close :", text !== null && text.includes("x"));
+}
+
+// ── 13m. 残留尾 \r 挂起期间 cancel → 不再 dispatch/close/error，不崩溃 ────
+{
+  await new Promise((r) => setTimeout(r, 100));
+  const before = await eventCount();
+  const stream = await makeStream(async () =>
+    sseResponse(streamOf([contentFrame("a") + "\r"]))); // 尾 \r 延迟驻留 lineBuf
+  const reader = stream.getReader();
+  await reader.read();
+  await reader.cancel().catch(() => {});
+  await new Promise((r) => setTimeout(r, 120));
+  const after = await eventCount();
+  const next = await reader.read().catch(() => ({ done: true }));
+  check("cancel-pending-cr-safe :", after === before && next.done === true);
+}
+
 // ── 13d. 中途 cancel 不崩溃、不误报（cancel 竞态回归）────────────────────
 {
   await new Promise((r) => setTimeout(r, 200)); // 等此前用例的事件写队列落盘

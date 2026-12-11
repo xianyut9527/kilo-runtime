@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=a0a62e1baecc528081b51fbf0035386074a8924af5e543a09e2707ef32ad22cd
+// kilo-build: src-sha256=ab6afd94f7d89ebc7757904c63cbb2e8486c98983363f557ee3d871e02f1bf95
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)
@@ -28685,7 +28685,9 @@ function sseGuardStream(body, meta3) {
         if (processLine(controller, raw)) return;
       }
       if (start > 0) lineBuf = lineBuf.substring(start);
-      if (lineBuf.length > GUARD_LINE_LIMIT) {
+      LINE_BREAK.lastIndex = 0;
+      const residualLen = lineBuf.endsWith("\r") ? lineBuf.length - 1 : lineBuf.length;
+      if (residualLen > GUARD_LINE_LIMIT) {
         failClosedLimit(controller);
         return;
       }

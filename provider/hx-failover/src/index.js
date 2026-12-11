@@ -350,7 +350,10 @@ function sseGuardStream(body, meta) {
         if (processLine(controller, raw)) return; // 已终止/超限
       }
       if (start > 0) lineBuf = lineBuf.substring(start);
-      if (lineBuf.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 无换行残段超限（畸形流）
+      LINE_BREAK.lastIndex = 0; // 循环因尾 \r 延迟 break 时归零，防残留指针影响后续复用
+      // 残段限长：尾 \r 属待定行终止，不计入行长（合法 LIMIT 行 + 尾 \r 不得误判超限）
+      const residualLen = lineBuf.endsWith("\r") ? lineBuf.length - 1 : lineBuf.length;
+      if (residualLen > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 无换行残段超限（畸形流）
       try { controller.enqueue(r.value); }
       catch { release(); } // 下游已 cancel：归还上游连接
     },
