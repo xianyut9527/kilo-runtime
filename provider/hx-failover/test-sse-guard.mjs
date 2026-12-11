@@ -10,7 +10,9 @@
 //   - failover-events 落 sse_error_frame（code/type 分类，无 message 原文）；
 //   - sseGuard:false / {enabled:false} 显式关闭 → 回到「SDK 忽略 error 帧」的透传基线（问题存在性锁定）；
 //   - content-type charset 变体仍激活；无换行超限残段 fail-closed；大 chunk 多短行不误杀；
-//   - "error" : 空白锚形态；CR-only 行终止；event: error 事件；BOM 首行；UTF-8 跨 chunk；中途 cancel 竞态；非流式 JSON 契约。
+//   - "error" : 空白锚形态；CR-only 行终止；event: error 事件；行首 BOM；UTF-8 跨 chunk；
+//     中途 cancel 竞态；非流式 JSON 契约；
+//   - 三审补强：Unicode 转义键 \u0065rror、多行 data 聚合（含 EOF 未终结）、event 字段重复 last-wins。
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtemp, readFile } from "node:fs/promises";
@@ -102,7 +104,7 @@ async function makeStream(fetchFn, extra = {}) {
   check("eof-flush-detected       :", !ok && retryable(err));
 }
 
-// ── 4. CRLF 行尾 error 帧命中（\r 由 trim 处理）──────────────────────────
+// ── 4. CRLF 行尾 error 帧命中（LINE_BREAK 按 \r\n 拆分）──────────────────────────
 {
   const crlf = `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "x" } }] })}\r\n\r\n` +
     `data: ${JSON.stringify({ error: { code: 429 } })}\r\n\r\ndata: [DONE]\r\n\r\n`;
@@ -213,7 +215,7 @@ async function makeStream(fetchFn, extra = {}) {
   check("big-multiline-chunk-ok  :", text !== null && text.includes("分段0号") && text.includes("分段3999号"));
 }
 
-// ── 12. 锚点空白形态 "error" : 冒号前带空格（\s* 锚锁定）──────────────────
+// ── 12. 键旁空白形态 "error" :（一律 JSON.parse，空白无关）──────────────────
 {
   const frame = 'data: {"error" : {"code": 429, "type": "rate_limit_error"}}\n\n';
   const stream = await makeStream(async () =>
@@ -273,12 +275,44 @@ async function makeStream(fetchFn, extra = {}) {
   check("event-error-line         :", !ok && retryable(err));
 }
 
-// ── 13c. BOM 开头的 data 行（trim 去 FEFF）仍命中 ─────────────────────────
+// ── 13c. 行首 BOM（U+FEFF）不被当作字段名 → 仍命中 ───────────────────────
 {
   const body = contentFrame("x") + "\uFEFF" + errorFrame(429) + doneFrame;
   const stream = await makeStream(async () => sseResponse(body));
   const { ok, err } = await consumeExpectError(stream);
   check("bom-leading-frame        :", !ok && retryable(err));
+}
+
+// ── 13e. Unicode 转义键 "\u0065rror"（JSON.parse 还原为 error）→ 命中 ─────
+{
+  const body = contentFrame("x") + 'data: {"\\u0065rror":{"code":429,"type":"rate_limit_error"}}\n\n' + doneFrame;
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("escaped-key-detected     :", !ok && retryable(err));
+}
+
+// ── 13f. 多行 data 拼接成合法 error JSON（逐行独立判定会漏检）→ 命中 ──────
+{
+  const body = contentFrame("x") + 'data: {"error":\ndata: {"code":429}}\n\n' + doneFrame;
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("multiline-data-detected  :", !ok && retryable(err));
+}
+
+// ── 13g. event 字段重复（ping 后 error）→ last-wins 命中 guard_event ──────
+{
+  const body = contentFrame("x") + "event: ping\nevent: error\n" + 'data: {"message":"boom"}\n\n' + doneFrame;
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("repeated-event-last-wins :", !ok && retryable(err));
+}
+
+// ── 13h. EOF 时多行 error JSON 未终结（无空行）→ 冲刷聚合后命中 ──────────
+{
+  const body = contentFrame("x") + 'data: {"error":\ndata: {"code":430}}';
+  const stream = await makeStream(async () => sseResponse(body));
+  const { ok, err } = await consumeExpectError(stream);
+  check("eof-multiline-detected   :", !ok && retryable(err));
 }
 
 // ── 13d. 中途 cancel 不崩溃、不误报（cancel 竞态回归）────────────────────

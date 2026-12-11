@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=986becf01463d99535cc4f7565a54ab65620005debd98ef2387f8def548e0fe3
+// kilo-build: src-sha256=3d46d39b21ca986b4aabfa9df4efe367e890a299384087a1d853b39fafa18856
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)
@@ -28536,10 +28536,9 @@ function withQueuedAckGuard(baseFetch) {
   };
 }
 var GUARD_LINE_LIMIT = 1 << 20;
+var GUARD_DATA_LINES_MAX = 1e4;
 var LINE_BREAK = /\r\n|\r|\n/g;
-var GUARD_ERROR_ANCHOR = /"error"\s*:/;
 function guardErrorOf(payload) {
-  if (!GUARD_ERROR_ANCHOR.test(payload)) return null;
   let json2;
   try {
     json2 = JSON.parse(payload);
@@ -28559,6 +28558,9 @@ function sseGuardStream(body, meta3) {
   const dec = new TextDecoder();
   let lineBuf = "";
   let finished = false;
+  let dataLines = [];
+  let aggLen = 0;
+  let eventName = null;
   const release = () => {
     finished = true;
     Promise.resolve(reader.cancel?.()).catch(() => {
@@ -28569,7 +28571,7 @@ function sseGuardStream(body, meta3) {
     logFailover({ action: "sse_guard_line_limit", via: "guard", ...meta3 }).catch(() => {
     });
     const e = new APICallError({
-      message: `SSE \u5B88\u536B\uFF1A\u5355\u884C\u8D85 ${GUARD_LINE_LIMIT} \u5B57\u7B26\uFF08\u7578\u5F62\u6D41\uFF09\uFF0Cfail-closed \u7EC8\u6B62`,
+      message: `SSE \u5B88\u536B\uFF1A\u5355\u884C/\u4E8B\u4EF6\u5757\u8D85 ${GUARD_LINE_LIMIT} \u5B57\u7B26\uFF08\u7578\u5F62\u6D41\uFF09\uFF0Cfail-closed \u7EC8\u6B62`,
       url: meta3?.url,
       statusCode: 200,
       isRetryable: true
@@ -28578,6 +28580,60 @@ function sseGuardStream(body, meta3) {
       controller.error(e);
     } catch {
     }
+  };
+  const terminate = (controller, hit, via) => {
+    release();
+    logFailover({ action: "sse_error_frame", via, code: hit.code, type: hit.type, ...meta3 }).catch(() => {
+    });
+    const e = new APICallError({
+      message: `SSE \u6D41\u5185\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
+      url: meta3?.url,
+      statusCode: 200,
+      isRetryable: true
+    });
+    try {
+      controller.error(e);
+    } catch {
+    }
+  };
+  const dispatch = () => {
+    const isErrEvent = eventName === "error";
+    const hit = isErrEvent ? { code: void 0, type: "event:error" } : dataLines.length ? guardErrorOf(dataLines.join("\n")) : null;
+    const via = isErrEvent ? "guard_event" : "guard";
+    dataLines = [];
+    aggLen = 0;
+    eventName = null;
+    return hit ? { hit, via } : null;
+  };
+  const processLine = (controller, raw) => {
+    if (raw.charCodeAt(0) === 65279) raw = raw.slice(1);
+    if (raw === "") {
+      const d = dispatch();
+      if (d) {
+        terminate(controller, d.hit, d.via);
+        return true;
+      }
+      return false;
+    }
+    if (raw.startsWith(":")) return false;
+    const ci = raw.indexOf(":");
+    const field = ci < 0 ? raw : raw.slice(0, ci);
+    let value = ci < 0 ? "" : raw.slice(ci + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") {
+      dataLines.push(value);
+      aggLen += value.length + 1;
+      if (value.length > GUARD_LINE_LIMIT || aggLen > GUARD_LINE_LIMIT || dataLines.length > GUARD_DATA_LINES_MAX) {
+        failClosedLimit(controller);
+        return true;
+      }
+      return false;
+    }
+    if (field === "event") {
+      eventName = value;
+      return false;
+    }
+    return false;
   };
   return new ReadableStream({
     async pull(controller) {
@@ -28597,13 +28653,21 @@ function sseGuardStream(body, meta3) {
       if (finished) return;
       if (r.done) {
         lineBuf += dec.decode();
-        const hit = guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
+        if (lineBuf.length > GUARD_LINE_LIMIT) {
+          failClosedLimit(controller);
+          return;
+        }
+        if (lineBuf.length) {
+          if (processLine(controller, lineBuf)) return;
+          lineBuf = "";
+        }
+        const d = dispatch();
         finished = true;
-        if (hit) {
-          logFailover({ action: "sse_error_frame", via: "guard_eof", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
+        if (d) {
+          logFailover({ action: "sse_error_frame", via: "guard_eof", code: d.hit.code, type: d.hit.type, ...meta3 }).catch(() => {
           });
           const e = new APICallError({
-            message: `SSE \u6D41\u5C3E\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
+            message: `SSE \u6D41\u5C3E\u9519\u8BEF\u5E27\uFF08${d.hit.code ?? d.hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
             url: meta3?.url,
             statusCode: 200,
             isRetryable: true
@@ -28624,49 +28688,19 @@ function sseGuardStream(body, meta3) {
       LINE_BREAK.lastIndex = 0;
       let start = 0, m;
       while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
-        const line = lineBuf.substring(start, m.index).trim();
+        const raw = lineBuf.substring(start, m.index);
         start = m.index + m[0].length;
-        if (line.length > GUARD_LINE_LIMIT) return failClosedLimit(controller);
-        if (line.startsWith("event:")) {
-          if (line.slice(6).trim() === "error") {
-            release();
-            logFailover({ action: "sse_error_frame", via: "guard_event", type: "event:error", ...meta3 }).catch(() => {
-            });
-            const e = new APICallError({
-              message: "SSE \u6D41\u5185 error \u4E8B\u4EF6\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8",
-              url: meta3?.url,
-              statusCode: 200,
-              isRetryable: true
-            });
-            try {
-              controller.error(e);
-            } catch {
-            }
-            return;
-          }
-          continue;
-        }
-        if (!line.startsWith("data:")) continue;
-        const hit = guardErrorOf(line.slice(5).trim());
-        if (hit) {
-          release();
-          logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
-          });
-          const e = new APICallError({
-            message: `SSE \u6D41\u5185\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
-            url: meta3?.url,
-            statusCode: 200,
-            isRetryable: true
-          });
-          try {
-            controller.error(e);
-          } catch {
-          }
+        if (raw.length > GUARD_LINE_LIMIT) {
+          failClosedLimit(controller);
           return;
         }
+        if (processLine(controller, raw)) return;
       }
       if (start > 0) lineBuf = lineBuf.substring(start);
-      if (lineBuf.length > GUARD_LINE_LIMIT) return failClosedLimit(controller);
+      if (lineBuf.length > GUARD_LINE_LIMIT) {
+        failClosedLimit(controller);
+        return;
+      }
       try {
         controller.enqueue(r.value);
       } catch {
@@ -28696,7 +28730,7 @@ function withSseGuard(baseFetch, enabled) {
         headers.delete("content-length");
       } catch {
       }
-      const rawUrl = typeof input2 === "string" ? input2 : void 0;
+      const rawUrl = typeof input2 === "string" ? input2 : typeof input2?.url === "string" ? input2.url : void 0;
       const url2 = rawUrl && rawUrl.includes("?") ? rawUrl.slice(0, rawUrl.indexOf("?")) : rawUrl;
       return new Response(sseGuardStream(res.body, { url: url2 }), {
         status: res.status,

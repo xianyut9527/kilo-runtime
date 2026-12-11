@@ -201,9 +201,13 @@ function withQueuedAckGuard(baseFetch) {
 // OpenAI 兼容 chunk schema 无 error 键，@ai-sdk/openai-compatible 解析时忽略该帧
 // 继续消费，最终半截内容 + 正常终止 = 假成功。lib/hx-client.ts（探测/审查链路）
 // 同日已修（流内 error 帧显式失败）；provider 主链路此前零覆盖——本守卫补齐。
-// 判定与 lib/hx-client.ts:784 完全对齐：data 载荷行 JSON.parse 后顶层 error 真值
-// （null/false/缺省不命中）；content 内嵌转义 JSON（\"error\": 形态，无字面
-// "error": 键锚）parse 后无顶层 error 键，不误报；"error":null falsy 不命中。
+// 判定与 lib/hx-client.ts:784 对齐：事件块 data 载荷 JSON.parse 后顶层 error 真值
+// （null/false/缺省不命中）；data 一律 parse（不设字面锚快筛——Unicode 转义键
+// "\u0065rror" 可绕过字面锚，parse 才是真值口径）；content 内嵌转义 JSON 无顶层键不误报。
+// 按 SSE 规范事件块解析（终审必修：多行 data 拼接可拆散 error JSON 逐行绕过）：
+// field 于首个冒号分割、值去一个前导空格；注释行忽略；连续 data 行以 \n 拼接，
+// 空行派发判定；event 字段重复时后值覆盖（last-wins），event:error 即失败；
+// EOF 视为隐式事件边界（未终结残行按末行消费后派发，非规范上游不漏检）。
 // 守卫包在 fetch 链最外层（queuedAckGuard→echo→gate→compactionEffort 之上）：
 // 直通路径与 gate 替换流（gateStreamRelay 输出）的字节都流经此处，全覆盖。
 // 字节保真：chunk 原样转发，行缓冲仅旁路检测，不重组输出。
@@ -217,20 +221,18 @@ function withQueuedAckGuard(baseFetch) {
 // 重试不按 code 分流（限流/内容策略一律可重试）：守卫层无法把 isRetryable
 // 决策传过 SDK 的 200 包装层；内容策略 error 帧罕见且整条重跑无副作用，
 // Kilo 会话级重试有限次兜底——链路约束下的最优解，分类字段供事后统计。
-// SSE 注释行心跳（arch.abort_mitigation_plan ①）经本次核销不落地：进程内
+// SSE 注释行心跳（arch.abort_mitigation_plan ①）经核销不落地：进程内
 // provider 的守卫注入点在 socket 之后，无下游字节层空闲判定器（undici
 // bodyTimeout 作用于 socket 层、chunkTimeout 看门狗在 part 层且 SDK 忽略
 // 注释行不产 part）——无真实防护对象；防隧道掐上游连接需 TCP keepalive/
 // 端点轮换（arch.multi_endpoint_rotation_design 独立改造）。
-const GUARD_LINE_LIMIT = 1 << 20; // 单行封顶（完整行与无换行残段同限，JS 字符串口径）：超限=畸形流 fail-closed（静默停检=检测绕过面）
+const GUARD_LINE_LIMIT = 1 << 20; // 单行/事件块聚合封顶（JS 字符串口径）：超限=畸形流 fail-closed（静默停检=检测绕过面）
+const GUARD_DATA_LINES_MAX = 10000; // 单事件块 data 行数封顶（防御空 data 行洪泛）
 const LINE_BREAK = /\r\n|\r|\n/g; // SSE 规范三种行终止（CR-only 流不得退化为 EOF 兜底；同步循环内独占，无重入）
-const GUARD_ERROR_ANCHOR = /"error"\s*:/;
 
 function guardErrorOf(payload) {
-  // 快筛无 error 键锚的载荷跳过 JSON.parse（转义形态 \"error\": 无字面 "error":，不进 parse）
-  if (!GUARD_ERROR_ANCHOR.test(payload)) return null;
   let json;
-  try { json = JSON.parse(payload); } catch { return null; } // 非法 JSON 忽略（对齐 hx-client:781）
+  try { json = JSON.parse(payload); } catch { return null; } // 非法/非 JSON 载荷忽略（对齐 hx-client:781；[DONE] 等天然跳过）
   const err = json?.error;
   if (!err) return null; // 顶层 error 真值判定（对齐 hx-client:784）；null/false/缺省不命中
   const of = typeof err === "object" && err !== null ? err : {};
@@ -241,29 +243,77 @@ function guardErrorOf(payload) {
 }
 
 // 守卫流：pull 模式持有上游 reader。先检后转（裁决必修项：同 chunk 内
-// error+[DONE] 共存时，必须先检测终止，不得先 enqueue 让 SDK 消费出终局）。
-// EOF 冲刷（裁决必修项）：流结束时对残留行缓冲补跑检测——无换行尾 error 帧
-// 不漏检。终态幂等：done/error/cancel 三路统一置 finished，晚到 pull 不再读
-// 上游、晚到 enqueue 包 try/catch（controller 已终态时 enqueue 抛 TypeError
-// 不得外泄崩进程）。
+// error+[DONE] 共存时，必须先派发判定终止，不得先 enqueue 让 SDK 消费出终局）。
+// EOF 冲刷（裁决必修项）：流结束时残行按末行消费、EOF 视为隐式事件边界派发——
+// 无换行尾 error 帧不漏检。终态幂等：done/error/cancel 三路统一置 finished，
+// 晚到 pull 不再读上游、晚到 enqueue 包 try/catch（controller 已终态时 enqueue
+// 抛 TypeError 不得外泄崩进程）。
 function sseGuardStream(body, meta) {
   const reader = body.getReader();
   const dec = new TextDecoder();
   let lineBuf = "";
   let finished = false;
+  let dataLines = [];
+  let aggLen = 0;
+  let eventName = null;
   const release = () => {
     finished = true;
     Promise.resolve(reader.cancel?.()).catch(() => { /* 取消幂等：流可能已结束 */ });
   };
-  // 单行（完整行或残段）超限 fail-closed：畸形流可藏 error 帧，静默停检=检测绕过面
+  // 单行/事件块聚合超限 fail-closed：畸形流可藏 error 帧，静默停检=检测绕过面
   const failClosedLimit = (controller) => {
     release();
     logFailover({ action: "sse_guard_line_limit", via: "guard", ...meta }).catch(() => {});
     const e = new APICallError({
-      message: `SSE 守卫：单行超 ${GUARD_LINE_LIMIT} 字符（畸形流），fail-closed 终止`,
+      message: `SSE 守卫：单行/事件块超 ${GUARD_LINE_LIMIT} 字符（畸形流），fail-closed 终止`,
       url: meta?.url, statusCode: 200, isRetryable: true,
     });
     try { controller.error(e); } catch { /* 已终态 */ }
+  };
+  const terminate = (controller, hit, via) => {
+    release();
+    logFailover({ action: "sse_error_frame", via, code: hit.code, type: hit.type, ...meta }).catch(() => {});
+    const e = new APICallError({
+      message: `SSE 流内错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
+      url: meta?.url, statusCode: 200, isRetryable: true,
+    });
+    try { controller.error(e); } catch { /* 已终态 */ }
+  };
+  // 派发事件块：多行 data 以 \n 拼接后 parse（多行 error JSON 不漏检）；
+  // event:error 事件名即失败；event 重复后值覆盖（SSE last-wins）。
+  const dispatch = () => {
+    const isErrEvent = eventName === "error";
+    const hit = isErrEvent
+      ? { code: undefined, type: "event:error" }
+      : (dataLines.length ? guardErrorOf(dataLines.join("\n")) : null);
+    const via = isErrEvent ? "guard_event" : "guard";
+    dataLines = []; aggLen = 0; eventName = null;
+    return hit ? { hit, via } : null;
+  };
+  // 处理一行原始字段行（不含行终止符）；返回 true 表示已终止/超限。
+  const processLine = (controller, raw) => {
+    if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1); // 行首 BOM（含流首）不是字段内容
+    if (raw === "") { // 空行=事件边界
+      const d = dispatch();
+      if (d) { terminate(controller, d.hit, d.via); return true; }
+      return false;
+    }
+    if (raw.startsWith(":")) return false; // 注释行（含 SSE 心跳）
+    const ci = raw.indexOf(":");
+    const field = ci < 0 ? raw : raw.slice(0, ci);
+    let value = ci < 0 ? "" : raw.slice(ci + 1);
+    if (value.startsWith(" ")) value = value.slice(1); // SSE 规范：值去一个前导空格
+    if (field === "data") {
+      dataLines.push(value);
+      aggLen += value.length + 1;
+      if (value.length > GUARD_LINE_LIMIT || aggLen > GUARD_LINE_LIMIT || dataLines.length > GUARD_DATA_LINES_MAX) {
+        failClosedLimit(controller);
+        return true;
+      }
+      return false;
+    }
+    if (field === "event") { eventName = value; return false; }
+    return false; // id/retry/未知字段不参与判定
   };
   return new ReadableStream({
     async pull(controller) {
@@ -273,14 +323,19 @@ function sseGuardStream(body, meta) {
       catch (err) { if (finished) return; finished = true; try { controller.error(err); } catch { /* 已终态 */ } return; }
       if (finished) return; // cancel 竞态：await 期间下游取消，丢弃本 chunk 不再判定/转发
       if (r.done) {
-        // EOF 冲刷：先冲刷解码器残留（截断的多字节序列），再对无换行尾帧补检
+        // EOF 冲刷：先冲刷解码器残留（截断的多字节序列）；残行按末行消费；EOF 视为隐式事件边界
         lineBuf += dec.decode();
-        const hit = guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
+        if (lineBuf.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; }
+        if (lineBuf.length) {
+          if (processLine(controller, lineBuf)) return; // 已终止/超限（finished 已由 release 置位）
+          lineBuf = "";
+        }
+        const d = dispatch();
         finished = true;
-        if (hit) {
-          logFailover({ action: "sse_error_frame", via: "guard_eof", code: hit.code, type: hit.type, ...meta }).catch(() => {});
+        if (d) {
+          logFailover({ action: "sse_error_frame", via: "guard_eof", code: d.hit.code, type: d.hit.type, ...meta }).catch(() => {});
           const e = new APICallError({
-            message: `SSE 流尾错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
+            message: `SSE 流尾错误帧（${d.hit.code ?? d.hit.type ?? "unknown"}）——半截内容不作完整交付`,
             url: meta?.url, statusCode: 200, isRetryable: true,
           });
           try { controller.error(e); } catch { /* 已终态 */ }
@@ -289,44 +344,18 @@ function sseGuardStream(body, meta) {
         try { controller.close(); } catch { /* 已终态 */ }
         return;
       }
-      // 先检后转：旁路行检测命中即终止本跳（含其后字节），不得先透传
+      // 先检后转：旁路逐行解析，命中即终止本跳（含其后字节），不得先透传
       lineBuf += dec.decode(r.value, { stream: true });
       LINE_BREAK.lastIndex = 0;
       let start = 0, m;
       while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
-        const line = lineBuf.substring(start, m.index).trim(); // 行尾杂散 \r 与首行 BOM 由 trim 兜底
+        const raw = lineBuf.substring(start, m.index);
         start = m.index + m[0].length;
-        if (line.length > GUARD_LINE_LIMIT) return failClosedLimit(controller); // 完整行超限同样断流（畸形流）
-        if (line.startsWith("event:")) {
-          // SSE 事件名 error（部分网关以 event:error + 无顶层 error 键的 data 表达失败）
-          if (line.slice(6).trim() === "error") {
-            release();
-            logFailover({ action: "sse_error_frame", via: "guard_event", type: "event:error", ...meta }).catch(() => {});
-            const e = new APICallError({
-              message: "SSE 流内 error 事件——半截内容不作完整交付",
-              url: meta?.url, statusCode: 200, isRetryable: true,
-            });
-            try { controller.error(e); } catch { /* 已终态 */ }
-            return;
-          }
-          continue;
-        }
-        if (!line.startsWith("data:")) continue;
-        const hit = guardErrorOf(line.slice(5).trim());
-        if (hit) {
-          release();
-          logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta }).catch(() => {});
-          const e = new APICallError({
-            message: `SSE 流内错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
-            url: meta?.url, statusCode: 200, isRetryable: true,
-          });
-          try { controller.error(e); } catch { /* 已终态 */ }
-          return;
-        }
+        if (raw.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 完整行超限断流（畸形流）
+        if (processLine(controller, raw)) return; // 已终止/超限
       }
       if (start > 0) lineBuf = lineBuf.substring(start);
-      // 拆行消费完整行后，仅对无换行残段限长（大 chunk 多短行不受影响；终审必修）
-      if (lineBuf.length > GUARD_LINE_LIMIT) return failClosedLimit(controller);
+      if (lineBuf.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 无换行残段超限（畸形流）
       try { controller.enqueue(r.value); }
       catch { release(); } // 下游已 cancel：归还上游连接
     },
@@ -352,8 +381,8 @@ function withSseGuard(baseFetch, enabled) {
       // body 已替换，content-length 必然失配——复制 headers 时剔除
       const headers = new Headers(res.headers);
       try { headers.delete("content-length"); } catch { /* 无该头 */ }
-      // url 落事件前脱敏（去掉 query，防密钥/令牌入 failover-events）
-      const rawUrl = typeof input === "string" ? input : undefined;
+      // url 落事件前脱敏（去掉 query，防密钥/令牌入 failover-events；兼容 Request/URL 入参）
+      const rawUrl = typeof input === "string" ? input : (typeof input?.url === "string" ? input.url : undefined);
       const url = rawUrl && rawUrl.includes("?") ? rawUrl.slice(0, rawUrl.indexOf("?")) : rawUrl;
       return new Response(sseGuardStream(res.body, { url }), {
         status: res.status,
