@@ -4,7 +4,9 @@
 //   ① buildUserContent 纯函数：文本+图片顺序、空数组回退字符串、非法项过滤；
 //   ② ask/askWithDeadline 请求体：reasoning_effort 配置生效/缺省不发送、images 形状；
 //   ③ dual_review：配置 positive/negative/aggregator_effort、per-call 覆盖优先、
-//      single 钉扎模型仍保留各席 effort、images 三路同发（data URI + 本地路径 + 8MB 限额）；
+//      single 钉扎模型仍保留各席 effort、images 三路同发（data URI + 本地路径 + 512KB 限额）、
+//      盲席视觉 fallback（首选跳过 / 首跳快速失败后接管 / 慢挂取舍）、
+//      本地路径包含校验（仅工作区与 Kilo 临时目录，越界与链接逃逸拒绝）；
 //   ④ moa：reference_effort / aggregator_effort 分别落到扇出与聚合请求。
 // 用法：node scripts/test-hx-client-multimodal.mjs
 // 原理：用 provider 既有 esbuild 打包 TS 后 import（直接 import 会死在无扩展名相对导入）。
@@ -24,6 +26,7 @@ if (!fs.existsSync(esbuildBin)) {
 }
 
 const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "hx-multimodal-"));
+let outsideDir = ""; // 越界图片目录（工作区之外），在 finally 清理
 process.env.XDG_DATA_HOME = tmpData; // 遥测写临时目录，不碰真实数据
 fs.mkdirSync(path.join(tmpData, "kilo"), { recursive: true });
 fs.writeFileSync(path.join(tmpData, "kilo", "auth.json"), JSON.stringify({ openllamas: { key: "test-key" } }));
@@ -250,13 +253,127 @@ try {
       && /视觉路由/.test(blindOut) && /nblind/.test(blindOut);
   });
 
+  // 盲席双跳故障注入：首选 text-only 被跳过 → 首个视觉 fallback 快速失败（404 NO_ROUTE_CANDIDATE）
+  // → 末位候选接管；输出标注降级复核、路由兜底明细不重复席位前缀。
+  const chainSeen = [];
+  const chainURL = await startServer((parsed, res) => {
+    chainSeen.push(parsed.model);
+    if (parsed.model === "nvis-down") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "NO_ROUTE_CANDIDATE", message: "no active channel" } }));
+      return;
+    }
+    const prompt = JSON.stringify(parsed.messages ?? "");
+    const content = prompt.includes("你是审查裁决者") ? "## 裁决\n通过\n\n## 必须修复项\n无"
+      : prompt.includes("「正向审查者」") ? "正向无遗漏" : "反向无错误";
+    sse(res, content);
+  });
+  const chainCfgDir = path.join(tmpData, "cfg-dr-chain");
+  const sees = { attachment: true, modalities: { input: ["text", "image"], output: ["text"] } };
+  writeConfig(chainCfgDir, chainURL, {
+    dual_review: {
+      positive: "p1", negative: "nblind", negative_fallbacks: ["nvis-down", "nvis2"], aggregator: "agg",
+    },
+  }, { p1: sees, nblind: { attachment: false, modalities: { input: ["text"], output: ["text"] } }, "nvis-down": sees, nvis2: sees, agg: sees });
+  process.env.KILO_CONFIG_DIR = chainCfgDir;
+  const chainMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+  const chainOut = await chainMod._export.runDualReview(subject, { images: [imgUri] });
+  t("dual_review: 盲席首个视觉 fallback 快速失败 → 末位候选接管并标注降级复核", () => {
+    const order = chainSeen.filter((m) => m !== "p1" && m !== "agg");
+    return /## 裁决\n通过/.test(chainOut)
+      && !chainSeen.includes("nblind")
+      && order[0] === "nvis-down" && order[1] === "nvis2"
+      && /降级复核：反向 nblind→nvis2/.test(chainOut)
+      && /视觉路由：反向 nblind: 注册表为纯文本，带图审查跳过/.test(chainOut)
+      && /路由兜底：反向 nblind: 注册表为纯文本，带图审查跳过；反向 nvis-down: /.test(chainOut)
+      && !/反向 反向/.test(chainOut);
+  });
+
+  // 非末位候选让位（2026-12-11 终审必修）：首个视觉候选慢挂不再吃满墙钟，让位点后由末位候选
+  // 接管并出裁决（旧行为「末位零请求」已被修复，标语同步翻转）。总墙钟仍受 timeout 约束。
+  const slowSeen = [];
+  const slowURL = await startServer((parsed, res) => {
+    slowSeen.push(parsed.model);
+    if (parsed.model === "nvis-slow") return; // 挂死：不写任何响应，由让位点 abort 收口
+    const prompt = JSON.stringify(parsed.messages ?? "");
+    const content = prompt.includes("你是审查裁决者") ? "## 裁决\n通过\n\n## 必须修复项\n无"
+      : prompt.includes("「正向审查者」") ? "正向无遗漏" : "反向无错误";
+    sse(res, content);
+  });
+  const slowCfgDir = path.join(tmpData, "cfg-dr-slow");
+  writeConfig(slowCfgDir, slowURL, {
+    timeout: 2000,
+    dual_review: {
+      positive: "p1", negative: "nblind", negative_fallbacks: ["nvis-slow", "nvis2"], aggregator: "agg",
+    },
+  }, { p1: sees, nblind: { attachment: false, modalities: { input: ["text"], output: ["text"] } }, "nvis-slow": sees, nvis2: sees, agg: sees });
+  process.env.KILO_CONFIG_DIR = slowCfgDir;
+  const slowMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+  const slowStart = Date.now();
+  const slowOut = await slowMod._export.runDualReview(subject, { images: [imgUri] });
+  t("dual_review: 盲席首个视觉候选慢挂 → 让位点后末位候选接管并出裁决", () => {
+    return /## 裁决\n通过/.test(slowOut)
+      && [...new Set(slowSeen.filter((m) => m !== "p1" && m !== "agg"))].join(",") === "nvis-slow,nvis2"
+      && !slowSeen.includes("nblind")
+      && /降级复核：反向 nblind→nvis2/.test(slowOut)
+      && Date.now() - slowStart < 10_000;
+  });
+
+  // 对照组：首选慢但未到让位点 → 仍用首选，末位零请求（让位不误杀仍在合理时限内的慢流）。
+  const slowOkSeen = [];
+  const slowOkURL = await startServer((parsed, res) => {
+    slowOkSeen.push(parsed.model);
+    const prompt = JSON.stringify(parsed.messages ?? "");
+    const content = prompt.includes("你是审查裁决者") ? "## 裁决\n通过\n\n## 必须修复项\n无"
+      : prompt.includes("「正向审查者」") ? "正向无遗漏" : "反向无错误";
+    if (parsed.model === "nvis-slow") {
+      setTimeout(() => { try { sse(res, content); } catch { /* 清理后晚到 */ } }, 300);
+      return;
+    }
+    sse(res, content);
+  });
+  const slowOkCfgDir = path.join(tmpData, "cfg-dr-slow-ok");
+  writeConfig(slowOkCfgDir, slowOkURL, {
+    timeout: 2000,
+    dual_review: {
+      positive: "p1", negative: "nblind", negative_fallbacks: ["nvis-slow", "nvis2"], aggregator: "agg",
+    },
+  }, { p1: sees, nblind: { attachment: false, modalities: { input: ["text"], output: ["text"] } }, "nvis-slow": sees, nvis2: sees, agg: sees });
+  process.env.KILO_CONFIG_DIR = slowOkCfgDir;
+  const slowOkMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+  const slowOkOut = await slowOkMod._export.runDualReview(subject, { images: [imgUri] });
+  t("dual_review: 首选慢但未到让位点 → 仍用首选、末位零请求（不误杀）", () => {
+    return /## 裁决\n通过/.test(slowOkOut)
+      && slowOkSeen.includes("nvis-slow") && !slowOkSeen.includes("nvis2")
+      && !/降级复核：反向 nblind→nvis2/.test(slowOkOut);
+  });
+
+  // 会话执行模型同模标注（2026-12-11 终审必修，原称作者模型自审）：main_model 命中某一席
+  // 实际模型 → 输出显式标注且不改变裁决段；未提供 → 不标注（取不到就不猜）；main_model 只
+  // 影响标注、不得改变排席/请求集合。
+  process.env.KILO_CONFIG_DIR = drCfgDir; // CONFIG_DIR 在 bundle import 期求值，须先设再 bundle
+  const authorMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+  drSeen.length = 0;
+  const withAuthor = await authorMod._export.runDualReview(subject, { main_model: "n1" });
+  const seenWithAuthor = drSeen.map((x) => x.model).sort();
+  drSeen.length = 0;
+  const noAuthor = await authorMod._export.runDualReview(subject);
+  const seenWithoutAuthor = drSeen.map((x) => x.model).sort();
+  t("dual_review: 会话执行模型落在审查席 → 输出同模自审标注；缺省不标注", () => {
+    return /## 裁决\n通过/.test(withAuthor)
+      && /会话执行模型同模（作者自审）：反向 n1（与本次会话当前执行模型同模，该席结论不构成独立异源意见）/.test(withAuthor)
+      && !/会话执行模型同模/.test(noAuthor)
+      && /## 裁决\n通过/.test(noAuthor);
+  });
+  t("dual_review: main_model 只影响标注，不改变审查排席", () => seenWithAuthor.join("|") === seenWithoutAuthor.join("|"));
+
   // execute：本地文件路径 → base64 data URI（MIME 取扩展名）
   const pngPath = path.join(tmpData, "panel.png");
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
   fs.writeFileSync(pngPath, pngBytes);
   const drTool = (await drMod.DualReview({}))?.tool?.dual_review;
   drSeen.length = 0;
-  const drFileOut = await drTool.execute({ subject, images: [pngPath] }, {});
+  const drFileOut = await drTool.execute({ subject, images: ["panel.png"] }, { directory: tmpData });
   const expectedUri = `data:image/png;base64,${pngBytes.toString("base64")}`;
   t("dual_review.execute: 本地 png 路径读成 data:image/png;base64 并随三路发送", () => {
     if (!/## 裁决/.test(drFileOut) || drSeen.length !== 3) return false;
@@ -264,11 +381,11 @@ try {
   });
 
   const bigPath = path.join(tmpData, "big.png");
-  fs.writeFileSync(bigPath, Buffer.alloc(8 * 1024 * 1024 + 1));
+  fs.writeFileSync(bigPath, Buffer.alloc(512 * 1024 + 1));
   const beforeBig = drSeen.length;
-  const bigOut = await drTool.execute({ subject, images: [bigPath] }, {});
-  t("dual_review.execute: 超 8MB 返回明确字符串错误且不发请求",
-    () => /8MB/.test(bigOut) && drSeen.length === beforeBig);
+  const bigOut = await drTool.execute({ subject, images: [bigPath] }, { directory: tmpData });
+  t("dual_review.execute: 超 512KB 返回明确字符串错误且不发请求（网关 1MiB body 安全余量）",
+    () => /0\.5MB/.test(bigOut) && drSeen.length === beforeBig);
 
   const badPath = path.join(tmpData, "note.gif");
   fs.writeFileSync(badPath, Buffer.from("GIF89a"));
@@ -279,9 +396,58 @@ try {
   const fakePng = path.join(tmpData, "fake.png");
   fs.writeFileSync(fakePng, Buffer.from("not an image"));
   const beforeFake = drSeen.length;
-  const fakeOut = await drTool.execute({ subject, images: [fakePng] }, {});
+  const fakeOut = await drTool.execute({ subject, images: [fakePng] }, { directory: tmpData });
   t("dual_review.execute: 扩展名伪造但魔数不符时拒绝读取且不发请求",
     () => /魔数/.test(fakeOut) && drSeen.length === beforeFake);
+
+  // 本地图片包含校验：只允许会话工作区与 Kilo 临时目录；越界、相对 ../ 逃逸、符号链接/目录联接
+  // 逃逸一律拒绝且不发请求（本工具 permission=allow，不得成为工作区外图片的外发通道）。
+  // 目录名以工作区目录名为前缀（<tmpData>-out）：前缀混淆型误判必须被这条用例抓住。
+  outsideDir = `${tmpData}-out`;
+  fs.mkdirSync(outsideDir);
+  const outsidePng = path.join(outsideDir, "panel.png");
+  fs.writeFileSync(outsidePng, pngBytes);
+  const beforeContain = drSeen.length;
+  const scopeErr = /图片路径超出允许范围/;
+  const escExisting = await drTool.execute({ subject, images: [outsidePng] }, { directory: tmpData });
+  // 不存在的越界路径：若实现先触碰文件系统，realpath 会报 ENOENT 而不是越界。
+  const escGhost = await drTool.execute({ subject, images: [path.join(outsideDir, "ghost.png")] }, { directory: tmpData });
+  const escRelative = await drTool.execute({ subject, images: [path.relative(tmpData, outsidePng)] }, { directory: tmpData });
+  t("dual_review.execute: 越界路径（绝对/不存在的绝对/../ 相对）一律拒绝且不发请求，越界判定不触碰文件系统", () =>
+    [escExisting, escGhost, escRelative].every((o) => scopeErr.test(o)) && drSeen.length === beforeContain);
+
+  const kiloTmpRoot = path.join(os.tmpdir(), "kilo");
+  fs.mkdirSync(kiloTmpRoot, { recursive: true });
+  const kiloTmpDir = fs.mkdtempSync(path.join(kiloTmpRoot, "hx-multimodal-in-"));
+  const tmpRootPng = path.join(kiloTmpDir, "ok.png");
+  fs.writeFileSync(tmpRootPng, pngBytes);
+  const tmpRootOut = await drTool.execute({ subject, images: [tmpRootPng] }, { directory: tmpData });
+  const tmpRootSeen = drSeen.length - beforeContain;
+  fs.rmSync(kiloTmpDir, { recursive: true, force: true });
+  t("dual_review.execute: Kilo 临时目录内的绝对路径照常读取并三路同发", () =>
+    /## 裁决/.test(tmpRootOut) && tmpRootSeen === 3
+    && drSeen.slice(-3).every((x) => x.content[1]?.image_url?.url === expectedUri));
+
+  const linkDir = path.join(tmpData, "ws-link");
+  fs.symlinkSync(outsideDir, linkDir, "junction");
+  const escLink = await drTool.execute({ subject, images: ["ws-link/panel.png"] }, { directory: tmpData });
+  let leafErr = "";
+  try { fs.symlinkSync(outsidePng, path.join(tmpData, "leaf.png"), "file"); } catch (e) { leafErr = e.code ?? String(e); }
+  const escLeaf = leafErr ? "" : await drTool.execute({ subject, images: ["leaf.png"] }, { directory: tmpData });
+  if (leafErr) console.log(`  SKIP: 叶子符号链接不可创建（${leafErr}），叶子分支按跳过计`);
+  t("dual_review.execute: 工作区内指向外部的目录联接/叶子符号链接在 realpath 后越界 → 拒绝且不发请求", () =>
+    scopeErr.test(escLink) && (leafErr !== "" || scopeErr.test(escLeaf))
+    && drSeen.length === beforeContain + 3);
+  try { fs.rmSync(linkDir, { force: true }); } catch { /* 留给 finally 的整目录清理 */ }
+
+  fs.writeFileSync(path.join(tmpData, "..shot.png"), pngBytes);
+  const dotdotOut = await drTool.execute({ subject, images: ["..shot.png"] }, { directory: tmpData });
+  const caseDir = process.platform === "win32" ? tmpData.toUpperCase() : tmpData;
+  const caseOut = await drTool.execute({ subject, images: [path.join(caseDir, "..shot.png")] }, { directory: caseDir });
+  const mixedOut = await drTool.execute({ subject, images: ["..shot.png", outsidePng, imgUri] }, { directory: tmpData });
+  t("dual_review.execute: 工作区内以 .. 开头命名的图片不被误拒（含大小写变体），与越界图片混传则整体拒绝且零请求", () =>
+    /## 裁决/.test(dotdotOut) && /## 裁决/.test(caseOut)
+    && scopeErr.test(mixedOut) && drSeen.length === beforeContain + 9);
 
   const beforeMany = drSeen.length;
   const manyOut = await drTool.execute({ subject, images: Array(9).fill(imgUri) }, {});
@@ -350,6 +516,7 @@ try {
     await new Promise((resolve) => s.close(resolve));
   }
   for (const f of bundles) fs.rmSync(f, { force: true });
+  if (outsideDir) fs.rmSync(outsideDir, { recursive: true, force: true });
   fs.rmSync(tmpData, { recursive: true, force: true });
 }
 

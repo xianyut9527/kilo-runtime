@@ -246,6 +246,15 @@ function fixture() {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+// ── 10) 退出码契约:不可读目标必须非 0（静态钉死，权限夹具跨平台不可靠）──
+{
+  console.log("== 10) 不可读计入退出码 ==");
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  t("readErrors 计入 JSON 汇总", /readErrors/.test(src) && /JSON\.stringify\(\{[^}]*readErrors/.test(src));
+  t("不可读优先返回 1（不会被 exit 2 的部分成功掩盖）", /readErrors > 0 \? 1 : \(deleteFailed > 0 \? 2 : 0\)/.test(src));
+  t("瞬时 ENOENT 不计为不可读", /e\?\.code !== "ENOENT"/.test(src));
+}
+
 // ── 汇总 ───────────────────────────────────────────────────
 console.log(`\n${pass} passed, ${fail} failed${fail ? "\nFAILED:\n  " + failed.join("\n  ") : ""}`);
 process.exit(fail ? 1 : 0);

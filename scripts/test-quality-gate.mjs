@@ -19,6 +19,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
+const testDataHome = fs.mkdtempSync(path.join(os.tmpdir(), `qg-data-${process.pid}-`));
+process.env.XDG_DATA_HOME = testDataHome;
 const esbuildBin = path.join(ROOT, "provider/hx-failover/node_modules/esbuild/bin/esbuild");
 if (!fs.existsSync(esbuildBin)) {
   console.error("[test] esbuild 未安装：先在 provider/hx-failover 跑 npm install");
@@ -36,7 +38,7 @@ try {
 }
 
 // 工具函数经 _export 命名空间暴露（非顶层导出——Kilo vE2 会把每个导出函数当工厂调用）
-const { parseReviewVerdict, VERIFY_CMD_RE, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
+const { parseReviewVerdict, VERIFY_CMD_RE, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
     pendingChildrenOf, childUnsettledText, registerChildUnsettled, removeChildUnsettled, childAgeLabel,
     setFileCheck, addHighRisk, rememberCommand, MAX_FILE_CHECKS, MAX_HIGH_RISK, SLEEP_CMD_RE,
     singleModelOf, singleSessionInfoOf, manualReviewOutcome } = mod._export ?? mod;
@@ -120,12 +122,12 @@ t("非 openllamas provider → isSingle 但 pin 空（调用方须显式阻断�
   return r.isSingle === true && r.pin === "" && r.routable === false && r.blocked === true;
 })());
 t("manualReviewOutcome：完整审查头 + 通过才计补审；拒绝/失败/不通过均不计", (() => {
-  const ok = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过" };
+  const ok = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" };
   const failed = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修 X" };
   const inconclusive = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n聚合输出无裁决段" };
   const refused = { output: "dual_review: 单模型会话的选定模型无法解析或不在 openllamas 网关，已拒绝本次审查。" };
   const oneWay = { output: "dual_review: 一路审查失败，无法裁决。幸存方原始结论：" };
-  const noisy = { output: "前置噪音文本\n## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过" };
+  const noisy = { output: "前置噪音文本\n## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" };
   return manualReviewOutcome(ok) === "pass" && manualReviewOutcome(failed) === "fail" &&
     manualReviewOutcome(inconclusive) === "inconclusive" &&
     manualReviewOutcome(refused) === "invalid" && manualReviewOutcome(oneWay) === "invalid" &&
@@ -143,7 +145,45 @@ t("必须修复项为列表形态「- 无 / * none.」→ 空段不误判 fail",
   const b = parseReviewVerdict("## 裁决\n通过\n\n## 必须修复项\n* none.");
   return a.fail === false && b.fail === false;
 })());
+t("必须修复项「无（理由）」带括号说明 → 空段不误判 fail", (() => {
+  const v = parseReviewVerdict("## 裁决\n通过\n\n## 必须修复项\n无（本次无必修项）");
+  return v.fail === false && v.inconclusive === false;
+})());
+t("模板三选项整行回显 → 未作结论（inconclusive），不得默认 PASS", (() => {
+  const v = parseReviewVerdict("## 裁决\n通过 / 有条件通过 / 不通过（三选一）\n\n## 必须修复项\n无");
+  return v.fail === false && v.inconclusive === true;
+})());
+t("明确写出「不通过」（即使带三选一字样）→ fail=true", (() => {
+  const v = parseReviewVerdict("## 裁决\n不通过（三选一）\n\n## 必须修复项\n无");
+  return v.fail === true && v.inconclusive === false;
+})());
+t("裁决段未作结论（无通过/不通过）→ inconclusive 而非静默通过", (() => {
+  const v = parseReviewVerdict("## 裁决\n模型认为基本可接受，细节见下。\n\n## 必须修复项\n无");
+  return v.inconclusive === true && v.undecided === true && v.fail === false;
+})());
+t("否定式通过（未/不能/不予/无法/条件不满足）均不得误判 PASS", () =>
+  ["未通过", "不能通过", "不予通过", "无法通过", "通过条件不满足"].every((word) => {
+    const v = parseReviewVerdict(`## 裁决\n${word}\n\n## 必须修复项\n无`);
+    return v.fail === true && v.inconclusive === false;
+  }));
+t("纯三选一模板（单行/多行）即使必修段为空也不可判，不得默认 PASS", () => {
+  const one = parseReviewVerdict("## 裁决\n通过 / 有条件通过 / 不通过（三选一）\n\n## 必须修复项\n无");
+  const many = parseReviewVerdict("## 裁决\n三选一\n通过\n不通过\n\n## 必须修复项\n无");
+  return one.inconclusive === true && one.fail === false && many.inconclusive === true && many.fail === false;
+});
+t("通过但缺「必须修复项」段 → inconclusive（无法确认无残余）", (() => {
+  const v = parseReviewVerdict("## 裁决\n通过");
+  return v.inconclusive === true && v.missingFixSection === true && v.fail === false;
+})());
+t("回显选项且缺必修段 → inconclusive（无任何可信证据判通过）", (() => {
+  const v = parseReviewVerdict("## 裁决\n三选一：① 通过 ② 不通过");
+  return v.inconclusive === true && v.fail === false;
+})());
 t("裁决不通过 → fail=true", parseReviewVerdict("## 裁决\n不通过 ❌\n\n## 必须修复项\n无").fail === true);
+t("裁决含糊但必修项非空 → fail 优先，不走 inconclusive 放行", (() => {
+  const v = parseReviewVerdict("## 裁决\n尚无明确结论\n\n## 必须修复项\n- 修复鉴权绕过");
+  return v.fail === true && v.inconclusive === false;
+})());
 t("必须修复项非空 → fail=true（即便裁决写通过）", parseReviewVerdict("## 裁决\n通过\n\n## 必须修复项\n- 修复空指针").fail === true);
 t("无裁决段 → inconclusive（上游失败 fail-open）", parseReviewVerdict("dual_review: 正向模型失败").inconclusive === true);
 t("裁决回显选项（三选一）时只看必须修复项段", parseReviewVerdict("## 裁决\n三选一：① 通过 ② 不通过\n\n## 必须修复项\n无").fail === false);
@@ -160,6 +200,35 @@ t("新段序：必须修复项为「无」+ 后续段非空 → fail=false", (()
 })());
 t("新段序：裁决不通过仍 fail=true（新增段不影响裁决判定）",
   parseReviewVerdict("## 裁决\n不通过\n\n## 必须修复项\n- 修 A\n\n## 对质与覆盖\n分歧\n\n## 依据\n理由").fail === true);
+// 2026-12-11 终审必修：审查输出新增「会话执行模型同模」「降级视角」等标记行，不得改变裁决解析；
+// 单路失败的输出（无裁决段）必须仍判 inconclusive，由 quality-gate 失败阶梯收口。
+t("裁决头/标注行（会话执行模型同模、降级复核）不污染解析", (() => {
+  const text = [
+    "## 双向审查裁决（p1 正向 × n1 反向 → agg 裁决）",
+    "> 降级复核：反向 nblind→nvis2（至少一席使用 fallback，不计为完整三族独立交叉验证）",
+    "> 会话执行模型同模（作者自审）：反向 deepseek-v4.1-flash-1017（与本次会话当前执行模型同模，该席结论不构成独立异源意见）",
+    "> 同源复核：正向/反向均为 x（配置或回退后同源，不计为完全独立异源票）",
+    "",
+    "## 裁决",
+    "通过",
+    "",
+    "## 必须修复项",
+    "无",
+  ].join("\n");
+  const v = parseReviewVerdict(text);
+  return v.fail === false && v.inconclusive === false;
+})());
+t("单路失败输出（一路审查失败，无法裁决）→ inconclusive", (() => {
+  const text = [
+    "dual_review: 一路审查失败，无法裁决。幸存方原始结论：",
+    "反向失败（已试 3 个模型）：墙钟预算 480s 到期",
+    "> 会话执行模型同模（作者自审）：反向 deepseek-v4.1-flash-1017（与本次会话当前执行模型同模，该席结论不构成独立异源意见）",
+    "",
+    "幸存方原始结论：正向无遗漏",
+  ].join("\n");
+  const v = parseReviewVerdict(text);
+  return v.inconclusive === true && v.fail === false;
+})());
 
 // ── VERIFY_CMD_RE ──
 t("npm test 命中", VERIFY_CMD_RE.test("npm test"));
@@ -240,6 +309,34 @@ t("exitMasked：行尾悬挂 ||", exitMasked("npm test ||") === true);
 
 // ── hasVerified / verifyFailureOf：结果实证判定 ──
 const mk = (commands, codeEditV) => ({ commands, codeEditV });
+{
+  const s = mk([], 4);
+  s.reviewPending = { editVersion: 4, codeEditV: 4, verdictLine: "不通过", fixSection: "- 修复 X/Y 回归" };
+  await mod._export.requireUnreviewedAcceptance(s, () => {}, 4, "单模型选定模型无法路由");
+  t("requireUnreviewedAcceptance：覆盖旧 FAIL 前保留具体残余项",
+    s.reviewPending?.kind === "unreviewed" &&
+    (s.degradations ?? []).some((d) => String(d).includes("覆盖前轮 FAIL")) &&
+    (s.degradations ?? []).some((d) => String(d).includes("修复 X/Y 回归")));
+
+  const started = Date.now();
+  let timeoutMessage = "";
+  try { await mod._export.withSessionTimeout(new Promise(() => {}), 20, "session.get"); }
+  catch (e) { timeoutMessage = String(e?.message ?? e); }
+  t("withSessionTimeout：本地 session Promise 挂死时按时拒绝",
+    timeoutMessage.includes("session.get timeout(20ms)") && Date.now() - started < 1000);
+
+  const { settleReviewOutcome, settleReviewError } = mod._export;
+  const sStale = mk([], 1);
+  Object.assign(sStale, { reviewGen: 8, dualReviewed: false, reviewPending: null, reviewCache: null, reviewFailedCount: 0 });
+  await settleReviewOutcome(sStale, "## 裁决\n通过\n\n## 必须修复项\n无", "stale-pass", null, 1, 7);
+  t("过期审查结算（generation 不匹配）不得写入 PASS 状态",
+    sStale.dualReviewed === false && sStale.reviewCache === null && sStale.reviewPending === null);
+  const eStale = mk([], 1);
+  Object.assign(eStale, { reviewGen: 8, dualReviewed: false, reviewPending: null, reviewFailedCount: 0 });
+  await settleReviewError(eStale, new Error("stale"), null, 1, 7);
+  t("过期执行异常结算不得写入失败/阻断状态",
+    eStale.dualReviewed === false && eStale.reviewFailedCount === 0 && eStale.reviewPending === null);
+}
 t("跑赢：末次代码编辑后 exit 0", hasVerified(mk([{ cmd: "npm test", exit: 0, editV: 1 }], 1)) === true);
 t("未验证：验证命令 exit 非 0", hasVerified(mk([{ cmd: "npm test", exit: 1, editV: 1 }], 1)) === false);
 t("失败可查：exit 非 0 → verifyFailureOf 命中", (() => {
@@ -264,6 +361,11 @@ t("遮蔽验证（exit 0 已知）不再降级放行：hasRanVerify=false", (() 
 t("exit 未知且未遮蔽：仍降级放行（hasRanVerify=true，不误杀）", (() => {
   const { hasRanVerify } = mod._export;
   return hasRanVerify(mk([{ cmd: "npm test", exit: undefined, editV: 1 }], 1)) === true;
+})());
+t("旧版本验证不再降级放行新代码（unknown/字符串均不算当前版本）", (() => {
+  const { hasRanVerify } = mod._export;
+  return hasRanVerify(mk([{ cmd: "npm test", exit: undefined, editV: 1 }], 2)) === false
+    && hasRanVerify(mk(["npm test"], 1)) === false;
 })());
 t("遮蔽在前、正常验证在后：以正常验证为准放行", (() => {
   const { hasRanVerify } = mod._export;
@@ -299,6 +401,33 @@ t("hasAcceptMarker：对象形态命令命中 review-accepted", hasAcceptMarker(
 t("hasAcceptMarker：旧形态纯字符串仍兼容", hasAcceptMarker(mk(["echo review-accepted: x"])) === true);
 t("hasAcceptMarker：无关命令不误报", hasAcceptMarker(mk([{ cmd: "npm test" }])) === false);
 t("hasAcceptMarker：2026-10-16 收紧——rg 查字面量不获接受语义", hasAcceptMarker(mk([{ cmd: "rg review-accepted" }])) === false);
+// 逃生门按代码版本生效（2026-12-11）：一次 echo 不得豁免后续任意改动。
+t("逃生标记：skip/accept 同版本有效，新代码版本失效", () => {
+  const skip = { cmd: "echo verify-skipped: 当前无环境", editV: 2 };
+  const accept = { cmd: "echo review-accepted: 当前残余", editV: 2 };
+  return hasSkipMarker(mk([skip], 2)) === true && hasAcceptMarker(mk([accept], 2)) === true
+    && hasSkipMarker(mk([skip], 3)) === false && hasAcceptMarker(mk([accept], 3)) === false;
+});
+t("逃生标记：代码编辑后无版本记录不获豁免；纯文档编辑不推进 codeEditV 仍可沿用", () => {
+  const legacySkip = mk(["echo verify-skipped: old"], 2);
+  const legacyAccept = mk([{ cmd: "echo review-accepted: old" }], 2);
+  return hasSkipMarker(legacySkip) === false && hasAcceptMarker(legacyAccept) === false
+    && hasSkipMarker(mk([{ cmd: "echo verify-skipped: same", editV: 2 }], 2)) === true;
+});
+t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信旧测试或旧 skip", () => {
+  const cases = [
+    [mk([], 1), true], // 从未验证
+    [mk([{ cmd: "npm test", exit: 0, editV: 1 }], 2), true], // 旧通过
+    [mk([{ cmd: "npm test", exit: 1, editV: 2 }], 2), true], // 当前失败
+    [mk([{ cmd: "npm test || true", exit: 0, editV: 2 }], 2), true], // 遮蔽
+    [mk([{ cmd: "echo verify-skipped: old", editV: 1 }], 2), true], // 旧跳过
+    [mk([{ cmd: "npm test", exit: 0, editV: 2 }], 2), false], // 当前通过
+    [mk([{ cmd: "npm test", exit: undefined, editV: 2 }], 2), false], // 当前 unknown 保持降级
+    [mk([{ cmd: "echo verify-skipped: current", editV: 2 }], 2), false], // 当前显式跳过
+    [mk([], 0), false], // 无代码编辑
+  ];
+  return cases.every(([s, want]) => verificationDue(s) === want);
+});
 
 // ── 层 3 异步化结算（2026-10-16）：settleReviewOutcome / settleReviewError ──
 // 后台结算路径（output=null）必须不抛（console.error 兜底）；状态迁移与同步路径同构。
@@ -311,10 +440,12 @@ t("hasAcceptMarker：2026-10-16 收紧——rg 查字面量不获接受语义", 
     sfail.reviewPending?.fixSection === "- X 缺测试" && sfail.reviewRounds === 1 && sfail.reviewCache === null);
   const spass = mk([], 2);
   spass.reviewPending = { editVersion: 1, verdictLine: "x", fixSection: "y" };
-  spass.dualReviewed = false; spass.reviewFailedCount = 3;
+  spass.dualReviewed = false; spass.reviewFailedCount = 3; spass.reviewRounds = 1;
   await settleReviewOutcome(spass, "## 裁决\n通过\n\n## 必须修复项\n无", "key-pass", null);
   t("settleReviewOutcome：pass 裁决 → dualReviewed+计数清零+缓存写入（仅 pass 写）",
     spass.dualReviewed === true && spass.dualReviewedAtCodeEditV === 2 && spass.reviewPending === null && spass.reviewFailedCount === 0 && spass.reviewCache?.key === "key-pass");
+  t("settleReviewOutcome：pass 清零轮次（失败链计数不跨闭环累积，防早撞上限放行）",
+    spass.reviewRounds === 0);
   t("settleReviewOutcome：pass 终态同点清 failedAt + 写 outcome=pass（终审必修①）",
     spass.reviewFailedAtCodeEditV === 0 && spass.reviewLastOutcome === "pass");
   const sdeg = mk([], 1);
@@ -438,6 +569,30 @@ t("hasAcceptMarker：2026-10-16 收紧——rg 查字面量不获接受语义", 
     reapStaleInflight(sCorrupt) === true && sCorrupt.reviewInFlight === null && sCorrupt.reviewGen === 3);
 }
 
+// ── 在途审查共享截止与有界等待（2026-12-11 出口闭环简化）──
+{
+  const { reviewWaitRemainingMs, waitForReview } = mod._export;
+  t("reviewWaitRemainingMs：before/after 共用同一绝对截止，不各自重置 780s", () =>
+    reviewWaitRemainingMs({ startedAt: 1000 }, 5000) === 776000
+      && reviewWaitRemainingMs({ startedAt: 1000, deadlineAt: 5000 }, 4500) === 500
+      && reviewWaitRemainingMs({ startedAt: 1000, deadlineAt: 4000 }, 4500) === 0
+      && reviewWaitRemainingMs({ startedAt: 1000, deadlineAt: 9999999 }, 1000) === 780000
+      && reviewWaitRemainingMs(null, 1000) === 0);
+  const okRef = { startedAt: Date.now(), deadlineAt: Date.now() + 1000, promise: Promise.resolve({ ok: true, v: "PASS" }) };
+  const ok = await waitForReview(okRef);
+  t("waitForReview：已落地裁决立即返回完整结果", ok.settled === true && ok.result?.v === "PASS");
+  const rejectRef = { startedAt: Date.now(), promise: Promise.reject(new Error("runner failed")) };
+  const rejected = await waitForReview(rejectRef);
+  t("waitForReview：runner reject 转为失败结果，不甩未处理异常", rejected.settled === true && rejected.result?.ok === false);
+  const pendingRef = { startedAt: Date.now() - 1000, deadlineAt: Date.now() - 1, promise: new Promise(() => {}) };
+  const start = Date.now();
+  const pending = await waitForReview(pendingRef);
+  t("waitForReview：共享预算耗尽立即报未决，不再等第二段 780s", pending.settled === false && Date.now() - start < 500);
+  const qgSource = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  t("交付启动路径有界等待并回显，不再包含「未审先放行」",
+    /const waited = await waitForReview\(ref\)/.test(qgSource) && !qgSource.includes("本次交付按未审先放行"));
+}
+
 // ── reviewSubject（无 git 目录 → 降级路径） ──
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-"));
@@ -546,11 +701,76 @@ t("hasAcceptMarker：2026-10-16 收紧——rg 查字面量不获接受语义", 
   const sBlind = { commands: [], edited: new Set([mine, path.join(tmp, "big.ts"), tail]) };
   const subjectBlind = await reviewSubject(tmp, sBlind, "mine.ts\nbig.ts\ntail.ts");
   t("盲区清单：diff 截断处之后的文件（tail.ts）被显式列出",
-    subjectBlind.includes("盲区清单") && subjectBlind.includes("tail.ts") && subjectBlind.includes("不可判定"));
-  t("盲区清单：basename 已在 shownDiff 的文件（big.ts 头部）不重复列入",
-    !/^- .*big\.ts（未入/m.test(subjectBlind));
+    subjectBlind.includes("盲区清单") && subjectBlind.includes(`- ${tail}（diff 未完整入素材`) && subjectBlind.includes("不可判定"));
+  t("盲区清单：只有 diff 头但 hunk 被截断的 big.ts 仍必须列出",
+    /^- .*big\.ts（diff 未完整入素材/m.test(subjectBlind));
   t("盲区清单：无盲区时不插入该段（单小文件 diff 全可见，输出与旧版一致）", !subject.includes("盲区清单"));
   fs.rmSync(outside, { force: true });
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── reviewSubject：不同目录同名文件不得共享覆盖结论 ──
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-same-basename-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const tracked = path.join(tmp, "lib", "util", "index.ts");
+  const fresh = path.join(tmp, "plugin", "util", "index.ts");
+  fs.mkdirSync(path.dirname(tracked), { recursive: true });
+  fs.mkdirSync(path.dirname(fresh), { recursive: true });
+  fs.writeFileSync(tracked, "export const tracked = 0;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  fs.writeFileSync(tracked, "export const tracked = 1;\n");
+  fs.writeFileSync(fresh, "export const freshPanelMustBeReviewed = 1;\n");
+  const subject = await reviewSubject(tmp, { commands: [], edited: new Set([tracked, fresh]) }, "lib/util/index.ts\nplugin/util/index.ts");
+  t("同名 index.ts：另一文件 diff 中出现 basename 也不能吞掉新文件全文",
+    subject.includes("freshPanelMustBeReviewed") && subject.includes("完整内容——未出现在 diff 中"));
+  t("同名 index.ts：已补全文的新文件不再误报为 diff 盲区",
+    !subject.includes("index.ts（未入 diff/新文件素材"));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── reviewSubject：子目录 workspace 与最终 24K 截断覆盖 ──
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-subdir-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const root = path.join(tmp, "packages", "foo");
+  const tracked = path.join(root, "tracked.ts");
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(tracked, "export const tracked = 0;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  git(["config", "diff.noprefix", "true"]);
+  git(["config", "diff.mnemonicPrefix", "true"]);
+  fs.writeFileSync(tracked, "export const tracked = 1;\n");
+  const subject = await reviewSubject(root, { commands: [], edited: new Set([tracked]) }, "tracked.ts");
+  t("子目录 workspace：repo-root diff 与 workspace 相对路径归一，不误报新文件/盲区",
+    subject.includes("export const tracked = 1;") && !subject.includes("完整内容——未出现在 diff 中") && !subject.includes("盲区清单"));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-total-cut-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const tracked = path.join(tmp, "tracked.ts");
+  fs.writeFileSync(tracked, "export const base = 0;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  fs.writeFileSync(tracked, Array.from({ length: 240 }, (_, i) => `export const line${i} = "${"x".repeat(55)}";\n`).join(""));
+  const freshFiles = Array.from({ length: 8 }, (_, i) => path.join(tmp, `fresh-${i}.ts`));
+  const markers = freshFiles.map((f, i) => {
+    const marker = `FRESH_END_MARKER_${i}`;
+    fs.writeFileSync(f, `${"y".repeat(3000)}\n// ${marker}\n`);
+    return marker;
+  });
+  const subject = await reviewSubject(tmp, { commands: [], edited: new Set([tracked, ...freshFiles]) }, "tracked.ts\nfresh files");
+  const omitted = freshFiles.filter((f, i) => !subject.includes(markers[i]));
+  t("24K 总截断：正文长度受限且至少有新文件确实未完整入素材",
+    subject.length <= 24000 && omitted.length > 0 && subject.includes("盲区清单"));
+  t("24K 总截断：每个未完整入素材的新文件都在盲区中具名，不因 unseenShown 假阳性消失",
+    omitted.every((f) => subject.includes(`${f}（新文件段未完整进入 24K 总素材）`)));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -572,6 +792,22 @@ t("hasAcceptMarker：2026-10-16 收紧——rg 查字面量不获接受语义", 
   const subject = await reviewSubject(tmp, s, files.map((f) => path.basename(f)).join("\n"));
   t("盲区清单：超出 100 文件 diff 上限的文件被列出（f100+）",
     subject.includes("超出 100 文件 diff 上限") && subject.includes("f104.ts"));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── reviewSubject：二轮复审注入上一轮必须修复项（2026-12-11 查漏补缺）──
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-prevfix-"));
+  const f = path.join(tmp, "a.ts");
+  fs.writeFileSync(f, "export const a = 1;\n");
+  const base = { commands: [], edited: new Set([f]) };
+  const first = await reviewSubject(tmp, { ...base, reviewRounds: 0 }, "a.ts");
+  const second = await reviewSubject(tmp, { ...base, reviewRounds: 1, reviewPending: { fixSection: "- 修 A 的空指针" } }, "a.ts");
+  const unreviewed = await reviewSubject(tmp, { ...base, reviewRounds: 1, reviewPending: { kind: "unreviewed", fixSection: "- 修 A" } }, "a.ts");
+  t("二轮 reviewSubject 注入上轮必修项；首轮与 unreviewed 标记不注入", () =>
+    !first.includes("上一轮审查的必须修复项") &&
+    second.includes("上一轮审查的必须修复项") && second.includes("- 修 A 的空指针") &&
+    !unreviewed.includes("上一轮审查的必须修复项"));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -632,6 +868,8 @@ t("diagCovers：文档编辑不数（editVersion 变但 codeEditV 不变）→ �
   const fpCfg = (dual_review) => ({ options: { dual_review } });
   const fpA = await drT.reviewerFingerprint(fpCfg({ positive: "m-a", negative: "m-b", aggregator: "m-c" }));
   t("指纹含版本与模型路由（含 fallback 空位）", /^v=\S+\|p=m-a\|pf=\|n=m-b\|nf=\|a=m-c\|af=$/.test(fpA));
+  t("让位/回试/标注协议已递增审查器版本（旧协议缓存失效）",
+    fpA.startsWith("v=dr-2026-12-11.2|"));
   t("换任一模型 → 指纹变（缓存即失效）",
     fpA !== (await drT.reviewerFingerprint(fpCfg({ positive: "m-x", negative: "m-b", aggregator: "m-c" }))));
   t("换 fallback → 指纹变（兜底路由同样参与缓存键）",
@@ -1186,6 +1424,7 @@ t("reviewFailPrefix：负数/NaN 非法值走判空分支", reviewFailPrefix({ r
         mkMsg("user", "初始需求：实现甲、乙、丙"),
         mkMsg("user", "<system-reminder>噪音块</system-reminder>"),
         mkMsg("user", "[quality-gate 回合出口门禁 #1/2] 注入", "msg_quality_gate_exit_t_1"),
+        mkMsg("user", "[maintenance-heartbeat] 维护告警不是需求", "msg_maintenance_heartbeat_t_1"),
         ...Array.from({ length: 10 }, (_, i) => mkMsg("user", `追加${i}`)),
         mkMsg("user", "<div>最后一条：还要丁</div>"),
         mkMsg("user", "a".repeat(159) + "😀😀"), // 代理对边界：159+emoji → 160 码点截断不碎代理对
@@ -1202,7 +1441,8 @@ t("reviewFailPrefix：负数/NaN 非法值走判空分支", reviewFailPrefix({ r
     const joined = out.context.join("\n");
     t("P3：首条原话必留（任务起源不因超限折叠丢失）", joined.includes("实现甲、乙、丙"));
     t("P3：最近原话保留（<div> 输入不误杀）+ 中段折叠摘要可见", joined.includes("还要丁") && joined.includes("中段") && joined.includes("追加0"));
-    t("P3：注入块（reminder 标签段 / quality-gate 注入）不入原话锚点", !joined.includes("噪音块") && !joined.includes("回合出口门禁"));
+    t("P3：注入块（reminder / quality-gate / maintenance-heartbeat）不入原话锚点",
+      !joined.includes("噪音块") && !joined.includes("回合出口门禁") && !joined.includes("维护告警不是需求"));
     t("P3：折叠时标题标注节选（总数 > 实列行数）", joined.includes("节选"));
     t("P3：截断不碎代理对（emoji 未被切半）",
       !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(joined));
@@ -1289,6 +1529,37 @@ t("reviewFailPrefix：负数/NaN 非法值走判空分支", reviewFailPrefix({ r
     { tool: "task", sessionID: "t-deleg4", args: { subagent_type: "general", description: "auth 高风险实现" } }, { output: "" });
   t("委派工具自身不误记 edited/highRisk（只入 delegated）",
     (sD4?.delegated ?? []).length === 1 && (sD4?.edited?.size ?? 0) === 0 && (sD4?.highRisk?.size ?? 0) === 0);
+
+  await hooks["tool.execute.after"](
+    { tool: "edit", sessionID: "t-manual-fail-cache", args: { filePath: "src/util/review-cache.ts" } }, { output: "" });
+  const sManualFail = mod._export.bucketOf({ sessionID: "t-manual-fail-cache" });
+  sManualFail.dualReviewed = true;
+  sManualFail.dualReviewedAtCodeEditV = sManualFail.codeEditV;
+  sManualFail.reviewLastOutcome = "pass";
+  sManualFail.reviewCache = { key: "same-subject", verdict: "## 裁决\n通过\n\n## 必须修复项\n无" };
+  sManualFail.reviewGen = 7;
+  sManualFail.reviewInFlight = { key: "old", gen: 7, promise: Promise.resolve({ ok: true }), startedAt: Date.now() };
+  await hooks["tool.execute.after"](
+    { tool: "dual_review", sessionID: "t-manual-fail-cache", args: { subject: "same diff" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修复真实回归" },
+  );
+  t("人工 FAIL 撤销旧自动 PASS：清缓存/在途并递增世代，允许同素材自动重审",
+    sManualFail.reviewCache === null && sManualFail.reviewInFlight === null && sManualFail.reviewGen === 8 &&
+    sManualFail.dualReviewed === false && reviewEntryDue(sManualFail) === true);
+
+  const unknownSid = "t-unknown-single-isolation";
+  await hooks["tool.execute.after"](
+    { tool: "edit", sessionID: unknownSid, args: { filePath: "src/auth/unknown-single.ts" } }, { output: "" });
+  await hooks["tool.execute.after"](
+    { tool: "bash", sessionID: unknownSid, args: { command: "npm test" } }, { output: "", exitCode: 0 });
+  const unknownOut = { output: "" };
+  await hooks["tool.execute.after"](
+    { tool: "todowrite", sessionID: unknownSid, args: { todos: [{ content: "完成复杂交付", status: "completed" }] } }, unknownOut);
+  const sUnknown = mod._export.bucketOf({ sessionID: unknownSid });
+  t("session API 不可用且无法判定 single：按未审阻断，不回落配置多模型",
+    sUnknown.reviewPending?.kind === "unreviewed" &&
+    /模型隔离状态不可判定/.test(sUnknown.reviewPending?.verdictLine ?? "") &&
+    !sUnknown.reviewInFlight);
 }
 
 // ── vE2 插件契约（quality-gate.ts 自身）：唯一函数导出 = 工厂 ──
@@ -1333,7 +1604,7 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
   // 手动补审（codeEditV>0 → 置 dualReviewed + 绑定版本）
   await hooks3["tool.execute.after"](
     { tool: "dual_review", sessionID: sessC1, args: { subject: "交付审查" } },
-    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过" });
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" });
   const sC1b = mod._export.bucketOf({ sessionID: sessC1 });
   t("C1：手动补审置 dualReviewed 并绑定 dualReviewedAtCodeEditV（=1）",
     sC1a?.dualReviewed === true && (sC1b?.dualReviewedAtCodeEditV ?? 0) === 1);
@@ -1350,7 +1621,7 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
     { tool: "edit", sessionID: sessC1b, args: { filePath: "src/auth/login.ts" } }, { output: "" });
   await hooks3["tool.execute.after"](
     { tool: "dual_review", sessionID: sessC1b, args: { subject: "交付审查" } },
-    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过" });
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" });
   await hooks3["tool.execute.after"](
     { tool: "edit", sessionID: sessC1b, args: { filePath: "README.md" } }, { output: "" });
   const sC1c = mod._export.bucketOf({ sessionID: sessC1b });
@@ -1437,6 +1708,8 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
     const list = [
       { info: { role: "assistant" }, parts: [{ type: "text", text: "答复" }] },
       { info: { role: "user", id: "msg_quality_gate_exit_x_1" }, parts: [{ type: "text", text: "续跑指令" }] },
+      { info: { role: "user", id: "msg_maintenance_heartbeat_x_1" }, parts: [{ type: "text", text: "[maintenance-heartbeat] 维护告警" }] },
+      { info: { role: "user", id: "msg_other_prefix" }, parts: [{ type: "text", text: "[maintenance-heartbeat] 契约漂移兜底" }] },
       { info: { role: "user" }, parts: [{ type: "text", text: "先看 <system-reminder>x</system-reminder> 然后改 A" }] },
       { info: { role: "user" }, parts: [{ type: "text", text: "<system-reminder>整条注入</system-reminder>" }] },
       { info: { role: "user" }, parts: [{ type: "text", text: "<div>登录页有问题</div>" }] },
@@ -1490,6 +1763,25 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
   t("nudgeText v3：no-checklist 分支含原话与补立清单指引", (() => {
     const x = exitNudgeText(null, 1, "no-checklist", 0, [], Date.now(), ["修 A", "加 B"]);
     return x.includes("层0兜底") && x.includes("修 A") && x.includes("验收清单") && x.includes("仅一次");
+  })());
+  t("verdict v4：无清单/全 cancelled 的验证缺口按 codeEditV 独立提醒，不占共享 cap", (() => {
+    const input = { ...base, undone: null, children: [], noList: false, verificationNeeded: true };
+    const first = exitGateVerdict(mkS({ codeEditV: 3, exitNudges: 2 }), input);
+    const same = exitGateVerdict(mkS({ codeEditV: 3, verifyNudgeV: 3, exitNudges: 2 }), input);
+    const next = exitGateVerdict(mkS({ codeEditV: 4, verifyNudgeV: 3, exitNudges: 2 }), input);
+    return first.act === true && first.reason === "verification-missing"
+      && same.act === false && same.reason === "all-settled"
+      && next.act === true && next.reason === "verification-missing";
+  })());
+  t("verdict v4：验证提醒保留无工作/中止/请示豁免", (() => {
+    const input = { ...base, undone: null, children: [], verificationNeeded: true };
+    return exitGateVerdict(mkS({ codeEditV: 1 }), { ...input, hasWork: false }).reason === "no-work"
+      && exitGateVerdict(mkS({ codeEditV: 1 }), { ...input, aborted: true }).reason === "user-aborted"
+      && exitGateVerdict(mkS({ codeEditV: 1 }), { ...input, askingUser: true }).reason === "awaiting-user";
+  })());
+  t("nudgeText v4：明确 cancelled/无清单不豁免、真实 exit 0 与当前版本 skip 逃生", (() => {
+    const x = exitNudgeText(null, 1, "verification-missing", 0);
+    return x.includes("cancelled") && x.includes("exit 0") && x.includes("verify-skipped") && x.includes("每个代码版本仅一次");
   })());
   t("nudgeText v3：todos-pending 附原话对照段（P1b），无原话时不增段", (() => {
     const x = exitNudgeText([{ status: "pending", content: "验证" }], 1, "todos-pending", 3, [], Date.now(), ["原始请求甲"]);
@@ -1778,6 +2070,25 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
   t("出口门禁：agent=single 层0兜底路径同样生效（无清单+有编辑 → 注入）",
     injected.length === 13 && sSgl2.noListNudged === true);
 
+  // 层2出口（2026-12-11）：cancelled 不是未验证代码的交付豁免；同版本幂等，新版本重新提醒。
+  const sidV = "t-exit-verify-version";
+  const sV = mod._export.bucketOf({ sessionID: sidV });
+  sV.lastTodos = [{ content: "改代码", status: "cancelled" }, { content: "验证", status: "cancelled" }];
+  sV.edited.add("src/v.ts");
+  sV.codeEditV = 1;
+  msgs.set(sidV, plainAssistant("已取消清单并收口"));
+  await idle(sidV);
+  await idle(sidV);
+  t("层2出口：全 cancelled 且未验证 → 注入一次（不占共享 exitNudges）",
+    injected.length === 14 && /层2出口/.test(injected[13].body.parts[0].text)
+      && sV.verifyNudgeV === 1 && (sV.exitNudges ?? 0) === 0);
+  sV.codeEditV = 2;
+  await idle(sidV);
+  t("层2出口：新代码版本重新提醒", injected.length === 15 && sV.verifyNudgeV === 2);
+  sV.commands.push({ cmd: "echo verify-skipped: 当前版本无测试环境", editV: 2 });
+  await idle(sidV);
+  t("层2出口：当前版本显式 skip 后不再提醒", injected.length === 15);
+
   const hooksY = await qgExit({ directory: ROOT });
   let threw = false;
   try { await hooksY.event({ event: { type: "session.idle", properties: { sessionID: "t-exit-no-client" } } }); } catch { threw = true; }
@@ -1820,6 +2131,7 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
   t("命令本体仍入证据池", sSlp.commands.length === 3);
 }
 
+fs.rmSync(testDataHome, { recursive: true, force: true });
 console.log(`\n${fail === 0 ? "✅" : "❌"} quality-gate 回归：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) console.log(`失败用例：\n  - ${failed.join("\n  - ")}`);
-process.exit(fail === 0 ? 0 : 1);
+process.exitCode = fail === 0 ? 0 : 1;

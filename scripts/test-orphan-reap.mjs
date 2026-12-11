@@ -46,9 +46,10 @@ t("日志轮转幂等：并发删除不抛错（无锁 -DbStatus 路径）",
 
 console.log("== 2) win32 只读干跑 ==");
 if (process.platform === "win32") {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "orphan-reap-home-"));
   const runPs = (args) => spawnSync("powershell.exe",
     ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", MAINT, ...args],
-    { encoding: "utf8", timeout: 120000 });
+    { encoding: "utf8", timeout: 120000, env: { ...process.env, KILO_MAINT_STATE_HOME: tempHome } });
   let r = runPs(["-ListOrphans"]);
   const out = (r.stdout || "") + (r.stderr || "");
   t("-ListOrphans 退出码 0", r.status === 0, `status=${r.status}`);
@@ -59,12 +60,13 @@ if (process.platform === "win32") {
   t("-Status 退出码 0", r.status === 0, `status=${r.status}`);
   t("-Status 含开机通道状态行", /\[BOOT\] 开机通道：/.test(so));
   t("-Status 含孤儿收割可见性行", /\[REAP\] (孤儿收割：|最近收割（)/.test(so));
-  const maintDir = path.join(os.homedir(), ".local", "state", "kilo", "maintenance");
+  const maintDir = path.join(tempHome, ".local", "state", "kilo", "maintenance");
   if (fs.existsSync(maintDir)) t("-Status 含状态目录体量行", /\[DIR \] /.test(so));
   else console.log("  skip: 维护目录不存在，跳过 [DIR] 断言");
+  fs.rmSync(tempHome, { recursive: true, force: true });
 } else {
   console.log("  skip: 非 win32 平台跳过动态干跑（静态护栏已覆盖）");
 }
 
 console.log(`\n${pass} passed, ${fail} failed${failed.length ? `；失败：${failed.join(" | ")}` : ""}`);
-process.exit(fail ? 1 : 0);
+process.exitCode = fail ? 1 : 0;

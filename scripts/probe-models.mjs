@@ -12,6 +12,19 @@
 import zlib from "node:zlib";
 import { loadProbeConfig, probeHeaders } from "./lib/probe-config.mjs";
 
+const argv = process.argv.slice(2);
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log("用法: node scripts/probe-models.mjs [--vision] <model[@effort]> [more...]");
+  process.exit(0);
+}
+const unknownFlags = argv.filter((a) => a.startsWith("--") && a !== "--vision");
+if (unknownFlags.length) {
+  console.error(`未知选项：${unknownFlags.join(", ")}（--help 看用法）`);
+  process.exit(2);
+}
+const vision = argv.includes("--vision");
+let specs = argv.filter((a) => a !== "--vision");
+
 // 配置/auth 加载与 probe-cache 共用 scripts/lib/probe-config.mjs（2026-11-17 抽取）；
 // 输出行保持原口径，便于既有排障流程照旧读。
 const { cfg, prov, baseURL, key, authPath } = loadProbeConfig();
@@ -36,9 +49,6 @@ try {
 }
 
 // ② 实弹探测（参数即待测模型，顺序执行防压网关）
-const argv = process.argv.slice(2);
-const vision = argv.includes("--vision");
-let specs = argv.filter((a) => a !== "--vision");
 if (vision && specs.length === 0) specs = Object.keys(prov.models || {});
 
 // 视觉探针夹具：程序化生成纯色 PNG（零依赖，不入库二进制）
@@ -82,22 +92,22 @@ for (const spec of specs) {
   if (effort) body.reasoning_effort = effort;
   const label = effort ? `${m}@${effort}` : m;
   const t0 = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error("probe-timeout-45s")), 45000);
   try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(new Error("probe-timeout-45s")), 45000);
     const r = await fetch(baseURL + "/chat/completions", {
       method: "POST",
       headers: H,
       body: JSON.stringify(body),
       signal: ctl.signal,
     });
-    clearTimeout(timer);
     const ms = Date.now() - t0;
     if (r.ok) {
       const j = await r.json().catch(() => ({}));
-      const c = j.choices && j.choices[0];
+      const c = j.phase || j.error ? null : (j.choices && j.choices[0]);
       const txt = String((c && c.message && c.message.content) || "").trim().slice(0, 40);
-      const verdict = vision ? (/红|red/i.test(txt) ? "VISION-OK  " : "VISION-UNCLEAR") : "ALIVE  ";
+      const alive = !!c && txt.length > 0;
+      const verdict = vision ? (/红|red/i.test(txt) ? "VISION-OK  " : "VISION-UNCLEAR") : (alive ? "ALIVE  " : "DEAD   ");
       console.log(`${verdict}  ${label}  ${ms}ms  finish=${c && c.finish_reason}  reply=${JSON.stringify(txt)}`);
     } else {
       const body2 = (await r.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 180);
@@ -105,5 +115,7 @@ for (const spec of specs) {
     }
   } catch (e) {
     console.log(`ERR    ${label}  ${Date.now() - t0}ms  ${String((e && e.message) || e).slice(0, 120)}`);
+  } finally {
+    clearTimeout(timer);
   }
 }

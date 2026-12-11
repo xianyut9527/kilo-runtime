@@ -54,12 +54,20 @@ export const FALLBACK_TIMEOUT_MS = 300_000;
 export const FALLBACK_CHUNK_TIMEOUT_MS = 60_000;
 const MAX_ATTEMPTS = 3; // 1 次 + 2 次重试
 const BACKOFF_MS = [400, 1200];
+// 已正常收尾但内容不完整的结束原因：输出预算耗尽 / 内容策略截断。只列已知截断语义——
+// 未知取值按「已完整结束」放行，避免把网关的正常结束原因误判为失败。
+const TRUNCATING_FINISH_REASONS = new Set(["length", "max_tokens", "content_filter"]);
 // 503 过载专用退避：对 99% CPU 的网关 400ms 重试=火上浇油；2s/6s 给上游喘息窗口
 const OVERLOAD_BACKOFF_MS = [2000, 6000];
 // 429 共享冷却（2026-11-17 P2-7）：网关限流按 key/账号生效，moa/dual_review 的并行路
 // 各自 400ms 重试只会同步撞墙、放大限流窗口。模块级窗口让所有调用方统一等到同一时刻再发；
 // Retry-After 缺省 5s，叠加 ±20% jitter 防并发路同一毫秒齐发再次触发限流。
+// 2026-12-10 二轮审查：Retry-After 是上游可控值，秒数/HTTP-date 可以给到一年甚至更远；
+// 旧实现直接写进模块级窗口，一次 `Retry-After: 31536000` 会把 moa/dual_review 共享冷却
+// 锁一年。硬上限 120s：远大于正常网关的限流窗口，又保证任何单次 429 不会把后续调用
+// 拖到不可用；真正超出本次请求预算的窗口由 waitRateLimit 快速失败，不靠长睡兜底。
 const RATE_LIMIT_DEFAULT_MS = 5_000;
+const RATE_LIMIT_MAX_MS = 120_000;
 const RATE_LIMIT_JITTER = 0.2;
 let rateLimitUntil = 0;
 // 确定性 HTTP 失败：重试无意义（key 错、模型名错、请求体非法），直接抛
@@ -334,10 +342,16 @@ const ASK_LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 let logDirReady = null;
 
 const ASK_LOG_ACTIONS = new Set(["ask_fail", "body_shrink_retry", "rate_limit_cooldown"]);
-const ASK_LOG_FIELDS = new Set(["action", "model", "status", "error", "elapsedMs", "beforeChars", "afterChars", "bytesBefore", "bytesAfter"]);
+const ASK_LOG_FIELDS = new Set([
+  "action", "model", "status", "error", "elapsedMs", "beforeChars", "afterChars", "bytesBefore", "bytesAfter",
+  // 429 cap 审计（2026-12-10）：原始 Retry-After 与是否被硬上限截断；仍是固定字段，
+  // 不开放通用展开（防上游报文文本混入遥测）。
+  "retryAfterMs", "capped", "capMs",
+]);
 const ASK_LOG_ERRORS = new Set([
   "circuit_open", "request_body_too_large", "model_unavailable",
   "timeout_total", "timeout_idle", "empty_response", "no_body", "network_error",
+  "stream_incomplete",
 ]);
 
 function isAskLogError(value) {
@@ -376,6 +390,9 @@ async function logAskEvent(fields) {
       afterChars: Number.isInteger(fields.afterChars) ? fields.afterChars : undefined,
       bytesBefore: Number.isInteger(fields.bytesBefore) ? fields.bytesBefore : undefined,
       bytesAfter: Number.isInteger(fields.bytesAfter) ? fields.bytesAfter : undefined,
+      retryAfterMs: Number.isFinite(fields.retryAfterMs) ? Math.max(0, Math.round(fields.retryAfterMs)) : undefined,
+      capped: typeof fields.capped === "boolean" ? fields.capped : undefined,
+      capMs: Number.isFinite(fields.capMs) ? Math.max(0, Math.round(fields.capMs)) : undefined,
     };
     const p = join(DATA_DIR, "failover-events.jsonl");
     if (!logDirReady) {
@@ -410,6 +427,7 @@ async function logAskFailure(e, model, elapsedMs) {
   const cls = e?.circuitOpen ? "circuit_open"
     : isBodyTooLarge(e) ? "request_body_too_large"
     : isModelUnavailable(e) ? "model_unavailable"
+    : e?.streamIncomplete ? "stream_incomplete"
     : statusOf(e) != null ? `http_${statusOf(e)}`
     : /总时长超过/.test(String(e?.message ?? "")) ? "timeout_total"
     : /空闲超过/.test(String(e?.message ?? "")) ? "timeout_idle"
@@ -564,12 +582,29 @@ export function clipText(text, limit) {
   return cut + `\n（截断：原始 ${t.length} 字符）`;
 }
 
+// 头+尾保留截断（2026-12-11 查漏补缺）：审查/参考结论的尾部通常是「最终判断」，
+// 只截头部会让聚合席看不到最关键部分。头 60% + 尾 40%，中间标注省略量。
+export function clipTextTail(text, limit) {
+  const t = String(text ?? "");
+  if (t.length <= limit) return t;
+  const headLen = Math.max(0, Math.floor(limit * 0.6));
+  const tailLen = Math.max(0, limit - headLen);
+  let h = t.slice(0, headLen);
+  const last = h.charCodeAt(h.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) h = h.slice(0, -1);
+  let tl = t.slice(t.length - tailLen);
+  const first = tl.charCodeAt(0);
+  if (first >= 0xdc00 && first <= 0xdfff) tl = tl.slice(1);
+  const omitted = t.length - h.length - tl.length;
+  return `${h}\n（截断：中间省略 ${omitted} 字符，保留首尾）\n${tl}`;
+}
+
 function utf8Bytes(text) {
   return Buffer.byteLength(String(text ?? ""), "utf8");
 }
 
 // 图像 part（2026-11-17 P2-5）：只接受 data:image/...;base64 URI——本地文件路径的读取
-// 与 8MB 限额由调用方（dual-review execute）负责，传输层不碰文件系统、不扩大攻击面。
+// 与 512KB 限额由调用方（dual-review execute）负责，传输层不碰文件系统、不扩大攻击面。
 // 非法项过滤而非抛错：图像是增强输入，单张坏图不应让整次审查/聚合失败；过滤后无有效图
 // 则回退原字符串形态，保证纯文本请求形状与旧版逐字节一致。
 function normalizeImageUrl(item) {
@@ -590,13 +625,23 @@ export function buildUserContent(prompt, images) {
 }
 
 // Retry-After 解析：秒数或 HTTP-date（RFC 7231），非法/缺失返回 undefined 交缺省值兜底。
+// 返回原始毫秒值（不在这里截断，便于遥测记录上游原文）；调用方统一经
+// RATE_LIMIT_MAX_MS 截断后再写入共享窗口——解析与最终冷却两处都有硬上限。
+// 极端值防溢出：1e308 秒 ×1000 = Infinity，归一到 MAX_SAFE_INTEGER 后仍会被调用方截断。
 function parseRetryAfterMs(value) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return undefined;
   const sec = Number(raw);
-  if (Number.isFinite(sec) && sec >= 0) return Math.round(sec * 1000);
+  if (Number.isFinite(sec)) {
+    if (sec < 0) return undefined; // 数值非法就走缺省冷却，不得再落入 Date.parse 变成 0
+    const ms = Math.round(sec * 1000);
+    return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+  }
   const at = Date.parse(raw);
-  if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  if (Number.isFinite(at)) {
+    const ms = Math.max(0, at - Date.now());
+    return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+  }
   return undefined;
 }
 
@@ -651,13 +696,18 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
   }
 
   if (!res.ok) {
-    cleanup();
-    const body = await res.text().catch(() => "");
+    let body = "";
+    try { body = await res.text().catch(() => ""); }
+    finally { cleanup(); } // 错误正文也可能挂死：读取期间保留总时长/外部 abort 监听
     const err = Object.assign(new Error(`${model} HTTP ${res.status}: ${body.slice(0, 300)}`), { statusCode: res.status });
     // 429 限流窗口透传给 ask()：Retry-After 原文解析后随错误对象上浮（不消费响应体）。
+    // retryAfterRawMs 保留上游原值供遥测；retryAfterMs 是最终生效值（硬上限 120s）。
     if (res.status === 429) {
       const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
-      if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
+      if (retryAfterMs !== undefined) {
+        err.retryAfterRawMs = retryAfterMs;
+        err.retryAfterMs = Math.min(retryAfterMs, RATE_LIMIT_MAX_MS);
+      }
     }
     // 401 属凭证失效（key 轮换/过期）：立即失效缓存，下次 loadCfg 重读 auth.json（2026-09-22 审查必须项）
     if (res.status === 401) cfgCache = null;
@@ -707,6 +757,10 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
   const decoder = new TextDecoder();
   let buf = "";
   let text = "";
+  // 终局帧（2026-12-11）：完整响应必带非空 finish_reason 或 [DONE]（网关四族实测两者皆有）。
+  // 旧实现不校验——连接干净断开时半截文本被当完整结论返回（审查/裁决缺尾即假结论）。
+  let sawDone = false;
+  let finishReason = "";
   try {
     armIdle();
     while (true) {
@@ -722,26 +776,52 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
         if (!line || line.startsWith(":")) continue;
         if (!line.startsWith("data:")) continue;
         const payload = line.slice(5).trim();
-        if (payload === "[DONE]") { buf = ""; continue; }
+        if (payload === "[DONE]") { sawDone = true; buf = ""; break; }
         let json;
         try { json = JSON.parse(payload); } catch { continue; }
+        // 流内 error 帧（网关限流/内容策略中断时发送）：显式失败——否则「半截内容 + [DONE]」会被
+        // 当完整成功。code/type 只作分类，不落 error.message 原文（上游可能回显请求体片段）。
+        if (json?.error) {
+          throw Object.assign(
+            new Error(`${model}: 流内错误（${String(json.error?.code ?? json.error?.type ?? "unknown")}）`),
+            { streamIncomplete: true },
+          );
+        }
+        if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
+          finishReason = json.choices[0].finish_reason;
+        }
         const delta = json?.choices?.[0]?.delta?.content;
         if (typeof delta === "string" && delta) {
           text += delta;
         }
       }
+      // [DONE] 即协议终局：不等连接关闭（部分网关发完终局帧仍保持 keep-alive，
+      // 旧实现会空等到 idle/total 超时并把完整结果当失败重试）
+      if (sawDone) break;
     }
     // 流结束 flush：最后一块可能不带换行（规范上 SSE 事件以 \n 结尾，但防御非规范上游丢尾包）
     if (buf.trim().startsWith("data:")) {
       const payload = buf.trim().slice(5).trim();
-      if (payload && payload !== "[DONE]") {
-        try {
-          const json = JSON.parse(payload);
+      if (payload === "[DONE]") {
+        sawDone = true;
+      } else if (payload) {
+        let json = null;
+        try { json = JSON.parse(payload); } catch { /* 仅非法 JSON 尾包忽略；结构化 error 必须继续上抛 */ }
+        if (json) {
+          if (json?.error) {
+            throw Object.assign(
+              new Error(`${model}: 流内错误（${String(json.error?.code ?? json.error?.type ?? "unknown")}）`),
+              { streamIncomplete: true },
+            );
+          }
+          if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
+            finishReason = json.choices[0].finish_reason;
+          }
           const delta = json?.choices?.[0]?.delta?.content;
           if (typeof delta === "string" && delta) {
             text += delta;
           }
-        } catch { /* 尾包非法 JSON 则放弃 */ }
+        }
       }
     }
   } finally {
@@ -749,7 +829,21 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
     try { await reader.cancel(); } catch { /* 已结束则忽略 */ }
   }
 
+  // 已正常收尾但输出被预算/内容策略截断：即使正文为空也先按截断处理，避免空响应误判触发同模型重试。
+  if (TRUNCATING_FINISH_REASONS.has(finishReason)) {
+    throw Object.assign(
+      new Error(`${model}: 输出被截断（finish_reason=${finishReason}，已收 ${text.length} 字符）——残缺结果不作完整输出`),
+      { streamIncomplete: true, streamTruncated: true },
+    );
+  }
   if (!text) throw new Error(`${model}: 空响应（流结束无 content）`);
+  // 既无 finish_reason 也无 [DONE] 即连接断开：链路断流（可重试，同模型重试后仍败由上层换候选）。
+  if (!sawDone && !finishReason) {
+    throw Object.assign(
+      new Error(`${model}: 流提前结束（已收 ${text.length} 字符，未见 finish_reason/[DONE]）——疑似链路断流`),
+      { streamIncomplete: true },
+    );
+  }
   return text;
 }
 
@@ -781,17 +875,30 @@ function sleepWithSignal(ms, signal) {
 // 429 共享冷却门：每次 attemptOnce 前等待模块级窗口（所有调用方共享）。
 // 冷却超过本次 ask 剩余预算时快速失败——继续等只会吃光墙钟且没有时间再发请求；
 // 错误带 rateLimitWait 标记，由 ask() 按「网关可达、本次预算不够」中性处理（不重开熔断）。
-async function waitRateLimit(signal, budgetRemainingMs, model) {
-  const waitMs = rateLimitUntil - Date.now();
-  if (waitMs <= 0) return;
-  if (waitMs > budgetRemainingMs) {
-    const e = Object.assign(
-      new Error(`${model}: 429 冷却剩余 ${Math.ceil(waitMs / 1000)}s，超出本次请求剩余预算 ${Math.max(0, Math.floor(budgetRemainingMs / 1000))}s——不再等待`),
-      { rateLimitWait: true, statusCode: 429 },
-    );
-    throw e;
+//
+// 2026-12-10 二轮审查：wait 必须循环重查最新 deadline。旧实现只读一次 rateLimitUntil
+// 就睡到该值；睡眠期间并发的长 429 把窗口延长后，旧实现醒来仍按旧 deadline 发请求，
+// 共享窗口形同虚设。循环版每次醒来重新读取模块级 deadline：
+//   - 窗口被延长 → 按新剩余时间继续睡（仍受本次 budgetDeadline 限制）；
+//   - 新剩余时间 > 本次剩余预算 → 立即 rateLimitWait 失败，绝不二次超预算长睡；
+//   - signal 取消 → sleepWithSignal 原样拒绝，取消语义不变。
+// 多个 waiter 同时醒来齐发不另造机制：窗口创建时已叠加 ±20% jitter，本函数只负责
+// 「不早于 deadline 且不超预算」，不改变现有 jitter 口径。
+async function waitRateLimit(signal, budgetDeadlineMs, model) {
+  for (;;) {
+    const now = Date.now();
+    const waitMs = rateLimitUntil - now;
+    if (waitMs <= 0) return;
+    const budgetRemainingMs = Math.max(0, budgetDeadlineMs - now);
+    if (waitMs > budgetRemainingMs) {
+      const e = Object.assign(
+        new Error(`${model}: 429 冷却剩余 ${Math.ceil(waitMs / 1000)}s，超出本次请求剩余预算 ${Math.floor(budgetRemainingMs / 1000)}s——不再等待`),
+        { rateLimitWait: true, statusCode: 429 },
+      );
+      throw e;
+    }
+    await sleepWithSignal(waitMs, signal);
   }
-  await sleepWithSignal(waitMs, signal);
 }
 
 // 对外接口（兼容旧签名：直接 await 返回字符串）。signal 可选取消透传。
@@ -827,7 +934,8 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
       if (gate === "probe") { holdProbe = true; probeGeneration = cbProbeGeneration; }
       try {
         // 共享 429 冷却：并发 fanout 统一退到同一时刻；超出本次预算则在上游请求前失败。
-        await waitRateLimit(signal, budgetMs - (Date.now() - t0), model);
+        // 传绝对截止时间而非「当前剩余」：waitRateLimit 循环内每次重算剩余预算。
+        await waitRateLimit(signal, t0 + budgetMs, model);
         const text = await attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, signal, images, reasoningEffort });
         // 截止/取消与成功同刻到达：不返回迟到结果（调用方已按取消收口）。
         if (signal?.aborted) {
@@ -848,6 +956,14 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
         }
         // 冷却等待因预算不足失败：网关可达但本次时间窗不够，中性释放 probe，不重开熔断。
         if (e?.rateLimitWait) {
+          cbOnProbeNeutral(holdProbe, probeGeneration);
+          holdProbe = false;
+          await logAskFailure(e, model, Date.now() - t0);
+          throw e;
+        }
+        // 输出被截断（finish_reason=length/content_filter）：确定性问题，同模型重试必然复现，
+        // 不占重试预算——网关可达且正常收尾，中性释放 probe 后快速失败交上层换候选。
+        if (e?.streamTruncated) {
           cbOnProbeNeutral(holdProbe, probeGeneration);
           holdProbe = false;
           await logAskFailure(e, model, Date.now() - t0);
@@ -909,10 +1025,28 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
         if (status === 429) {
           cbOnProbeNeutral(holdProbe, probeGeneration);
           holdProbe = false;
-          const base = Number.isFinite(e?.retryAfterMs) && e.retryAfterMs >= 0 ? e.retryAfterMs : RATE_LIMIT_DEFAULT_MS;
-          const cooldownMs = Math.round(base * (1 - RATE_LIMIT_JITTER + Math.random() * RATE_LIMIT_JITTER * 2));
-          rateLimitUntil = Date.now() + cooldownMs;
-          await logAskEvent({ action: "rate_limit_cooldown", model, status: 429, elapsedMs: cooldownMs });
+          const rawBase = Number.isFinite(e?.retryAfterMs) && e.retryAfterMs >= 0
+            ? e.retryAfterMs
+            : RATE_LIMIT_DEFAULT_MS;
+          // 解析阶段已截断一次（attemptOnce），这里再夹一次：jitter 可能把 120s 放大到
+          // 144s，最终生效窗口必须仍 ≤ RATE_LIMIT_MAX_MS。
+          const base = Math.min(rawBase, RATE_LIMIT_MAX_MS);
+          const jittered = Math.round(base * (1 - RATE_LIMIT_JITTER + Math.random() * RATE_LIMIT_JITTER * 2));
+          const cooldownMs = Math.max(0, Math.min(RATE_LIMIT_MAX_MS, jittered));
+          const rawRetryAfterMs = Number.isFinite(e?.retryAfterRawMs) ? e.retryAfterRawMs : rawBase;
+          const capped = rawRetryAfterMs > RATE_LIMIT_MAX_MS;
+          // 并发 429 只允许延长共享窗口：短 Retry-After 不得覆盖另一路已设置的长窗口
+          // （2026-12-10 二轮审查）。waitRateLimit 会按最终 deadline 重新判断预算。
+          rateLimitUntil = Math.max(rateLimitUntil, Date.now() + cooldownMs);
+          await logAskEvent({
+            action: "rate_limit_cooldown",
+            model,
+            status: 429,
+            elapsedMs: cooldownMs,
+            retryAfterMs: rawRetryAfterMs,
+            capped,
+            capMs: RATE_LIMIT_MAX_MS,
+          });
           const budgetLeft = budgetMs - (Date.now() - t0);
           if (i < maxAttempts - 1 && cooldownMs < budgetLeft) continue;
           await logAskFailure(e, model, Date.now() - t0);
@@ -1016,5 +1150,9 @@ export const _test = {
   // scripts/test-rate-limit.mjs 消费；生产代码不得调用）。
   buildUserContent,
   rateLimitUntil() { return rateLimitUntil; },
+  rateLimitMaxMs: RATE_LIMIT_MAX_MS,
+  // 测试注入共享窗口：验证「长后短不缩短」「等待中延长重查」「延长超预算快速失败」，
+  // 无需真等 120s。生产代码不得调用。
+  setRateLimitUntil(ts) { rateLimitUntil = Number.isFinite(ts) ? ts : 0; },
   resetRateLimit() { rateLimitUntil = 0; },
 };

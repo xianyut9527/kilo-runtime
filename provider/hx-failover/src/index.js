@@ -196,6 +196,145 @@ function withQueuedAckGuard(baseFetch) {
   };
 }
 
+// ── SSE 守卫（2026-12-11 流内 error 帧专项）────────────────────────────
+// 背景：200 + SSE 流中途 data:{"error":{...}} 帧（网关限流/内容策略中断时发送）。
+// OpenAI 兼容 chunk schema 无 error 键，@ai-sdk/openai-compatible 解析时忽略该帧
+// 继续消费，最终半截内容 + 正常终止 = 假成功。lib/hx-client.ts（探测/审查链路）
+// 同日已修（流内 error 帧显式失败）；provider 主链路此前零覆盖——本守卫补齐。
+// 判定与 lib/hx-client.ts:784 完全对齐：data 载荷行 JSON.parse 后顶层 error 真值
+// （null/false/缺省不命中）；content 内嵌转义 JSON（\"error\": 形态，无字面
+// "error": 键锚）parse 后无顶层 error 键，不误报；"error":null falsy 不命中。
+// 守卫包在 fetch 链最外层（queuedAckGuard→echo→gate→compactionEffort 之上）：
+// 直通路径与 gate 替换流（gateStreamRelay 输出）的字节都流经此处，全覆盖。
+// 字节保真：chunk 原样转发，行缓冲仅旁路检测，不重组输出。
+// 终止链路：controller.error(APICallError{200,isRetryable}) —— SDK body 解析层
+// 有两种消费形态：①包装为 200 APICallError（isStreamBreakError 已认）→
+// rewrapStreamBreak → isRetryable=true；②原样传播（守卫的 APICallError 本就
+// isRetryable=true，Kilo 重试门直认）——两条路都到达 Kilo 会话级重试，与断流
+// 同语义（半截内容整条重跑；流未到 finish 工具未执行，无重复副作用）。
+// code/type 只作分类记 failover-events（action:"sse_error_frame"），不落
+// error.message 原文（上游可能回显请求体片段，与 hx-client 同口径）。
+// 重试不按 code 分流（限流/内容策略一律可重试）：守卫层无法把 isRetryable
+// 决策传过 SDK 的 200 包装层；内容策略 error 帧罕见且整条重跑无副作用，
+// Kilo 会话级重试有限次兜底——链路约束下的最优解，分类字段供事后统计。
+// SSE 注释行心跳（arch.abort_mitigation_plan ①）经本次核销不落地：进程内
+// provider 的守卫注入点在 socket 之后，无下游字节层空闲判定器（undici
+// bodyTimeout 作用于 socket 层、chunkTimeout 看门狗在 part 层且 SDK 忽略
+// 注释行不产 part）——无真实防护对象；防隧道掐上游连接需 TCP keepalive/
+// 端点轮换（arch.multi_endpoint_rotation_design 独立改造）。
+const GUARD_LINE_LIMIT = 1 << 20; // 行缓冲封顶：上游不发换行时防无界增长（超限停检保透传，对齐裁决必修项）
+const GUARD_ERROR_ANCHOR = /"error"\s*:/;
+
+function guardErrorOf(payload) {
+  // 快筛无 error 键锚的载荷跳过 JSON.parse（转义形态 \"error\": 无字面 "error":，不进 parse）
+  if (!GUARD_ERROR_ANCHOR.test(payload)) return null;
+  let json;
+  try { json = JSON.parse(payload); } catch { return null; } // 非法 JSON 忽略（对齐 hx-client:781）
+  const err = json?.error;
+  if (!err) return null; // 顶层 error 真值判定（对齐 hx-client:784）；null/false/缺省不命中
+  const of = typeof err === "object" && err !== null ? err : {};
+  return {
+    code: typeof of.code === "string" || typeof of.code === "number" ? String(of.code) : undefined,
+    type: typeof of.type === "string" ? of.type : undefined,
+  };
+}
+
+// 守卫流：pull 模式持有上游 reader。先检后转（裁决必修项：同 chunk 内
+// error+[DONE] 共存时，必须先检测终止，不得先 enqueue 让 SDK 消费出终局）。
+// EOF 冲刷（裁决必修项）：流结束时对残留行缓冲补跑检测——无换行尾 error 帧
+// 不漏检。终态幂等：done/error/cancel 三路统一置 finished，晚到 pull 不再读
+// 上游、晚到 enqueue 包 try/catch（controller 已终态时 enqueue 抛 TypeError
+// 不得外泄崩进程）。
+function sseGuardStream(body, meta) {
+  const reader = body.getReader();
+  const dec = new TextDecoder();
+  let lineBuf = "";
+  let stopScan = false; // 行缓冲超限后停检（保透传，畸形流不再判定）
+  let finished = false;
+  const release = () => {
+    finished = true;
+    Promise.resolve(reader.cancel?.()).catch(() => { /* 取消幂等：流可能已结束 */ });
+  };
+  return new ReadableStream({
+    async pull(controller) {
+      if (finished) return;
+      let r;
+      try { r = await reader.read(); }
+      catch (err) { finished = true; try { controller.error(err); } catch { /* 已终态 */ } return; }
+      if (r.done) {
+        // EOF 冲刷：残留缓冲是无换行尾帧（规范 SSE 事件以 \n 结尾，防御非规范上游）
+        const hit = stopScan ? null : guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
+        finished = true;
+        if (hit) {
+          logFailover({ action: "sse_error_frame", via: "guard_eof", code: hit.code, type: hit.type, ...meta }).catch(() => {});
+          const e = new APICallError({
+            message: `SSE 流尾错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
+            url: meta?.url, statusCode: 200, isRetryable: true,
+          });
+          try { controller.error(e); } catch { /* 已终态 */ }
+          return;
+        }
+        try { controller.close(); } catch { /* 已终态 */ }
+        return;
+      }
+      // 先检后转：旁路行检测命中即终止本跳（含其后字节），不得先透传
+      if (!stopScan) {
+        lineBuf += dec.decode(r.value, { stream: true });
+        if (lineBuf.length > GUARD_LINE_LIMIT) { lineBuf = ""; stopScan = true; }
+        let nl;
+        while (!stopScan && (nl = lineBuf.indexOf("\n")) >= 0) {
+          const line = lineBuf.slice(0, nl).trim(); // \r 一并 trim（CRLF 对齐 hx-client:774）
+          lineBuf = lineBuf.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const hit = guardErrorOf(line.slice(5).trim());
+          if (hit) {
+            release();
+            logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta }).catch(() => {});
+            const e = new APICallError({
+              message: `SSE 流内错误帧（${hit.code ?? hit.type ?? "unknown"}）——半截内容不作完整交付`,
+              url: meta?.url, statusCode: 200, isRetryable: true,
+            });
+            try { controller.error(e); } catch { /* 已终态 */ }
+            return;
+          }
+        }
+      }
+      try { controller.enqueue(r.value); }
+      catch { release(); } // 下游已 cancel：归还上游连接
+    },
+    cancel(reason) {
+      release();
+      return Promise.resolve(reader.cancel?.(reason)).catch(() => { /* 幂等 */ });
+    },
+  });
+}
+
+function withSseGuard(baseFetch, enabled) {
+  const call = baseFetch ?? globalThis.fetch;
+  return async function sseGuardFetch(input, init) {
+    const res = await call(input, init);
+    try {
+      if (!enabled) return res;
+      if (!res || typeof res !== "object" || !res.body) return res;
+      const status = res.status;
+      if (typeof status === "number" && (status < 200 || status >= 300)) return res;
+      // content-type 匹配用 Headers.get（测试替身无实现时返回 undefined → 不激活，恒安全）
+      const ct = String(res.headers?.get?.("content-type") ?? "");
+      if (!/text\/event-stream/i.test(ct)) return res;
+      // body 已替换，content-length 必然失配——复制 headers 时剔除
+      const headers = new Headers(res.headers);
+      try { headers.delete("content-length"); } catch { /* 无该头 */ }
+      return new Response(sseGuardStream(res.body, { url: typeof input === "string" ? input : undefined }), {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    } catch {
+      return res; // 守卫自身故障降级原样（绝不因包装失败破坏请求）
+    }
+  };
+}
+
 function withReasoningEcho(baseFetch) {
   const call = baseFetch ?? globalThis.fetch;
   return async function reasoningEchoFetch(input, init) {
@@ -210,44 +349,146 @@ function withReasoningEcho(baseFetch) {
   };
 }
 
-// ── 压缩请求 effort 保守 clamp（2026-11-17 P1-1：运行时 compaction variant 失效）──
+// ── 压缩请求 effort 保守 clamp（2026-11-17 P1-1；2026-12-10 识别口径重做）──
 // 背景：Kilo 7.8.18 起 agent.compaction.variant 钉选不生效（kilo.db 滚动快照：
 // agent="compaction" 消息实际 variant 为 max/high 绝大多数，配置 low 仅约 2%），
 // 压缩位持续以高推理档跑摘要。运行时暂无 per-agent variant 修复入口，本层在
 // fetch 出口做保守绕行：只改写「压缩形态」请求，其他请求零接触。
 //
-// isCompactionRequest 判定（全部为必要条件）：
-//   1) body 是可解析 JSON 且 messages 为数组；
-//   2) 无 tools（缺省或空数组；带任何工具面一律放行）；
-//   3) stream 不为 true（非流式压缩调用）；
-//   4) max_tokens/max_completion_tokens 存在且 0 < 值 <= 8192（压缩位上限）；
-//   5) 消息文本命中 /compact|summari[sz]e|summary/i。
-// 兜底（刻意写清）：运行时 variant 失效属未知版本行为，真实压缩提示词可能不含
-// 上述关键词；此时若结构条件全中且消息文本 >= 4000 字符（压缩负载天然是大段
-// 会话正文），仍按压缩请求处理。4000 字符门槛用于避免误伤标题/探针等短小的
-// 无工具请求——本绕行宁可漏改，不可把普通小请求的推理档一并压低。
+// 真实请求取证（2026-12-10，kilo.exe 7.8.40 + 本地 fetch 桩，临时 XDG 目录；
+// 自动压缩路径实跑捕获，`kilo run --agent compaction` 交叉验证）：
+//   - stream=true（opencode.log 同口径：message=stream ... agent=compaction mode=primary）；
+//   - max_tokens 由 kilo.exe 预算公式 min(32000, max(1024, context − input − 2048))
+//     决定：200k 上下文压缩位通常 ~32000，4k 夹具下实测 1024——不是固定小值；
+//   - 无 tools（compaction agent 全部工具 false，`kilo debug agent compaction` 可复核）；
+//   - system 消息 = 通用 agent 提示词 + 压缩 agent 提示词，后者稳定包含
+//     "You are a context summarization agent." 与 "Only output the structured summary"；
+//   - user 消息稳定包含 "Here is the conversation so far:"、<conversation> 与
+//     "Create a new anchored summary from the conversation history"；
+//   - reasoning_effort 在实测请求中缺省（variant=high 也未落到 body）——这正是需要
+//     provider 侧补 low 的原因；clamp 会新增该字段。
+// 旧判定要求 `stream !== true` 且 max_tokens<=8192，两条都与真实形态冲突：
+// 真实压缩流式 + 32000 预算 → 永远匹配不到（上线后 failover-events.jsonl 零 clamp 事件）。
+//
+// 新判定（强信号优先，宁漏不误伤）：
+//   1) system 消息命中压缩 agent 提示词 / 结构化摘要尾句 → 直接判定（与 tools/stream/
+//      max_tokens 无关，未来 Kilo 加工具或改预算仍生效）；
+//   2) user 消息命中 "conversation so far + anchored summary"（压缩用户模板）；
+//   3) 无强标记的大段摘要请求只记 near-miss，不 clamp：普通用户的长文总结同样需要
+//      高质量推理，不能因“无 tools + 含 conversation/summary”被静默降档。
+//      提示词改版时通过 near-miss 发现，再按真实新模板补强信号。
+// 遥测（仅形状，不含任何提示词正文，避免隐私与日志体积问题）：
+//   - compaction_effort_clamped：from/to/model/signal/maxTokens/stream/tools/textChars；
+//   - compaction_effort_near_miss：疑似压缩但未改写的原因（already_at_effort /
+//     small_summary_no_marker / large_no_summary_keyword / large_summary_no_context /
+//     large_summary_no_marker / max_tokens_out_of_range），同 model+reason 10 分钟节流。
+const COMPACTION_SYSTEM_MARKER_RE = /context summarization agent|only output the structured summary/i;
+// user 模板拆分两个锚点分别匹配：真实压缩的 <conversation> 负载可达数百 KB，
+// 用「锚点 A 到锚点 B 距离 <= N 字符」的单正则会在长会话上失效。
+const COMPACTION_USER_ANCHOR_RE = /here is the conversation so far:/i;
+const COMPACTION_USER_INSTRUCTION_RE = /create a new anchored summary from the conversation history/i;
 const COMPACTION_TEXT_RE = /compact|summari[sz]e|summary/i;
-const COMPACTION_MAX_TOKENS = 8192;
-const COMPACTION_FALLBACK_TEXT_CHARS = 4000;
+const COMPACTION_CONTEXT_RE = /conversation|session|transcript/i;
+const COMPACTION_FALLBACK_TEXT_CHARS = 20_000;
+const COMPACTION_MAX_OUTPUT_TOKENS = 65_536;
+const COMPACTION_NEAR_MISS_COOLDOWN_MS = 10 * 60_000;
+const compactionNearMissBudget = new Map();
 
-function messageTextOf(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map((part) => (part && typeof part.text === "string" ? part.text : "")).join("\n");
+// 按 part 逐个 test，不做全量 join：compactionEffort 开启时每个请求都会经过这里，
+// 普通长 prompt join 一次就是数百 KB 的无谓分配（工具请求还会在更前面直接返回）。
+function contentTextMatches(content, re) {
+  if (typeof content === "string") return re.test(content);
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (part && typeof part.text === "string" && re.test(part.text)) return true;
+  }
+  return false;
 }
 
-function isCompactionRequest(bodyText) {
+function messagesTextMatches(messages, roles, re) {
+  for (const m of messages) {
+    if (!m) continue;
+    if (roles && !roles.includes(m.role)) continue;
+    if (contentTextMatches(m.content, re)) return true;
+  }
+  return false;
+}
+
+function contentTextChars(content) {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (part && typeof part.text === "string") chars += part.text.length;
+  }
+  return chars;
+}
+
+function messageTextChars(messages) {
+  let chars = 0;
+  for (const m of messages) chars += contentTextChars(m?.content);
+  return chars;
+}
+
+function hasToolSurface(parsed) {
+  const tools = parsed.tools;
+  return Array.isArray(tools) ? tools.length > 0 : tools != null;
+}
+
+// 遥测形状只含计数/标志，绝不携带提示词正文：压缩负载是大段会话，原样落盘既有
+// 隐私风险也会把 failover-events.jsonl 迅速撑大（5MB 轮转）。
+function compactionShapeOf(parsed) {
+  const maxTokens = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? Number.NaN);
+  return {
+    maxTokens: Number.isFinite(maxTokens) ? maxTokens : null,
+    stream: parsed.stream === true,
+    tools: Array.isArray(parsed.tools) ? parsed.tools.length : (parsed.tools == null ? 0 : 1),
+    textChars: messageTextChars(parsed.messages),
+    messages: parsed.messages.length,
+  };
+}
+
+// 返回 null（非聊天体）或 { shape, model, match? , nearMiss? }：
+//   match    = { parsed, signal } → 按压缩请求 clamp；
+//   nearMiss = { reason } → 疑似压缩但未改写，只记节流遥测（不改请求）。
+function classifyCompactionRequest(bodyText) {
   let parsed;
   try { parsed = JSON.parse(bodyText); } catch { return null; }
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.messages)) return null;
-  if (parsed.stream === true) return null;
-  const tools = parsed.tools;
-  if (Array.isArray(tools) ? tools.length > 0 : tools != null) return null;
-  const maxTokens = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? Number.NaN);
-  if (!Number.isFinite(maxTokens) || maxTokens <= 0 || maxTokens > COMPACTION_MAX_TOKENS) return null;
-  const text = parsed.messages.map((m) => messageTextOf(m?.content)).join("\n");
-  if (COMPACTION_TEXT_RE.test(text)) return parsed;
-  return text.length >= COMPACTION_FALLBACK_TEXT_CHARS ? parsed : null;
+  const model = typeof parsed.model === "string" ? parsed.model : null;
+  // 强信号：只认 system/developer 角色——用户把压缩提示词粘进普通提问时不会误伤。
+  // user 模板锚点是第二强信号（仅对无工具面请求检查，见下）。
+  if (messagesTextMatches(parsed.messages, ["system", "developer"], COMPACTION_SYSTEM_MARKER_RE)) {
+    return { shape: compactionShapeOf(parsed), model, match: { parsed, signal: "system_prompt" } };
+  }
+  // 带工具面 = 普通 agent 请求：在扫描 user 正文之前直接返回，避免每步都白扫长 prompt。
+  // 压缩位 agent 全部工具 false；未来若给压缩位加工具，system 提示词强信号仍然兜底。
+  if (hasToolSurface(parsed)) return null;
+  if (
+    messagesTextMatches(parsed.messages, ["user"], COMPACTION_USER_ANCHOR_RE)
+    && messagesTextMatches(parsed.messages, ["user"], COMPACTION_USER_INSTRUCTION_RE)
+  ) {
+    return { shape: compactionShapeOf(parsed), model, match: { parsed, signal: "user_prompt" } };
+  }
+  const shape = compactionShapeOf(parsed);
+  const result = { shape, model };
+  if (!messagesTextMatches(parsed.messages, null, COMPACTION_TEXT_RE)) {
+    // 大段无 summary 关键词文本：可能是提示词改版后的压缩请求——节流记近失配。
+    return shape.textChars >= COMPACTION_FALLBACK_TEXT_CHARS
+      ? { ...result, nearMiss: { reason: "large_no_summary_keyword" } }
+      : result;
+  }
+  if (shape.textChars < COMPACTION_FALLBACK_TEXT_CHARS) {
+    // 标题/摘要等后台短请求也含 summary 关键词——只记近失配（节流），绝不改写。
+    return { ...result, nearMiss: { reason: "small_summary_no_marker" } };
+  }
+  if (!messagesTextMatches(parsed.messages, null, COMPACTION_CONTEXT_RE)) {
+    return { ...result, nearMiss: { reason: "large_summary_no_context" } };
+  }
+  if (shape.maxTokens !== null && shape.maxTokens > COMPACTION_MAX_OUTPUT_TOKENS) {
+    return { ...result, nearMiss: { reason: "max_tokens_out_of_range" } };
+  }
+  return { ...result, nearMiss: { reason: "large_summary_no_marker" } };
 }
 
 // 返回 { changed, from }：from 记录改写前的生效档位（顶层优先，其次 reasoning 对象）。
@@ -269,13 +510,34 @@ function clampCompactionEffort(parsed, effort) {
   return { changed: true, from };
 }
 
+// 近失配遥测节流：同 model+reason 10 分钟一条。标题/摘要等后台短请求可能高频出现，
+// 不节流会把 failover-events.jsonl 刷成噪声；节流只影响诊断，不影响 clamp 行为。
+function logCompactionNearMiss(decision, reason) {
+  const key = `${decision.model ?? "unknown"}:${reason}`;
+  const now = Date.now();
+  if (now - (compactionNearMissBudget.get(key) ?? 0) < COMPACTION_NEAR_MISS_COOLDOWN_MS) return;
+  compactionNearMissBudget.set(key, now);
+  if (compactionNearMissBudget.size > 200) {
+    for (const [k, ts] of compactionNearMissBudget) {
+      if (now - ts >= COMPACTION_NEAR_MISS_COOLDOWN_MS) compactionNearMissBudget.delete(k);
+    }
+  }
+  logFailover({
+    action: "compaction_effort_near_miss",
+    reason,
+    model: decision.model,
+    ...decision.shape,
+  }).catch(() => { /* 遥测失败不影响请求 */ });
+}
+
 function withCompactionEffort(baseFetch, effort) {
   const call = baseFetch ?? globalThis.fetch;
   return async function compactionEffortFetch(input, init) {
     try {
       if (init && typeof init.body === "string" && init.body.length > 0) {
-        const parsed = isCompactionRequest(init.body);
-        if (parsed) {
+        const decision = classifyCompactionRequest(init.body);
+        if (decision?.match) {
+          const { parsed, signal } = decision.match;
           const { changed, from } = clampCompactionEffort(parsed, effort);
           if (changed) {
             init = { ...init, body: JSON.stringify(parsed) };
@@ -283,9 +545,15 @@ function withCompactionEffort(baseFetch, effort) {
               action: "compaction_effort_clamped",
               from,
               to: effort,
-              model: typeof parsed.model === "string" ? parsed.model : null,
+              model: decision.model,
+              signal,
+              ...decision.shape,
             });
+          } else {
+            logCompactionNearMiss(decision, "already_at_effort");
           }
+        } else if (decision?.nearMiss) {
+          logCompactionNearMiss(decision, decision.nearMiss.reason);
         }
       }
     } catch { /* clamp 永不阻断请求 */ }
@@ -1471,11 +1739,11 @@ export function createHxFailover(options) {
 
   // Kilo/自研扩展键不可透传给 @ai-sdk/openai-compatible（SDK 只读已知键，未知键静默丢弃——
   // 但留在 settings 里易被误当 SDK 能力排查，统一剥除；timeout/dual_review 由 plugin 侧直读 kilo.json）
-  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel"];
+  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel", "sseGuard"];
   // thinking 模式 reasoning_content 回传兜底（kilo.json options.reasoningEcho；缺省 = 关闭）
   const reasoningEcho = options?.reasoningEcho === true;
   // 压缩请求 effort clamp（kilo.json options.compactionEffort；缺省 = 关闭）。
-  // 运行时 agent.compaction.variant 钉选失效（7.8.18+）的保守绕行，判定见 isCompactionRequest。
+  // 运行时 agent.compaction.variant 钉选失效（7.8.18+）的保守绕行，判定见 classifyCompactionRequest。
   const compactionEffort = typeof options?.compactionEffort === "string" && options.compactionEffort.trim()
     ? options.compactionEffort.trim()
     : null;
@@ -1488,6 +1756,11 @@ export function createHxFailover(options) {
   if (reasoningEcho) fetchFn = withReasoningEcho(fetchFn);
   if (gateCfg !== null) fetchFn = withReasoningGate(fetchFn, gateCfg);
   if (compactionEffort) fetchFn = withCompactionEffort(fetchFn, compactionEffort);
+  // SSE 守卫（恒开防线，options.sseGuard === false 显式关闭）：包在最外层——
+  // 所有内层（echo/gate/compactionEffort）处理后的字节必经此处，流内 error 帧
+  // 检测两条路径（直通与 relay 泵输出）全覆盖。包装在 queuedAckGuard 之上：
+  // 排队回执是 JSON（content-type 不匹配 text/event-stream），守卫不激活。
+  fetchFn = withSseGuard(fetchFn, options?.sseGuard !== false);
   const sdkOptions = {
     ...rest,
     name,

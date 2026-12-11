@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { _export } from "./single-model.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,6 +32,7 @@ const base = {
     code: { model: "openllamas/deepseek-v4.1-flash-1017", variant: "high" },
     plan: { model: "openllamas/kimi-k3.1-pro", variant: "max" },
     general: { model: "openllamas/deepseek-v4.1-flash-1017", variant: "max" },
+    compaction: { model: "openllamas/deepseek-v4.1-flash-1017", variant: "max" },
   },
   provider: {
     openllamas: {
@@ -46,6 +47,10 @@ const base = {
           positive_fallbacks: ["glm-5.3-flash"],
           negative_fallbacks: ["kimi-k3.1-pro"],
           aggregator_fallbacks: ["deepseek-v4.1-flash-1017"],
+          boundary: "deepseek-v4.1-flash-1017",
+          boundary_fallbacks: ["glm-5.3-flash"],
+          boundary_effort: "high",
+          boundary_timeout_ms: 60000,
         },
       },
       models: {
@@ -86,9 +91,9 @@ for (const name of ["dual_review", "todowrite", "todoread", "goal", "goal_report
 assert.equal(out.compaction.auto, true);
 assert.equal(out.compaction.prune, true);
 assert.equal(out.experimental.task_model_selection, false);
-for (const agent of Object.values(out.agent)) {
+for (const [name, agent] of Object.entries(out.agent)) {
   assert.equal(agent.model, "openllamas/kimi-k3.1-pro");
-  assert.equal(agent.variant, "max");
+  assert.equal(agent.variant, name === "compaction" ? "low" : "max");
 }
 assert.equal(out.agent.plan.mode, "subagent");
 assert.equal(out.agent.plan.hidden, true);
@@ -131,8 +136,22 @@ assert.equal(out.provider.openllamas.options.dual_review.aggregator, "kimi-k3.1-
 assert.deepEqual(out.provider.openllamas.options.dual_review.positive_fallbacks, []);
 assert.deepEqual(out.provider.openllamas.options.dual_review.negative_fallbacks, []);
 assert.deepEqual(out.provider.openllamas.options.dual_review.aggregator_fallbacks, []);
+// 严格档必须关闭 boundary 席（保持 3 次调用），且注册表收敛后不得留下悬空模型引用。
+{
+  const drOut = out.provider.openllamas.options.dual_review;
+  assert.equal(drOut.boundary, "", "boundary 必须清空");
+  assert.deepEqual(drOut.boundary_fallbacks, [], "boundary_fallbacks 必须清空");
+  const registered = new Set(Object.keys(out.provider.openllamas.models));
+  const refs = [drOut.positive, drOut.negative, drOut.aggregator, drOut.boundary].filter(Boolean);
+  for (const key of ["positive_fallbacks", "negative_fallbacks", "aggregator_fallbacks", "boundary_fallbacks"]) {
+    if (Array.isArray(drOut[key])) refs.push(...drOut[key]);
+  }
+  for (const ref of refs) assert.ok(registered.has(ref), `dual_review 存在悬空模型引用：${ref}`);
+  assert.doesNotMatch(JSON.stringify(drOut), /deepseek-v4\.1-flash-1017|glm-5\.3-flash|minimax/,
+    "严格档 dual_review 不得残留非目标模型");
+}
 assert.deepEqual(Object.keys(out.provider.openllamas.models), ["kimi-k3.1-pro"]);
-assert.deepEqual(Object.keys(out.provider.openllamas.models["kimi-k3.1-pro"].variants), ["max"]);
+assert.deepEqual(Object.keys(out.provider.openllamas.models["kimi-k3.1-pro"].variants), ["max", "low"]);
 assert.equal(base.model, "openllamas/deepseek-v4.1-flash-1017");
 assert.equal(base.agent.code.variant, "high");
 assert.equal(validatePinnedConfig(out, { model: "kimi-k3.1-pro", variant: "max" }), true);
@@ -140,10 +159,10 @@ assert.equal(validatePinnedConfig(out, { model: "kimi-k3.1-pro", variant: "max" 
 const noVariant = applySingleModelConfig(base, { model: "kimi-k3.1-pro" });
 assert.equal(noVariant.agent.code.variant, undefined);
 assert.equal(noVariant.agent.single.variant, undefined);
-assert.deepEqual(Object.keys(noVariant.provider.openllamas.models["kimi-k3.1-pro"].variants), []);
+assert.deepEqual(Object.keys(noVariant.provider.openllamas.models["kimi-k3.1-pro"].variants), ["low"]);
 
 const minimal = {
-  provider: { openllamas: { options: {}, models: { "kimi-k3.1-pro": { variants: { max: { reasoningEffort: "max" } } } } } },
+  provider: { openllamas: { options: {}, models: { "kimi-k3.1-pro": { variants: { max: { reasoningEffort: "max" }, low: { reasoningEffort: "low" } } } } } },
 };
 const minimalOut = applySingleModelConfig(minimal, { model: "kimi-k3.1-pro", variant: "max" });
 assert.equal(minimalOut.agent.single.model, "openllamas/kimi-k3.1-pro");
@@ -183,6 +202,36 @@ const missingBuiltIn = structuredClone(out);
 delete missingBuiltIn.agent.ask;
 assert.throws(() => validatePinnedConfig(missingBuiltIn, { model: "kimi-k3.1-pro", variant: "max" }), /agent\.ask 必须显式存在/);
 
+const boundaryTampered = structuredClone(out);
+boundaryTampered.provider.openllamas.options.dual_review.boundary = "deepseek-v4.1-flash-1017";
+assert.throws(() => validatePinnedConfig(boundaryTampered, { model: "kimi-k3.1-pro", variant: "max" }), /dual_review\.boundary/);
+
+const boundaryFbTampered = structuredClone(out);
+boundaryFbTampered.provider.openllamas.options.dual_review.boundary_fallbacks = ["glm-5.3-flash"];
+assert.throws(() => validatePinnedConfig(boundaryFbTampered, { model: "kimi-k3.1-pro", variant: "max" }), /dual_review\.boundary_fallbacks/);
+
+// 指纹不得有 phantom boundary：严格档 boundary 为空后，reviewerFingerprint 不能追加 b/bf 段，
+// 也不能残留已收敛掉的模型名（否则审查缓存键与真实三席路由不一致）。
+{
+  const esbuildBin = path.join(ROOT, "provider/hx-failover/node_modules/esbuild/bin/esbuild");
+  assert.equal(fs.existsSync(esbuildBin), true, "esbuild 未安装：先在 provider/hx-failover 跑 npm install");
+  const drBundle = path.join(os.tmpdir(), `dr-single-model-test-${process.pid}.mjs`);
+  execFileSync(process.execPath, [esbuildBin, path.join(ROOT, "plugin", "dual-review.ts"),
+    "--bundle", "--platform=node", "--format=esm", "--external:node:*", `--outfile=${drBundle}`], { stdio: "inherit" });
+  let drMod;
+  try { drMod = await import(pathToFileURL(drBundle).href); } finally { fs.rmSync(drBundle, { force: true }); }
+  const dr = drMod._export ?? drMod;
+  const fpStrict = await dr.reviewerFingerprint({ options: out.provider.openllamas.options }, "kimi-k3.1-pro");
+  assert.doesNotMatch(fpStrict, /\|b=|\|bf=/, "严格档指纹不得含 phantom boundary 段");
+  assert.doesNotMatch(fpStrict, /deepseek-v4\.1-flash-1017|glm-5\.3-flash|minimax/, "严格档指纹不得引用已收敛模型");
+  const phantomOptions = structuredClone(out.provider.openllamas.options);
+  phantomOptions.dual_review.boundary = "deepseek-v4.1-flash-1017";
+  phantomOptions.dual_review.boundary_fallbacks = ["glm-5.3-flash"];
+  const fpPhantom = await dr.reviewerFingerprint({ options: phantomOptions }, "kimi-k3.1-pro");
+  assert.match(fpPhantom, /\|b=deepseek-v4\.1-flash-1017\|bf=glm-5\.3-flash/);
+  assert.notEqual(fpStrict, fpPhantom);
+}
+
 // skills 的其他键必须保留（只清 paths，不重建整个对象）
 const skillsWithExtra = structuredClone(base);
 skillsWithExtra.skills = { paths: ["skills"], extra: { keep: true } };
@@ -212,6 +261,11 @@ const runSingle = (args) => {
   if (result.error) throw result.error;
   return { ...result, output: `${result.stdout}${result.stderr}` };
 };
+const lockPath = path.join(dataHome, "kilo", "single-model.lock");
+const lockTemps = () => {
+  try { return fs.readdirSync(path.dirname(lockPath)).filter((n) => n.startsWith("single-model.lock.tmp-")); }
+  catch { return []; }
+};
 
 try {
   let result = runSingle(["enter", "--model", "kimi-k3.1-pro", "--variant", "max", "--dry-run"]);
@@ -225,6 +279,13 @@ try {
   const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
   const backupText = fs.readFileSync(state.backupPath, "utf8");
   assert.equal(backupText, originalText);
+  assert.deepEqual(lockTemps(), [], "enter 成功后不得遗留 lock.tmp-*");
+  assert.equal(fs.existsSync(lockPath), false, "enter 成功后必须释放锁");
+
+  result = runSingle(["status"]);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /判定：ACTIVE/);
+  assert.deepEqual(lockTemps(), [], "status 不得创建锁临时文件");
 
   result = runSingle(["enter", "--model", "kimi-k3.1-pro", "--dry-run"]);
   assert.notEqual(result.status, 0);
@@ -253,6 +314,8 @@ try {
   assert.equal(result.status, 0, result.output);
   assert.equal(fs.readFileSync(configPath, "utf8"), originalText);
   assert.equal(fs.existsSync(statePath), false);
+  assert.deepEqual(lockTemps(), [], "restore 成功后不得遗留 lock.tmp-*");
+  assert.equal(fs.existsSync(lockPath), false, "restore 成功后必须释放锁");
 
   const orphaned = JSON.parse(originalText);
   orphaned.provider.openllamas.options.singleModel = "kimi-k3.1-pro";
@@ -264,7 +327,6 @@ try {
   // ── 锁语义（2026-11-02 三模型审查必修项）──
   // 建锁与写 pid 必须原子：读到半截/空锁的并发进程不得直接接管（否则并发多写 kilo.json）；
   // 属主进程已退出或锁损坏时，默认拒绝接管，必须 --force 人工确认。
-  const lockPath = path.join(dataHome, "kilo", "single-model.lock");
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   fs.writeFileSync(configPath, originalText, "utf8");
   fs.writeFileSync(
@@ -277,9 +339,12 @@ try {
   assert.match(result.output, /残留锁/);
   result = runSingle(["enter", "--model", "kimi-k3.1-pro", "--force"]);
   assert.equal(result.status, 0, result.output);
+  assert.deepEqual(lockTemps(), [], "残留锁 --force 接管成功后不得遗留 lock.tmp-*");
   result = runSingle(["restore", "--force"]);
   assert.equal(result.status, 0, result.output);
   assert.equal(fs.readFileSync(configPath, "utf8"), originalText);
+  assert.deepEqual(lockTemps(), [], "锁竞争路径 restore 成功后不得遗留 lock.tmp-*");
+  assert.equal(fs.existsSync(lockPath), false);
 
   fs.writeFileSync(lockPath, "{", "utf8");
   result = runSingle(["restore"]);
@@ -299,6 +364,7 @@ try {
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /放弃恢复/);
   assert.equal(fs.existsSync(statePath), false, "状态必须被解除");
+  assert.deepEqual(lockTemps(), [], "放弃恢复路径不得遗留 lock.tmp-*");
   fs.writeFileSync(configPath, originalText, "utf8");
 
   // UI single 入口文件必须保留质量闭环工具；只读静态断言，防止提示词/权限回退到旧“纯测试”口径。
@@ -312,6 +378,15 @@ try {
     assert.doesNotMatch(fm, new RegExp(`${name}:\\s*deny`), `UI single 不得禁用质量闭环工具 ${name}`);
   }
   assert.match(md, /quality-gate/);
+
+  // /single-strict 命令文档必须与 CLI 契约和 GUIDE 5.2 一致：
+  // 子命令是 status（没有 --status），判定名与脚本输出 ACTIVE/INCONSISTENT/ORPHANED/OFF 对齐。
+  const cmdMd = fs.readFileSync(path.join(ROOT, "command", "single-strict.md"), "utf8");
+  assert.doesNotMatch(cmdMd, /single-model\.mjs"\s+--status\b/, "命令文档不得把 --status 当子命令调用");
+  assert.match(cmdMd, /single-model\.mjs"\s+status/, "命令文档必须使用 status 子命令");
+  assert.match(cmdMd, /ACTIVE \/ INCONSISTENT \/ ORPHANED \/ OFF/);
+  assert.doesNotMatch(cmdMd, /\bLOCKED\b|\bCLEAN\b/, "状态名必须与脚本输出一致");
+  assert.match(cmdMd, /node "\$HOME\/\.config\/kilo\/scripts\/single-model\.mjs"/, "命令文档须使用部署路径（同 GUIDE 5.2）");
 } finally {
   fs.rmSync(tempRoot, { recursive: true, force: true });
 }

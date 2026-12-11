@@ -4,7 +4,7 @@
 // 对照 INSTRUCTIONS「Kilo 配置硬约束」+ 本仓库路由不变式，审计**部署副本**并与 SSOT 模板对齐：
 //   strict JSON / 无 `//` 自定义键 / 无未展开 `~` 路径 / provider.npm 三斜杠 /
 //   权限兜底 `*` 在最前且 deny 不被后续 allow 遮蔽（最后匹配生效）/ agent 模型与 variant 全解析 /
-//   failover 链全注册且全视觉 / modalities⇔attachment 一致 / 审查三席互异 + 引用 ≤5 /
+//   failover 链全注册且全视觉 / modalities⇔attachment 一致 / 审查四席互异 + 引用 ≤6 /
 //   部署与模板路由逐字段一致 / provider spec v3 / 运行时钉选不覆盖路由。
 // 背景：2026-11-14 视觉修复后固化——「配置看起来对」不算证据，规范符合性须可一键复跑。
 // 退出码：全绿 0；任一 FAIL 1（可挂预提交/下发后核对）。
@@ -15,7 +15,11 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = os.homedir();
-const deployedPath = path.join(HOME, ".config", "kilo", "kilo.json");
+const deployedPath = path.join(
+  process.env.KILO_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "kilo"),
+  "kilo.json",
+);
+const configDir = path.dirname(deployedPath);
 const tmplPath = path.join(ROOT, "kilo.json.tmpl");
 
 let pass = 0, fail = 0;
@@ -46,7 +50,8 @@ const tilde = [];
 t("R3 无未展开 `~` 路径（Kilo 不展开 ~）", tilde.length === 0, tilde.join(" | "));
 
 const pv = cfg.provider.openllamas;
-const reg = pv.models;
+const opts = pv.options ?? {};
+const reg = pv.models ?? {};
 const ids = Object.keys(reg);
 t("R4 provider.npm 为 file:///（三斜杠）", String(pv.npm).startsWith("file:///"), pv.npm);
 
@@ -83,7 +88,7 @@ for (const [name, a] of Object.entries(cfg.agent ?? {})) {
 }
 t("R6 agent 模型/variant 全解析", agentIssues.length === 0, agentIssues.join(" | "));
 
-const chain = pv.options.failover.chain.models;
+const chain = opts.failover?.chain?.models ?? [];
 t("R7 failover 链全注册", chain.every((m) => reg[m]), chain.filter((m) => !reg[m]).join(","));
 t("R7b failover 链全视觉可用（末跳不得为盲模型）", chain.every((m) => (reg[m]?.modalities?.input ?? []).includes("image")), chain.filter((m) => !(reg[m]?.modalities?.input ?? []).includes("image")).join(","));
 t("R7c 链互异且 ≥2 跳", new Set(chain).size === chain.length && chain.length >= 2, chain.join(" -> "));
@@ -98,40 +103,142 @@ for (const id of ids) {
 }
 t("R8 modalities⇔attachment 一致（docs 要求同设）", modIssues.length === 0, modIssues.join(" | "));
 
-const dr = pv.options.dual_review, moa = pv.options.moa;
+const dr = opts.dual_review ?? {}, moa = opts.moa ?? {};
 const seats = [dr.positive, dr.negative, dr.aggregator];
 t("R9 审查三席全注册", seats.every((m) => reg[m]), seats.filter((m) => !reg[m]).join(","));
 t("R9b 审查三席互异（防自审）", new Set(seats).size === 3, seats.join("/"));
-const refs = [...(dr.positive_fallbacks ?? []), ...(dr.negative_fallbacks ?? []), ...(dr.aggregator_fallbacks ?? []), ...(dr.boundary_fallbacks ?? []), ...(moa.aggregator_fallbacks ?? []), ...moa.references, moa.aggregator];
+const refs = [...(dr.positive_fallbacks ?? []), ...(dr.negative_fallbacks ?? []), ...(dr.aggregator_fallbacks ?? []), ...(dr.boundary_fallbacks ?? []), ...(moa.aggregator_fallbacks ?? []), ...(moa.reference_fallbacks ?? []), ...(moa.references ?? []), ...(moa.aggregator ? [moa.aggregator] : [])];
 t("R9c fallback/参考席全注册", [...new Set(refs)].every((m) => reg[m]), [...new Set(refs)].filter((m) => !reg[m]).join(","));
-// 可选 boundary 第三视角席（2026-11-23）：非空时须注册且计入 ≤5 引用约束；空=关闭不计。
+// 可选 boundary 第三视角席（2026-11-23）：非空时须注册且计入 ≤6 引用约束；空=关闭不计。
 const boundary = String(dr.boundary ?? "").trim();
-if (boundary) t("R9e boundary 席已注册", Boolean(reg[boundary]), boundary);
+const primarySeats = [...seats, ...(boundary ? [boundary] : [])];
+const mainModel = String(cfg.agent?.[cfg.default_agent ?? "code"]?.model ?? cfg.model ?? "").split("/").pop();
+if (boundary) {
+  t("R9e boundary 席已注册", Boolean(reg[boundary]), boundary);
+  t("R9e2 审查四席互异（boundary 不得兼任正/反/裁决）", new Set(primarySeats).size === primarySeats.length, primarySeats.join("/"));
+  t("R9f boundary 席不与主执行模型同模（防作者模型自审）", boundary !== mainModel, `${boundary} / main=${mainModel}`);
+  // 带图审查按 modalities 过滤盲席；纯文本边界席在图片任务中会静默缺席。
+  t("R9l boundary 席视觉可用（带图审查不缺席）", (reg[boundary]?.modalities?.input ?? []).includes("image"), `${boundary} / main=${mainModel}`);
+}
 const union = new Set([...seats, ...(boundary ? [boundary] : []), ...refs, ...chain, ...Object.values(cfg.agent ?? {}).map((a) => String(a.model ?? "").split("/").pop()).filter(Boolean)]);
-t("R9d 路由引用合计 ≤5", union.size <= 5, `${union.size}: ${[...union].join(",")}`);
+t("R9d 路由引用合计 ≤6", union.size <= 6, `${union.size}: ${[...union].join(",")}`);
+t(
+  "R9g moa 参考席/聚合席配置完整",
+  Array.isArray(moa.references) && moa.references.length >= 2 && new Set(moa.references).size === moa.references.length &&
+    !moa.references.includes(moa.aggregator) && typeof moa.aggregator === "string" && Boolean(reg[moa.aggregator]),
+  `${moa.references?.length ?? 0} references / aggregator=${moa.aggregator ?? "(缺)"}`,
+);
 
-for (const k of ["small_model", "subagent_model"]) {
+// 单点故障下，每个审查席的首选/后备候选不得等于其他主席，否则一路失败就会
+// 让两席同源、削弱交叉验证（运行期虽有降级标注，也不应把可避免的碰撞写进默认配置）。
+// 多席同时故障仍可能共用应急席，由运行期降级标注兜底。
+// 窄例外（2026-12-11）：反向首选为纯文本时，带图任务恒跳过它，视觉 fallback 允许
+// 指向 boundary 席——碰撞只发生在带图任务（运行期标同源复核），换取核心正/反异源。
+const fallbackCollisions = [];
+const fallbackGroups = [
+  ["正向", dr.positive, dr.positive_fallbacks],
+  ["反向", dr.negative, dr.negative_fallbacks],
+  ["裁决", dr.aggregator, dr.aggregator_fallbacks],
+  ...(boundary ? [["边界", boundary, dr.boundary_fallbacks]] : []),
+];
+for (const [label, primary, fallbacks] of fallbackGroups) {
+  for (const fb of Array.isArray(fallbacks) ? fallbacks : []) {
+    if (!primarySeats.some((m) => m !== primary && m === fb)) continue;
+    const negativeVisionFallback = label === "反向" && fb === boundary &&
+      !(reg[primary]?.modalities?.input ?? []).includes("image");
+    if (!negativeVisionFallback) fallbackCollisions.push(`${label} fallback ${fb} 兼任其他主席`);
+  }
+}
+for (const fb of Array.isArray(moa.aggregator_fallbacks) ? moa.aggregator_fallbacks : []) {
+  if ((moa.references ?? []).includes(fb)) fallbackCollisions.push(`moa 聚合 fallback ${fb} 兼任参考席`);
+}
+// 参考席 fallback 同样不得撞参考席/聚合席首选：落地即造成两视角同源（运行期有降级视角
+// 标注，但默认配置不应把可避免的同源写死）。
+for (const fb of Array.isArray(moa.reference_fallbacks) ? moa.reference_fallbacks : []) {
+  if ((moa.references ?? []).includes(fb)) fallbackCollisions.push(`moa 参考 fallback ${fb} 兼任其他参考席`);
+  if (fb === moa.aggregator) fallbackCollisions.push(`moa 参考 fallback ${fb} 兼任聚合席`);
+}
+t("R9h 单点 fallback 不撞其他主席/参考席", fallbackCollisions.length === 0, fallbackCollisions.join(" | "));
+
+// 作者自审不变量（2026-12-11 多模型审查 P0）：审查/参考席的首选与 fallback 都不得落到
+// 默认执行模型——fallback 是正常故障路径，落到作者族会把「多模型复核」静默变成自审。
+const authorRoutes = [];
+const authorGroups = [
+  ["正向", [dr.positive, ...(dr.positive_fallbacks ?? [])]],
+  ["反向", [dr.negative, ...(dr.negative_fallbacks ?? [])]],
+  ["裁决", [dr.aggregator, ...(dr.aggregator_fallbacks ?? [])]],
+  ...(boundary ? [["边界", [boundary, ...(dr.boundary_fallbacks ?? [])]]] : []),
+  ["moa 参考", [...(moa.references ?? []), ...(moa.reference_fallbacks ?? [])]],
+  ["moa 聚合", [moa.aggregator, ...(moa.aggregator_fallbacks ?? [])]],
+];
+for (const [label, models] of authorGroups) {
+  for (const m of models) if (m === mainModel) authorRoutes.push(`${label} ${m}`);
+}
+t("R9k 审查/参考席不含主执行模型（防作者自审）", authorRoutes.length === 0, authorRoutes.join(" | "));
+
+// 质量关键席必须显式档位，且档位在目标模型注册表中真实存在；空串=把审查强度
+// 外包给网关默认值，换网关默认档会静默改变裁决质量。
+const effortIssues = [];
+const checkEffort = (label, models, effort) => {
+  const list = (Array.isArray(models) ? models : [models]).filter(Boolean);
+  if (!effort) { effortIssues.push(`${label}: 未显式配置`); return; }
+  for (const m of list) {
+    if (reg[m] && !reg[m].variants?.[effort]) effortIssues.push(`${label}: ${m} 无 ${effort} 档`);
+  }
+};
+checkEffort("moa.reference", moa.references, moa.reference_effort);
+checkEffort("moa.aggregator", [moa.aggregator, ...(moa.aggregator_fallbacks ?? [])], moa.aggregator_effort);
+checkEffort("dual.positive", [dr.positive, ...(dr.positive_fallbacks ?? [])], dr.positive_effort);
+checkEffort("dual.negative", [dr.negative, ...(dr.negative_fallbacks ?? [])], dr.negative_effort);
+checkEffort("dual.aggregator", [dr.aggregator, ...(dr.aggregator_fallbacks ?? [])], dr.aggregator_effort);
+if (boundary) checkEffort("dual.boundary", [boundary, ...(dr.boundary_fallbacks ?? [])], dr.boundary_effort);
+t("R9i moa/dual 关键席显式 effort 且已注册", effortIssues.length === 0, effortIssues.join(" | "));
+t(
+  "R9j moa 多视角与参考席一一对应",
+  !moa.diversify || (Array.isArray(moa.references) && Array.isArray(moa.perspectives) && moa.perspectives.length === moa.references.length && moa.perspectives.every((p) => typeof p === "string" && p.trim())),
+  `diversify=${moa.diversify} / refs=${moa.references?.length ?? 0} / perspectives=${moa.perspectives?.length ?? 0}`,
+);
+
+for (const k of ["small_model", "subagent_model", "memory_model"]) {
   const v = cfg[k];
   t(`R10 ${k} 已配且在注册表`, Boolean(v) && Boolean(reg[String(v).split("/").pop()]), String(v ?? "(缺)"));
 }
 
-t("R11 无单模型钉扎残留（singleModel/single_model）", !("singleModel" in cfg) && !pv.options.single_model);
-t("R11b 无单模型备份残留", fs.readdirSync(path.join(HOME, ".config", "kilo")).filter((f) => f.startsWith("kilo.json.bak-single")).length === 0);
+t(
+  "R11 无单模型钉扎残留（singleModel/single_model）",
+  !("singleModel" in cfg) && !("singleModel" in opts) && !("single_model" in opts),
+  `provider.openllamas.options.singleModel=${JSON.stringify(opts.singleModel ?? null)}`,
+);
+t("R11b 无单模型备份残留", fs.readdirSync(configDir).filter((f) => f.startsWith("kilo.json.bak-single")).length === 0);
 
 // 部署 vs 模板：安装器会替换路径占位符，故只比对路由相关子树（逐字段）
 const pick = (c) => JSON.stringify({
   agents: Object.fromEntries(Object.entries(c.agent ?? {}).map(([k, v]) => [k, { model: v.model, variant: v.variant }])),
-  failover: c.provider.openllamas.options.failover,
-  moa: c.provider.openllamas.options.moa,
-  dual_review: c.provider.openllamas.options.dual_review,
-  models: Object.fromEntries(Object.entries(c.provider.openllamas.models).map(([k, v]) => [k, { modalities: v.modalities, attachment: v.attachment, variants: v.variants, limit: v.limit }])),
-  small: c.small_model, subagent: c.subagent_model,
+  failover: c.provider.openllamas.options?.failover,
+  moa: c.provider.openllamas.options?.moa,
+  dual_review: c.provider.openllamas.options?.dual_review,
+  models: Object.fromEntries(Object.entries(c.provider.openllamas.models ?? {}).map(([k, v]) => [k, { modalities: v.modalities, attachment: v.attachment, variants: v.variants, limit: v.limit }])),
+  small: c.small_model, subagent: c.subagent_model, memory: c.memory_model,
 });
-t("R12 部署副本与模板路由逐字段一致（零漂移）", pick(cfg) === pick(tmpl), pick(cfg) === pick(tmpl) ? "" : "DRIFT");
+const routeDiff = (a, b, p = "$") => {
+  if (JSON.stringify(a) === JSON.stringify(b)) return "";
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return `${p}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const d = routeDiff(a[k], b[k], `${p}.${k}`);
+    if (d) return d;
+  }
+  return "";
+};
+const drift = routeDiff(JSON.parse(pick(cfg)), JSON.parse(pick(tmpl)));
+t("R12 部署副本与模板路由逐字段一致（零漂移）", !drift, drift);
 
-const v = cfg.agent.verify;
+const v = cfg.agent?.verify ?? {};
 t("R13 verify 座席视觉可用", (reg[String(v.model).split("/").pop()]?.modalities?.input ?? []).includes("image"), `${v.model}@${v.variant}`);
-t("R13b verify description 含 qwen 异源守卫", /qwen4-max/.test(v.description ?? "") && /降级复核/.test(v.description ?? ""));
+const verifyDesc = String(v.description ?? "");
+t(
+  "R13b verify description 含同族(kimi)异源守卫",
+  /同族（kimi）/.test(verifyDesc) && /glm-5\.4@high/.test(verifyDesc) && /minimax-m4@high/.test(verifyDesc) && /降级复核/.test(verifyDesc),
+);
 
 // R13c：verify 只读契约的写通道静态补全（2026-11-17 P2-6）。断言 SSOT 模板而非部署
 // 副本——本次整改明确不改 ~/.config/kilo，部署侧由 install 下发后继承；detail 会点名
@@ -149,9 +256,14 @@ t(
     : (deployedMissingDeny.length ? `部署副本待下发: ${deployedMissingDeny.join(",")}` : ""),
 );
 
-const distPath = path.join(ROOT, "provider", "hx-failover", "dist", "index.js");
-const distOk = fs.existsSync(distPath) && /specificationVersion\s*=\s*"v3"/.test(fs.readFileSync(distPath, "utf8"));
-t("R14 provider 声明 LanguageModel spec v3（v2 会丢 finishReason/usage）", distOk, distOk ? "" : "dist 缺失或非 v3");
+let distPath = "";
+let distOk = false;
+try {
+  const base = String(pv.npm).endsWith("/") ? String(pv.npm) : `${pv.npm}/`;
+  distPath = fileURLToPath(new URL("dist/index.js", base));
+  distOk = fs.existsSync(distPath) && /specificationVersion\s*=\s*"v3"/.test(fs.readFileSync(distPath, "utf8"));
+} catch { distOk = false; }
+t("R14 实际部署 provider 声明 LanguageModel spec v3", distOk, distOk ? distPath : `无效或非 v3: ${distPath || pv.npm}`);
 
 // 运行时钉选优先于 agent.*.model（HISTORY 实证教训）：确认没有静默覆盖本次路由
 const stateDir = path.join(HOME, ".local", "state", "kilo");
@@ -173,4 +285,4 @@ for (const f of ["model.json", "vscode-model.json"]) {
 t("R15 运行时钉选未覆盖路由（model.json/vscode-model.json）", pinIssues.length === 0, pinIssues.join(" | "));
 
 console.log(`\n[audit-config] ${pass} passed, ${fail} failed`);
-process.exit(fail ? 1 : 0);
+process.exitCode = fail ? 1 : 0;

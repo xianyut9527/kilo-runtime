@@ -14,6 +14,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertTestRuntime } from "./runtime-guard.mjs";
+
+// 版本守卫（2026-12-10）：与 test-plugin-contract 对齐到 22.18+/23.6+/24+。
+// 本机 PATH 默认 node 14.17，直接跑会造成环境性假红；版本边界由 test-runtime-guard 覆盖。
+assertTestRuntime();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // .../scripts
 const ROOT = path.dirname(HERE);                            // 仓库根
@@ -29,6 +34,8 @@ for (const f of fs.readdirSync(HERE).filter((n) => /^test-.*\.mjs$/.test(n)).sor
     label: `scripts/${f}`,
     cwd: ROOT,
     args: [...(needsStrip ? ["--experimental-strip-types"] : []), path.join(HERE, f)],
+    // 真实 SQLite/多次完整维护套件在本机实测约 664s；600s 会把正确结果误判为超时。
+    timeoutMs: f === "test-db-maintain.mjs" ? 900_000 : 600_000,
   });
 }
 
@@ -52,13 +59,24 @@ const summaryLine = (s) => {
 
 let pass = 0;
 const failed = [];
+const skipped = [];
+// 显式豁免（可审计）：KILO_TEST_SKIP=逗号分隔的 label 子串。用于本机环境性不可跑项，
+// 必须在输出打印 SKIP 行，不得静默从 jobs 中删除。
+const skipPatterns = String(process.env.KILO_TEST_SKIP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 // 单套件硬上限：防某个测试挂死拖住整轮。2026-11-04 由 180s 上调至 600s——
 // test-db-maintain 加入真实 SQLite 金标准组（真 VACUUM/转换）后单跑可达数分钟，
 // 180s 会把「慢但正确」误判为挂死；上限是兜底不是期望时长，其余套件仍在秒级完成。
 const TEST_TIMEOUT_MS = 600_000;
 console.log(`== 统一离线测试：${jobs.length} 个（node ${process.versions.node}）==`);
 for (const j of jobs) {
-  const r = spawnSync(NODE, j.args, { cwd: j.cwd, encoding: "utf8", timeout: TEST_TIMEOUT_MS });
+  const skipHit = skipPatterns.find((p) => j.label.includes(p));
+  if (skipHit) {
+    skipped.push(j.label);
+    console.log(`  SKIP  ${j.label.padEnd(40)} (KILO_TEST_SKIP=${skipHit})`);
+    continue;
+  }
+  const timeoutMs = j.timeoutMs ?? TEST_TIMEOUT_MS;
+  const r = spawnSync(NODE, j.args, { cwd: j.cwd, encoding: "utf8", timeout: timeoutMs });
   const out = (r.stdout || "") + (r.stderr || "");
   const timedOut = r.error?.code === "ETIMEDOUT" || r.signal === "SIGTERM";
   if (r.status === 0) {
@@ -66,10 +84,10 @@ for (const j of jobs) {
     console.log(`  PASS  ${j.label.padEnd(40)} ${summaryLine(out).slice(0, 56)}`);
   } else {
     failed.push(j.label);
-    console.log(`  FAIL  ${j.label.padEnd(40)} (${timedOut ? `timeout ${TEST_TIMEOUT_MS}ms` : `exit ${r.status}`})`);
+    console.log(`  FAIL  ${j.label.padEnd(40)} (${timedOut ? `timeout ${timeoutMs}ms` : `exit ${r.status}`})`);
     nonEmptyLines(out).slice(-12).forEach((l) => console.log(`        ${l}`));
   }
 }
 
-console.log(`\n${pass}/${jobs.length} 通过${failed.length ? `；失败：${failed.join(", ")}` : "（全绿）"}`);
+console.log(`\n${pass} passed, ${failed.length} failed, ${skipped.length} skipped / ${jobs.length} total${failed.length ? `；失败：${failed.join(", ")}` : ""}`);
 process.exit(failed.length ? 1 : 0);

@@ -1,244 +1,80 @@
 {
-  // ══════════════════════════════════════════════════════════════════
-  // KiloCode 全局配置（SSOT 模板）
-  // 仓库里这份带注释；install 部署时会剥离所有「行首 //」注释行与尾随逗号，
-  // 现网 ~/.config/kilo/kilo.json 保持纯 JSON（Kilo 拒绝自定义键，
-  // 注释键 "//" 会让整份配置失效 —— 所以只能在模板层注释；
-  // 尾随逗号是模板编辑风格，部署侧由 installer 状态机剥离，二者都不落盘）。
-  // 改完跑 ./install.ps1（或 ./install.sh）部署，重启 Kilo 生效。
-  // ══════════════════════════════════════════════════════════════════
+  // KiloCode 全局配置（SSOT 模板）。install 剥离行首 // 注释与尾随逗号；
+  // 部署副本 ~/.config/kilo/kilo.json 必须是纯 JSON（Kilo 不接受注释键）。
+  // 改完跑 ./install.ps1 部署并重启 Kilo。
   "$schema": "https://app.kilo.ai/config.json",
 
-  // ── 模型总开关 ──────────────────────────────────────────────────
-  // 主力执行模型（default_agent=code 绑定它）。deepseek-v4.1-flash-1017：2026-10-20 实测最快档（主力换 deepseek；旧注释 glm-5.3-flash 为换型前记录）
   "model": "openllamas/deepseek-v4.1-flash-1017",
-  // 轻任务模型：起会话标题/摘要等后台活（978fac2 由 minimax-m3 切至 preview；2026-10-23 preview 生产下架，同名替换 minimax-m3.1-flash）
-    "small_model": "openllamas/minimax-m3.1-flash",
-  // 子代理（task 工具派活）默认模型，深度任务时会按 INSTRUCTIONS 升级到 general
+  "small_model": "openllamas/minimax-m3.1-flash",
+  "memory_model": "openllamas/minimax-m3.1-flash",
   "subagent_model": "openllamas/deepseek-v4.1-flash-1017",
-  // 子代理最大嵌套深度（防递归失控）：子→孙 两层封顶
   "subagent_depth": 2,
-  // 无显式指定 agent 时的默认入口
   "default_agent": "code",
 
-  // ── 官方默认模型过滤 ────────────────────────────────────────────
-  // 白名单口径：只启用自研 provider，内置 kilo 网关及 anthropic/openai/google 等
-  // 官方默认模型全部不出现在模型选择器（也堵住环境变量自动探测的 provider）。
-  // 若将来想精确到 provider 内的单个模型，再用 provider 级 whitelist/blacklist（如 "claude-*"）。
   "enabled_providers": ["openllamas"],
 
-  // ── 基础行为 ────────────────────────────────────────────────────
-  // 会话级快照：每次编辑前存档，可回滚（checkpoint 功能）。安全网，性能专项验证后保持开启。
   "snapshot": true,
-  // 扩展自动更新（更新后建议跑 ./install.sh --check 确认渲染一致）
   "autoupdate": true,
-  // 会话分享彻底关闭（不出网）
   "share": "disabled",
-  // 隐私模式：在 TUI 中打码余额、邮箱、团队名等 PII；遥测由 experimental.openTelemetry 控制
   "privacy_mode": true,
-  // 允许模型用网络搜索
   "web_search": true,
-  // 推理块显示档（2026-10-09 定案）：expanded=全文（此前默认，每步刷一大片思考）/
-  // preview=短滚动预览 / headline=只显标题+流式指示器，点开才看全文——零冗余但有心跳，
-  // 不显示冗余思考的同时保留活动指示（v3 透传后思考实时可见，全量显示无信息增量）。
-  // Kilo 原生键（设置界面 Display → Reasoning Blocks 同源），重启 Kilo 生效。
   "reasoning_display": "headline",
-  // 保存后自动跑 formatter（prettier 等）。性能专项验证后保持开启（关它换不来多少速度，还会漂移代码风格）。
   "formatter": true,
-  // LSP 代码智能（跳转/补全/诊断），配合 permission.lsp=allow
   "lsp": true,
-  // 远程控制：常驻云端中继连接，会话事件多一条转发通道（49f8ed9/f3caadd 与模型切换同期引入的
-  // 变慢嫌疑项）。不用手机端盯任务就关；需要时 /remote 临时开
   "remote_control": false,
 
-  // ── 每会话注入的策略文件（认知中心/风险分级/一次性交付/硬约束）──
-  // 注：本文件的普通路径占位符由 installer 替换为实际部署目录的绝对路径（Kilo 不展开 ~，
-  // 必须绝对；用部署目录而非写死 $HOME/.config/kilo，-Target 自定义目录时注入路径才不会分叉）。
-  // provider.npm 专用另一占位符——同一目录的 file:// 基址（installer 计算，POSIX/Windows
-  // 都恰好三斜杠）；两者不可叠着写（file:/// 再拼路径在 POSIX 会叠成四斜杠）。
-  // GLOBAL-NOTES.md 是全自动生长的全局经验层：由 memory-store 从 store（notes.jsonl）编译生成，
-  // agent 写入走 mem_add（勿手工直写），不进下发清单、install 不清理清单外文件；/evolve 定期修剪并升格成熟条目
+  // 会话注入文件。路径占位符由 installer 替换为绝对路径（Kilo 不展开 ~）；
+  // provider.npm 使用另一个 file:// 基址占位符，两者不可叠写。
   "instructions": [
     "__KILO_CONFIG__/INSTRUCTIONS.md",
     "__KILO_CONFIG__/GLOBAL-NOTES.md",
   ],
-  // 技能目录：agent 可按需加载领域知识（技能增删无需改配置）
   "skills": {
     "paths": ["__KILO_HOME__/.agents/skills"],
   },
 
-  // ── 智能体路由（前 6 个是内置 agent 的模型覆盖，verify 是自定义）──
-  // ── 生效模型口径（被引用模型 ≤5；2026-11-14 实际 5 = 2 性价比档 deepseek/minimax + 3 旗舰档 kimi规划裁决/glm红队moa/qwen复核审查正向链末跳）──
-  // 模型怎么选由用户自己的偏好决定：本文件给的是作者的一套默认绑定，用户可按喜好
-  // 改任意 agent 的 model/variant，也可整链换掉。因此本文件是模型**绑定**的唯一真源：
-  // 下方各 agent 字段、provider.options.failover / moa / dual_review 写具体模型；
-  // 仓库文档只讲岗位与档位口径、不复制模型名（避免把作者默认当成唯一方案）。
-  // 例外只有 INSTRUCTIONS.md「模型使用口径」策略快照（换模型时随本文件一并更新）
-  // 与 docs/HISTORY.md 历史记录（保留旧模型名，不回写）。
-  // 两档分工（2026-11-13 多模型强化定稿；2026-11-14 视觉修复微调）：性价比档（deepseek / minimax 两席）
-  // 承担高频与轻量岗位，要快与便宜；旗舰档三族交叉验证——kimi 规划+审查聚合、glm 红队+moa 参考、
-  // qwen 复核+审查正向+链末跳（用户点名 kimi-k3.1/glm-5.3/qwen4 强化；kimi-k3.1 精确 ID 实测
-  // 404 不存在，以 kimi-k3.1-pro 为其可路由代表）。glm-5.3-flash 同日退出路由，注册保留
-  //（手动选择池）。降级期同模型可能兼任两席（≤5 引用约束的鸽笼必然，详见 dual_review 注释），
-  // 正常路径三席三族完全独立。
-  // 分配原则：按模型最强项定岗位，异源只用在有交叉验证价值的岗位（编码/规划/复核/
-  // 深实现/审查面板）；跑腿型轻岗不为了族别多样换模型。注册表条目可多于 5
-  //（2026-10-26 用户明确保留作手动选择池），但被 agent 路由 / failover / moa /
-  // dual_review 引用的合计必须 ≤5。
-  // code         默认执行者：写代码/跑命令，deepseek-v4.1-flash-1017（2026-10-20 实测最快档，主力换 deepseek）。
-  //              ⚠️ 性能红线：主力换型须单变量实测对比（历史 49f8ed9 换型后日常变慢的教训）。
-
-
-  // plan         规划模式：出方案不动手，用 kimi 换个视角思考
-  // general      深度子任务：难啃的实现/分析，deepseek-v4.1-flash-1017@max（2026-10-13 改钉
-  //              deepseek-v4.1-flash@max 对齐 INSTRUCTIONS.md「高风险实现升级执行档」口径，
-  //              2026-10-23 旧名生产下架同名替换；前任 kimi-k2.6@high
-  //              是 2026-10-03 审计改钉——原 k2.8 无可用渠道，failover-events 404 实证；
-  //              再前任注释 glm-5.2 早已 stale。k2.6 时代分母数据：high 档 228 样本零失败，
-  //              max 档 ≥150k 输入 2.56% 猝死且近 7 天 3 例 glm-5.2@max 子代理被 503 秒杀）
-  // explore      探索代理（subagent）：只读侦察，minimax-m3.1-flash@low（2026-10-23 前为
-  //              minimax-m3.1-flash-preview@low，生产下架同名替换；2026-10-17 曾收敛
-  //              deepseek@low，现值以部署配置与 git 历史为准，详见 agent.explore 处注释）
-    // compaction   上下文压缩：钉 deepseek-v4.1-flash-1017 + variant low（2026-10-07 换岗
-    //              deepseek-v4.1-flash，2026-10-23 旧名下架同名替换；kimi-k3 压缩位实测空响应；2026-09-22 空响应专项确立：max 档推理
-    //              吃光输出预算 → 摘要为空 → "empty response"；schema 规定
-    //              variant 仅对 agent 自己配置的 model 生效，model+variant 必须同设，
-    //              详见 agent.compaction 处注释）
-  // orchestrator 多代理编排：拆解任务分派子代理，minimax-m3.1-flash@high（2026-10-25 由 low
-  //              升档；2026-10-23 前为 preview 同名替换；轻决策岗位零分母可接受，
-  //              见 agent.orchestrator 处注释；K3 只留给 plan）
-  // verify       自定义复核代理（subagent）：异源模型 qwen4-max 复核 deepseek 的产出（具备视觉）
-  //              —— 不同厂商交叉验证；edit 与常见 bash 写/破坏通道 deny，
-  //              通用测试执行器保留，只读约束同时依赖提示词与 permission-guard；K3 只留 plan 位
-  // variant 策略（2026-09-24 二轮修正，证伪了「low/medium 零失败」的旧论述）：
-  // kilo.db finish=length 95 条实证（reasoning 吃光输出预算 → "output limit while
-  // reasoning"，正常流结束不触发 failover/重试）按档位分桶：kimi@max 全库 7/964
-  // （≥150k 输入条件猝死率 2.56%），kimi@high 228 条含 85k+ 长输入 183 条全零失败，
-  // kimi@medium 全库 0 次调用（无分母）；网关直连探针 further 证伪「降档缩短推理」：
-  // kimi max/high/medium 在 max_tokens=2048 下全部死亡，reasoning 长度与档位无关。
-  // 故深思考位钉 high（有分母的正面数据），浅思考位钉 low；根治已下沉到 provider
-  // reasoningGate（扣留检测 + 死亡自动扩预算重试，见 provider.openllamas.options 注释）。
+  // 被 agent/failover/moa/dual_review 引用的模型合计 ≤6。
   "agent": {
     "code": {
       "model": "openllamas/deepseek-v4.1-flash-1017",
-      // 常规执行钉 high：保留深推理，同时避免 max 增加的显著首字延迟。
-      // 本机实测 max 档首字延迟显著高于 high，复杂规划仍由 plan@max、
-      // 高风险实现由 general@max + 异源 verify/dual_review 承担。若同任务对照显示质量退化再调整。
       "variant": "high",
     },
     "plan": {
-      // 2026-10-24 用户点名换型：kimi-k3 → kimi-k3.1-pro（上游 /v1/models 实探在册）。
-      // 旧代 kimi-k3 注册表保留作回退口，路由不再引用。
       "model": "openllamas/kimi-k3.1-pro",
-      // 规划位钉 max（2026-09-30，质量顶级口径）：K3 官方 reasoning_effort 默认即
-      // max（低频单发规划，延迟代价小，规划质量向实现质量传递放大）。
-      // ⚠️ 分母口径：kilo.db「85k+ 长输入 183 条零失败 / max ≥150k 猝死 2.56%」
-      // 是 kimi-k2.6 的实测分母，对 K3 不直接适用（K3 本机尚无分母，死亡由
-      // reasoningGate 扩预算+降档重试兜底；K3 系未声明 medium（网关实测 medium 亦可应答，
-      // 2026-11-13 探针；registry 保守三档），重试链降档到 high）。
-      // 原「medium 零失败」论述已证伪（k2.6 时代 medium 全库 0 次调用，无分母）。
       "variant": "max",
     },
     "general": {
-      // 2026-10-13 改钉 deepseek-v4.1-flash@max（高风险实现升级执行档，INSTRUCTIONS.md 口径）；
-      // 2026-10-23 旧名生产下架，同名替换 deepseek-v4.1-flash-1017@max（同族，行为口径不变）；
-      // 前任 kimi-k2.6@high（2026-10-03：k2.8 无渠道 404 no active channel 全天实证，
-      // 深度子代理全靠 failover 兜底跑降级档，故钉回有渠道、有安全分母的 k2.6）
-      // 残余风险登记（2026-10-15 三模型审查 + kilo.db 补证）：同模型大输入高档曾有
-      // 0.48%/call 死亡实证（见 explore 位），general 大输入场景同暴露；14 天分母补证
-      // ≥85k 输入 22 例 0 length 猝死，reasoningGate 扩预算重试兜底在位。若 length
-      // 猝死复发，先降 high 再议换模型。
       "model": "openllamas/deepseek-v4.1-flash-1017",
       "variant": "max",
     },
     "explore": {
-      // 2026-10-20 角色去重：轻岗位改钉 minimax@low（时值 minimax-m3.1-flash-preview；
-      // 2026-10-23 preview 生产下架，同名替换正式版 minimax-m3.1-flash），与主力 deepseek 分族，避免单点。
-      // 2026-10-17 角色路由收敛：qwen3.8-flash → deepseek-v4.1-flash@low。2026-10-16 曾以
-      // 「粗扫最低风险岗位换异族模型」为由改钉 qwen（注册后零分母），本次按「异源只保留在
-      // 有交叉验证价值的岗位」收敛：编码/规划/检查/深度实现/审查面板已覆盖异源需求，只读粗扫
-      // 与压缩同属低风险轻档岗位，厂商切换不产生独立盲区收益，只多担一份零分母风险。
-      // 实证支撑：deepseek@low 已在 compaction 位以 400KB 负载稳定产出（11 跑 0 空响应、
-      // 压缩墙钟最快），大输入低档有地面真值；异常仍由全局 failover 链兜底。
       "model": "openllamas/minimax-m3.1-flash",
       "variant": "low",
     },
     "compaction": {
-      // 压缩是摘要任务，不需要深度推理，钉 low 档。空摘要不是单一成因：
-      // 2026-11-05 五例 part 直录 = length×2 / 摘要落 reasoning、text 仅错误文案×2 /
-      // content-filter×1，不能统称「纯推理打满」（历史 kimi-k3 直连复现见下）。
-      // schema 约束：variant 仅在 agent 用「自己配置的 model」时生效——必须同时钉死
-      // model。7.8.18 实测：model 钉选生效，variant 钉选仍不生效（见下方 2026-11-05 实证）。
-      // 2026-10-07 kimi-k3 → deepseek-v4.1-flash（本行当日被改过两次，此处回滚到实测
-      // 站得住的选项；2026-10-23 旧名生产下架，同名替换 deepseek-v4.1-flash-1017，
-      // 同族同窗口登记 200k/32k，压缩位实测口径沿用）：
-      //  · kimi-k3 在压缩位**实测失败**——本轮直连复现 4 次压缩尺寸（400KB 负载）
-      //    全部命中 opencode.log 的 "Compaction worker returned an empty response",
-      //    content_len=0 且 reasoning 打满 max_tokens=8192；而 deepseek-v4.1-flash
-      //    同一负载稳定产出 195 字摘要、耗时 9.9s（glm-5.3-flash 16.1s / kimi-k3 21.9s
-      //    且空输出）。压缩位空响应 = 会话不收敛 → 每步重新上传全量负载，
-      //    这是「越用越卡」的直接机制。
-      //  · 该模型另有全库最大分母的零空响应记录（11 跑 0 空）与最快的压缩墙钟。
-      //  · kimi-k3 时为 plan 位模型（那一位实跑正常）——本处只动压缩位。
-      //    （2026-10-24 plan 位已换型 kimi-k3.1-pro，见 agent.plan）
-      // 窗口口径：压缩模型窗口 = 会话负载的回收上限；deepseek-v4.1-flash 登记
-      // 200k/32k（与上游实际一致，见 models 表）。越窗的极端会话由「tool_output
-      // 8KB 限流 + failover 换路」兜底，不再靠改这一个数字解决。
-      // 2026-11-05 已证实（agent="compaction" 消息直录，快照随留存窗滚动漂移）：
-      // model 钉选生效（modelID 直录全 deepseek 系）；variant 未按配置 low 执行——
-      // 2292 条快照实际为 max 1382 / high 842 / low 40，余 null/default/medium 28；
-      // explore 对照仅作旁证，不作压缩位因果证明。保留 model+variant 现值（未来版本
-      // 修好即自动受益）；日常避免 max 跑 code 主要为延迟/成本，low 样本少，不据此
-      // 比较各档失败率。空摘要档位为库 5 直证 + 10-27 一例推断，详见 HISTORY。
-      // 2026-11-17 复核（近 30 天快照 2102 条）：max 1037 / high 991 / low 42 /
-      // null 27 / default 5，low 仅 2.0%——运行时 variant 仍失效。绕行：provider 侧
-      // options.compactionEffort 按「无 tools + 小 max_tokens」保守 clamp 压缩请求，
-      // scripts/audit-compaction.mjs 监控 low 占比（当前为保守兜底，非真实修复）。
+      // variant 仅在配置了 model 时生效。
       "model": "openllamas/deepseek-v4.1-flash-1017",
       "variant": "low",
     },
     "orchestrator": {
-      // 2026-10-25 高效率+高质量分档：minimax-m3.1-flash@low → @high。
-      // 编排负责任务拆解与分派，提高到 high；复杂规划仍由 plan@max 承担，避免重复拉满。
-      // K3 仍只用于 plan；preview 生产下架后的正式版同名替换不变。
-      // 2026-11-14 备注（非目标改动，不改行为）：官方 using-agents 文档已将 orchestrator 标记
-      // deprecated（未来版本移除）；实际编排由 code/plan/debug + 原生 task 子代理承担
-      //（subagent_model=deepseek），本 entry 仅为兼容旧调用保留的模型覆盖。
       "model": "openllamas/minimax-m3.1-flash",
       "variant": "high",
     },
     "verify": {
+      // 复核模型应与主执行异源。
       "mode": "subagent",
-      // verify 必须与主力 deepseek 族异源：2026-10-20 主力改 deepseek 后，复核钉异族旗舰。
-      // 2026-11-13 曾升格 glm-5.3；2026-11-14 视觉修复改钉 qwen4-max@high——实弹实证 glm-5.3
-      // 网关渠道纯文本（带图 400 code 1210），视觉复核结构性失明；qwen4-max 视觉实弹 VISION-OK
-      //（红图/大图/多图/@high 全 200）且与 deepseek 异族、旗舰档，引用集不变（≤5）。
-      // 档位：复核位输入天然偏大（大 diff + 会话上下文/截图），保留 high 的思考深度；不钉 max
-      //（max 档大输入 length 猝死有实证）。@high 带图已实弹 200（5.1s）；reasoningGate + failover 兜底在位。
-      // 退化路径：qwen 失败时按全局 failover 链切换，可能落到 deepseek（与主执行同族）→
-      // 异源性静默丢失；配置层无 per-agent 链可钉，故复核结论必须声明实际执行模型，
-      // 同族降级时标注「降级复核」，不计为独立异源票（2026-10-26 同步进 description）。
-      // 反向守卫：若主执行实际模型就是 qwen（用户手选/single/末跳降级），verify 必须 per-call
-      // 切异源（文本任务 glm-5.3@high、视觉任务 kimi-k3.1-pro@high），否则标注「降级复核」。
-      "model": "openllamas/qwen4-max",
-      // 高风险复核保留思考深度 → high（不钉 max：max 档大输入 length 猝死实证在位）。
+      "model": "openllamas/kimi-k3.1-pro",
       "variant": "high",
-      "description": "独立验证视角（异源模型复核高风险改动，只读不改动，具备图像理解能力）。仅在认证/权限/支付/数据迁移/公共契约等高风险改动时按需调用。禁止用 task 的 model/provider/variant 覆盖成与主执行同族的模型；failover 造成同族降级时，结论必须标注「降级复核」，不计为独立异源票。若主执行实际模型为 qwen4-max，须 per-call 改钉异源（文本任务 glm-5.3@high、视觉任务 kimi-k3.1-pro@high），否则同样标注「降级复核」。",
+      "description": "独立验证视角（异源模型复核高风险改动，只读不改动，具备图像理解能力）。仅在认证/权限/支付/数据迁移/公共契约等高风险改动时按需调用。禁止用 task 的 model/provider/variant 覆盖成与主执行同族的模型；failover 造成同族降级时，结论必须标注「降级复核」，不计为独立异源票。若主执行实际模型与 verify 同族（kimi），须 per-call 改钉异源（文本任务 glm-5.4@high、视觉任务 minimax-m4@high），否则同样标注「降级复核」。",
       "permission": {
         "edit": "deny",
         "task": "deny",
-        // 写通道补全（2026-11-17 P2-6）：只读是提示词契约而非进程沙箱，记忆/待办写入
-        // 工具必须静态 deny；只读记忆入口（kilo_memory_recall/mem_search/mem_get）保留。
         "kilo_memory_save": "deny",
         "mem_add": "deny",
         "mem_cite": "deny",
         "mem_flag": "deny",
         "todowrite": "deny",
-        // 只读强制力补全：edit 全禁，bash 堵明确的仓库/文件/磁盘写通道。
-        // node/python/npm test 等通用执行与测试通道保留给验证；这不是进程级沙箱，
-        // 其只读用途由提示词约束，高危内容由 permission-guard 按命令内容二次拦截。
         "bash": {
-          // 复核 agent 不得用 eval/内联脚本绕过只读约束（2026-10-28 部署副本回填）。
           "node -e*": "deny",
           "node --eval*": "deny",
           "node -p*": "deny",
@@ -303,9 +139,6 @@
           "Invoke-Expression(*": "deny",
           "iex *": "deny",
           "iex(*": "deny",
-          // 与全局 permission.bash 同口径回填（2026-10-30 查漏补缺）：计划任务持久化面
-          // 与 shell 包装器载体。verify 只读约束须覆盖全部写/执行逃逸通道——全局 2026-10-28
-          // 新增本组规则时本段未同步，静态层存在缺口（动态 permission-guard 仍在位，此处补齐静态防线）。
           "*et-ScheduledTask*": "deny",
           "*egister-ScheduledTask*": "deny",
           "schtasks /*reate*": "deny",
@@ -323,17 +156,6 @@
       },
     },
     "single": {
-      // 单模型质量闭环模式（2026-11-11 用户裁定「Single 也要走编排优化循环，只是都用选择的模型」）：
-      // 常驻 primary，直接出现在模式选择器；不钉 model/variant——继承模型选择器的当前选择。
-      // todo/goal/dual_review 照常开放，quality-gate 三层门禁与出口注入不再对 single 豁免；
-      // 层 3 自动审查从会话消息提取选定模型，经 runDualReview overrides.single_model 把正/反/裁决
-      // 全席钉到该模型（输出标注「同源复核」），绝不混用配置里的多模型席位。
-      // 仍禁用 task/agent_manager（子代理会引入非选定模型）、moa（多模型聚合）、技能/记忆增强。
-      // failover 链仍生效：流首出现 ⚠️ [failover] 即已换模型，该次结果按混模型处理。
-      // 硬隔离的边界（2026-11-23 实测）：Kilo 7.8.32 无 chat.params / chat.message 钩子，
-      // provider 只拿到配置级 options、拿不到会话身份，因此「按会话关掉降级链」在代码层做不到
-      // （改成「链外模型不降级」会顺带打断 plan 的 kimi 首跳）。真硬隔离用唯一可执行路径：
-      // scripts/single-model.mjs enter/restore（整套配置收敛），入口见 /single-strict 命令。
       "mode": "primary",
       "description": "单模型质量闭环模式：任务链路模型调用（规划/执行/审查/裁决）只用模型选择器选定的当前模型，禁止委派与多模型聚合。",
       "permission": {
@@ -352,50 +174,21 @@
     },
   },
 
-  // ── 上下文压缩（长会话不丢关键信息）─────────────────────────────
   "compaction": {
     "auto": true,
-    // 压缩时顺手裁剪老的工具输出（它们最占空间）
     "prune": true,
-    // 最近 6 轮用户消息保留原文（含其后 assistant/工具回复）
     "tail_turns": 6,
-    // 压缩后最多保 2.4 万 token 的近期内容不进摘要（40000→24000，2026-10-07）。
-    // 与 tool_output 8KB 上限配套：尾巴本身被截断后已很轻，2.4 万足够覆盖最近
-    // 6 轮原文；把省下的 1.6 万 token 让给「压缩后每步重新付费」的常驻负载。
     "preserve_recent_tokens": 24000,
-    // 给压缩过程本身留 3.2 万 token 缓冲（防溢出）
     "reserved": 32000,
-    // 触发阈值（7.6.2 官方字段）= 上下文窗口百分比。
-    // 2026-10-07 还原 85：本机 doom-lock 事件的真实尺寸是 1.25-1.8MB（≈31-45 万
-    // token，见 opencode.log「payload still large after pruning」最大 18.1MB 记录），
-    // 远高于 200k 窗，任何 70/80/85 阈值都拦不住一次 30 万 token 的越窗跃迁——
-    // 降阈值只是让压缩更频繁（每轮一次 low-variant 后台调用），并不解决越窗。
-    // 真正的兜底是 ① tool_output 8KB 让负载涨得慢、② 压缩位模型必须有足够大的窗
-    // （见 agent.compaction 与 models.<compaction model>.limit.context）。
+    // 压缩触发阈值（上下文窗口百分比）。
     "threshold_percent": 85,
   },
 
-  // ── 工具输出截断（防单条输出撑爆上下文）─────────────────────────
-  // 超 800 行或 8KB：全文落盘，只留预览在上下文里（可重读，无损）。
-  // 2026-10-07 实测收口：原 20480B 的单条工具输出 ≈5k token，且**每一步都被完整
-  // 上传一遍**——2026-11-17 口径更正：`cache.write` 恒 0 是 OpenAI 兼容协议常态，
-  // 不代表缓存未命中（scripts/probe-cache.mjs 同前缀双请求曾见 req2 cached_tokens=
-  // 3072/3121 或延迟 3.3s→1.7s；复跑亦有字段全 0 且延迟无显著下降的轮次——缓存会生效
-  // 但不保证每轮上报/命中，长期看 kilo-metrics）；命中部分由上游 KV cache 复用，
-  // 但每步仍上传完整上下文，历史工具输出的常驻体积仍是成本大头。
-  // 实测真实 prompt ≈ p50 100k / p90 146k token（input+cache.read+write，近 3 天
-  // 22.5k 步），p90 单步 32s、p99 184s。
-  // 大头就是历史里堆积的大工具输出：read 一类就累计 406MB（kilo.db 按 tool 分桶），
-  // 今日单条最大 read 输出 373KB。20KB→8KB 让常驻上下文的输出量降到 ≈2k token/条，
-  // 落盘全文仍可重读——这是「每步重新付费」的唯一直接杠杆。
   "tool_output": {
     "max_lines": 800,
     "max_bytes": 8192,
   },
 
-  // ── 文件监视忽略（watcher 不盯这些，省 CPU）────────────────────
-  // glob 语义：根锚定的 node_modules/** 只匹配仓库根，monorepo 子包的同名目录漏盯
-  // → 目录型模式一律 **/ 前缀（**/ 匹配零或多层目录，根与嵌套都命中）
   "watcher": {
     "ignore": [
       "**/node_modules/**",
@@ -407,33 +200,25 @@
       "**/.venv/**",
       "**/build/**",
       "**/target/**",
-      // 构建/测试缓存（2026-09-29 P2 补丁裁决）
       "**/.cache/**",
       "**/.turbo/**",
       "**/.pytest_cache/**",
     ],
   },
 
-  // ── git 提交信息生成规则（中文 commit）──────────────────────────
   "commit_message": {
     "prompt": "根据 staged diff 生成中文 commit message。\n\n要求：\n1. 先分析 diff 内容，识别：修改了哪些文件、什么函数/逻辑、数据流如何变化\n2. type(scope): 标题 ≤50字，无句号\n3. 正文用 bullet 列出具体变更点（每点说明改了什么文件和什么逻辑）\n4. 如果修复了 bug，说明修复了什么问题；如果新增功能，说明新增了什么能力\n5. 仅输出 commit message，不要解释\n\ntype: feat/fix/refactor/perf/test/docs/chore/style\nscope: 核心模块名（如 auth, api, ui, db）",
   },
 
-  // ── 权限（安全核心；规则顺序有官方文档与本机实测双重依据）────────
-  // ① 最后一条匹配者生效 → 兜底 "*" 必须放最前，具体 allow/ask/deny 例外放后
-  // ② --auto 无人值守下 ask 等于 allow → 想真拦必须写 deny
-  // 三道防线：permission-guard 插件(动态) → 本静态规则 → deny 兜底
+  // 规则最后匹配者生效：兜底 "*" 必须最前；--auto 下 ask 等同 allow，想拦必须 deny。
   "permission": {
-    // bash：* 兜底 ask 在最前；具体规则在后覆盖
     "bash": {
       "*": "ask",
-      // 只读 git 操作放行（branch/tag/remote/stash 的破坏性子命令在下方单独降为 ask）
       "git status*": "allow",
       "git diff*": "allow",
       "git log*": "allow",
       "git show*": "allow",
       "git branch*": "allow",
-      // 安全的写操作放行
       "git add*": "allow",
       "git commit*": "allow",
       "git stash*": "allow",
@@ -446,9 +231,6 @@
       "git describe*": "allow",
       "git blame*": "allow",
       "git config --get*": "allow",
-      // 前缀式 allow 会连同子命令一起放行：把删除/强移/丢暂存等破坏性子命令显式降为 ask
-      // （最后匹配生效，必须排在对应 allow 之后）。branch -d 只删已合并分支（提交仍可达），
-      // 不降 ask；-D/--force 等强制形态会丢引用，必须确认。
       "git branch -D*": "ask",
       "git branch --delete*": "ask",
       "git branch -f*": "ask",
@@ -467,7 +249,6 @@
       "git remote rm*": "ask",
       "git stash drop*": "ask",
       "git stash clear*": "ask",
-      // 影响远端/历史的操作要人工确认
       "git push*": "ask",
       "git merge*": "ask",
       "git rebase*": "ask",
@@ -475,9 +256,7 @@
       "git checkout*": "ask",
       "git restore*": "ask",
       "git revert*": "ask",
-      // 不可逆清空工作区：绝对禁止
       "git clean*": "deny",
-      // npm：本地操作放行
       "npm run*": "allow",
       "npm test*": "allow",
       "npm install*": "allow",
@@ -485,11 +264,9 @@
       "npm ls*": "allow",
       "npm view*": "allow",
       "npm outdated*": "allow",
-      // 发布类操作：绝对禁止（发布是不可逆的公开行为）
       "npm publish*": "deny",
       "npm unpublish*": "deny",
       "npm pack*": "deny",
-      // PowerShell 只读命令放行
       "Get-ChildItem *": "allow",
       "Get-Content *": "allow",
       "Get-Item *": "allow",
@@ -498,37 +275,21 @@
       "Test-Path *": "allow",
       "Measure-Object *": "allow",
       "Get-Process *": "allow",
-      // 管道只读段放行（2026-10-15 慢专项）：管道命令被权限系统拆段独立评估，
-      // Select-Object/Sort-Object 等属性选择器此前落到 * 兜底 → ask，导致纯只读
-      // 命令也逐条弹窗（本机单会话 20+ 次 asking 实证）。Format-Table/List 为纯格式化。
-      // ForEach-Object/Where-Object 已于 2026-10-15 经用户裁定放行（见下两条）：
-      // 接受任意 scriptblock 执行面换取减少弹窗；高危内容由 permission-guard 动态拦截。
       "Select-Object *": "allow",
       "Sort-Object *": "allow",
       "Format-Table *": "allow",
       "Format-List *": "allow",
-      // 脚本块管道放行（2026-10-15 用户裁定：接受任意脚本块执行面，换取减少弹窗；
-      // 高危内容仍由 permission-guard 插件动态拦截）
       "ForEach-Object *": "allow",
       "Where-Object *": "allow",
-      // node 任意脚本放行（构建/测试需要；危险操作由插件动态拦）
       "node *": "allow",
       "rg *": "allow",
-      // 验证工具链放行（层 2 要求真跑测试/静态检查；与 node * 同风险级别，
-      // 高危内容由 permission-guard 动态拦截）：bun/bunx/npx（JS 工具链）、
-      // ruff（Python 静态检查）、python（pytest 等）
       "bun *": "allow",
       "bunx *": "allow",
       "npx *": "allow",
       "ruff *": "allow",
       "python *": "allow",
-      // 递归强删：绝对禁止（插件层还会按内容二次拦截）
       "rm -rf *": "deny",
       "Remove-Item -Recurse -Force *": "deny",
-      // Windows 破坏性命令静态拦截（2026-09-29 P2 补丁裁决）：磁盘格式化/分区 + 动态执行。
-      // format 带空格锚定（format C:），Format-Table/Format-List 等只读 cmdlet 连字符形态不命中；
-      // diskpart* 覆盖裸交互模式与 /s 脚本形态；Invoke-Expression/iex 执行任意字符串、
-      // 绕过一切前缀式静态规则，必须 deny（编码/拼接等动态变形由 permission-guard 二次拦截）
       "format *": "deny",
       "format.com *": "deny",
       "Format-Volume*": "deny",
@@ -537,14 +298,11 @@
       "Invoke-Expression(*": "deny",
       "iex *": "deny",
       "iex(*": "deny",
-      // 计划任务持久化面：创建/修改/删除/注册一律 deny（2026-10-28 部署副本回填）。
-      // 用 * 前缀覆盖大小写，避免 JSON 键仅大小写不同（PowerShell 解析器拒绝）。
       "*et-ScheduledTask*": "deny",
       "*egister-ScheduledTask*": "deny",
       "schtasks /*reate*": "deny",
       "schtasks /*elete*": "deny",
       "schtasks /*hange*": "deny",
-      // 只读格式化放行；shell 包装器 deny，防止用 -c/-Command 绕过前缀式静态规则。
       "Out-String *": "allow",
       "bash -c*": "deny",
       "sh -c*": "deny",
@@ -555,23 +313,15 @@
       "powershell -Command*": "deny",
       "powershell -EncodedCommand*": "deny",
     },
-    // 只读类工具全放行
     "read": "allow",
     "glob": "allow",
     "grep": "allow",
     "list": "allow",
-    // 子代理派活放行（配合 subagent_depth=2 防失控）
     "task": "allow",
-    // 文件编辑：* 兜底 ask 最前 → src 放行 → 锁文件全部 deny
-    // （锁文件由包管理器维护，手改必炸；插件层还堵了 sed/node 绕过通道）
-    // 非后缀 .lock 的锁文件单列；一切 *.lock 由末尾兜底 deny 覆盖（最后匹配生效）。
-    // 根路径与 **/ 两种形式并存是刻意防御：权限 glob 引擎对「零层目录」的匹配语义
-    // 未做运行时验证，删掉根形式若引擎不把 **/ 当零层会把根锁文件变成可写。
+    // 锁文件由包管理器维护，禁止手改。
     "edit": {
       "*": "ask",
       "src/**": "allow",
-      // package-lock.json 不以 .lock 结尾，末尾 *.lock 兜底盖不住 → 必须单列。
-      // permission-guard 插件 PROTECTED_PATH 已含它；此处补静态层，使插件被降级禁用时锁文件防线仍独立成立。
       "package-lock.json": "deny",
       "**/package-lock.json": "deny",
       "npm-shrinkwrap.json": "deny",
@@ -585,71 +335,45 @@
       "*.lock": "deny",
       "**/*.lock": "deny",
     },
-    // 访问工作目录之外：要确认
     "external_directory": "ask",
-    // 网络读取/搜索放行（凭证路径由插件拦）
     "webfetch": "allow",
     "websearch": "allow",
-    // MoA 交叉验证工具：要确认（真实计费；--auto 无人值守下 ask 等同放行）
     "moa": "ask",
-    // 双向异源审查（复杂任务交付时正反两路+裁决，3 次上游调用）：
-    // allow = quality-gate 在完成节点由插件直调自动执行（无人工确认、不依赖模型手动调）；
-    // 这是质量自动闭环的通道；模型也可主动调用审查特定方案
     "dual_review": "allow",
-    // 原生记忆读写放行（自我进化的通道，默认 ask 会锁死自主沉淀）
     "kilo_memory_save": "allow",
     "kilo_memory_recall": "allow",
-    // 全局记忆 store 三工具（memory-store 插件：写经验/检索/取全文计反馈，本地零成本零联网）
     "mem_add": "allow",
     "mem_search": "allow",
     "mem_get": "allow",
-    // cite/flag 反馈通道：引用计分与可疑条目标记（flagged 复位走 /evolve 步骤 5）
     "mem_cite": "allow",
     "mem_flag": "allow",
-    // LSP 智能放行
     "lsp": "allow",
-    // 技能加载放行
     "skill": "allow",
-    // Kilo 内置语义检索工具放行（若当前版本提供该工具）；gitnexus MCP 的工具名是
-    // gitnexus_*，不受此键覆盖，未启用时无消费者，启用后按默认 ask 处理。
     "semantic_search": "allow",
-    // Playwright MCP 全部工具要确认（浏览器能干的事太多）
     "playwright_*": "ask",
-    // 待办读写放行（任务管理）
     "todowrite": "allow",
     "todoread": "allow",
-    // 向用户提问放行
     "question": "allow",
-    // 死循环检测放行
     "doom_loop": "allow",
-    // markdown 源渲染放行
     "markdown_source": "allow",
-    // notebook 只读放行，写/执行要确认
     "notebook_read": "allow",
     "notebook_edit": "ask",
     "notebook_execute": "ask",
   },
 
-  // ── MCP 服务器（外挂工具集，工具名前缀 = 服务器名）───────────────
-  // 性能口径：每个 enabled 的 MCP 都会在会话启动时拉起进程，且全部工具 schema
-  // 每轮都进 prompt（prefill 变大、TTFT 变慢）。低频 MCP 默认关闭，用时 /mcps 现开。
   "mcp": {
-    // 浏览器自动化（导航/截图/表单/快照）——低频，按需开
     "playwright": {
       "type": "local",
       "command": ["npx", "-y", "@playwright/mcp@0.0.38"],
       "enabled": false,
       "timeout": 30000,
     },
-    // 最新库文档查询（防模型用过期 API）——低频，按需开
     "context7": {
       "type": "local",
       "command": ["npx", "-y", "@upstash/context7-mcp"],
       "enabled": false,
       "timeout": 30000,
     },
-    // 代码知识图谱：impact 影响面分析/依赖查询。默认关闭——只对建过索引的项目有用，
-    // 未索引项目白占启动进程和 prompt 体积；改已索引项目前 /mcps 现开
     "gitnexus": {
       "type": "local",
       "command": ["npx", "-y", "gitnexus@1.6.12", "mcp"],
@@ -658,224 +382,82 @@
     },
   },
 
-  // ── 主子代理共享任务看板（7.7.6 从 experimental 升格为顶层键）──
   "shared_agent_board": true,
 
-  // ── 实验开关（7.6.2 支持，已逐个验证）───────────────────────────
-  // 子代理可自选模型/推理力度（配 general/explore 路由更灵活）
-  // batch 工具（多工具调用合并成一轮，省 token）
   "experimental": {
     "task_model_selection": true,
     "batch_tool": true,
-    // OpenTelemetry 关闭
     "openTelemetry": false,
   },
 
-  // ── 自研 provider：openllamas（带四级故障降级）──────────────────
-  // npm 指向本地自包含包（dist 已打包全部依赖，无 node_modules 依赖）
-  // npm 指向本地自包含包（dist 已打包全部依赖，无 node_modules 依赖）。
-  // 此处值是 installer 替换出的部署目录 file:// 基址（恰好三斜杠）；维护模板时不要
-  // 手写 file:/// 再拼路径占位符——POSIX 绝对路径会叠成四斜杠。
   "provider": {
     "openllamas": {
       "name": "openllamas",
+      // installer 替换为部署目录的 file:// 基址（恰好三斜杠），不要手拼 file:///。
       "npm": "__KILO_CONFIG_URL__/provider/hx-failover",
       "options": {
-        // 上游端点（SSOT 唯一真源）。
-        // ⚠️ 改动前必须先用当前 key curl 探针验证：endpoint 失效是「极慢」的直接放大器——
-        // 每个 hop 先吃一个 401/超时，failover 再退避重试下一个模型，单步墙钟成倍拉长。
-        // 端点史（均为实测探针结论，勿凭印象改）：
-        //   xianyu1.natapp4.cc → 401 Invalid token；
-        //   llamas.nat100.top   → 2026-10-07 实测 200 可用；
-        //   openllamas.com     → 同日实测对当时 key 401 INVALID_API_KEY；现为本值且已下发，
-        //                         在线实证（2026-10-16）：failover-events.jsonl 近 400 条事件零
-        //                         401 且持续实时落盘。要回退 nat100 之前先探针当前 key。
         "baseURL": "https://openllamas.com/v1",
-        // MoA/dual_review 分析调用总时长上限（kilo.json options.timeout 唯一消费方 = 这两个工具）。
-        // ⚠️ 主模型循环不消费本键（provider/hx-failover 不读它，2026-09-21 DB 实证：
-        // 27 例 >120s 的 step-finish 正常完成，120s 从未生效于主链路；主链路只有 chunkTimeout 空闲看门狗）。
-        // 120s→300s：与 hx-client 流式设计口径对齐（其缺省兜底即 300s），避免长审查被 2 分钟硬切。
-        // 300s→480s（2026-09-29 P1 落地，多模型审查裁决）：300s 仍硬切慢聚合器——实证
-        // 2026-09-29 01:32 UTC kimi-k2.6 聚合器 ask_fail timeout_total elapsedMs=300044，
-        // 审查结论整段丢失。420-480s 裁决区间取上限：主链路不消费本键，加大无副作用。
+        // 仅限 moa/dual_review；主链路超时由 chunkTimeout 控制。
         "timeout": 480000,
-        // 流式空闲看门狗：相邻 chunk 间隔超 180s 主动断流（provider 内实现；
-        // fetch timeout 只覆盖到响应头，body 阶段挂死靠它兜底）。
-        // 同一数值还被 lib/hx-client 用作 moa/dual_review 的首字节/空闲超时（两条链路
-        // 语义不同但共用此值）：调整它会同时改变主链路断流阈值与审查直连超时。
-        // 60s→90s→180s（2026-09-23 主链路误杀专项续）：thinking 模型静默思考期
-        // 不发 SSE（首 chunk 前 + 流中途换相均可能），60s/120s 档分别留下
-        // 62-69s / 120.6s 两个被杀簇（kilo.db + failover-events.jsonl 实证，
-        // chunks=37 后静默 120s+ 仍被杀）；成功对照组也在 55-75s 带。
-        // 180s 覆盖 p95+ 合法思考，真挂死代价上限 3 分钟（failover/手动重发兜底）。
+        // 流式空闲看门狗，也用作 moa/dual_review 的首字节/空闲超时。
         "chunkTimeout": 180000,
-        // thinking 模型协议兜底（2026-09-21 reasoning_content 400 专项）：
-        // DeepSeek V4/Kimi K2.6/GLM-5.x/MiniMax 上游要求历史 assistant 消息回传
-        // reasoning_content（工具循环续跑必查）；Kilo 历史重放不保留该字段 →
-        // 上游 400「must be passed back」直达用户（kilo.db 实证全命中 deepseek-v4.1-flash，
-        // 400 不重试不降级、降级日志无痕）。开启后 provider 在出站请求体给缺失该字段的
-        // assistant 消息补空串：四家上游直连实测均接受；真实思考文本客户端不留存无法恢复，
-        // 空串是协议层标准兜底（opencode-thinking-fix 同款方案）。已有真实值不覆盖。
+        // 为缺失 reasoning_content 的 assistant 历史补空串，防上游 400。
         "reasoningEcho": true,
-        // 推理门控（2026-09-24「推理吃光输出预算」专项根治，provider 内实现）：
-        // thinking 模型推理与正文共享 max_tokens，推理打满预算 → 正文空 +
-        // finish=length（正常流结束，不触发 failover/重试）。开启后 provider 在
-        // fetch 出口扣留响应直到出现正文/工具调用才放行；判定死亡则用「扩预算
-        // （×2、下限 32768、上限 65536）+ 降推理档」的请求体自动重发 1 次，
-        // 仍死则原样透传（与关闭时字节一致）。9527 网关是无源码 new-api 二进制，
-        // 服务端改不了 → 客户端兜底。可调对象：{holdMs, retries, minTokens, maxTokens,
-        // toolHoldMs, bufferLimitBytes}；本键为 true 时使用全部代码默认值，需要逐项调参时
-        // 改为同名字段对象（布尔化不是死配置，但布尔形态本身不可调参）。
-        // v2（2026-09-29 Tool-execution-aborted 专项）：工具调用原子化——tool_calls 起始后
-        // 扣留到流尾才回放（inter-chunk 超时 toolHoldMs，默认 120s，断流重试零重复）；
-        // tool_calls+finish=length 参数被输出预算截断 → 扩预算重发（遥测 reason=truncated_tool_args）。
-        // v3（2026-10-08 初始化死寂专项）：首个 reasoning delta（SSE）即转观察透传——
-        // 响应立即返回、reasoning 即达即转（旧行为把整个工具回合扣留到流尾，首反馈
-        // p50=9.5s/p90=29.6s）；tool_calls 起始帧仍整帧起扣留（半截参数零透传原子化
-        // 不变），流尾统一死亡判定；正文已透传（contentDelivered 跨跳粘滞）时禁用
-        // 截断重试（正文零重复，防第二跳拼接）；取消后所有续试点先查 consumerGone
-        // （零多余上游请求）；reject 终态经 SDK 包装为 isRetryable APICallError，
-        // Kilo 会话级重试兜底。
+        // 推理打满输出预算时，扩预算并降档自动重试一次。
         "reasoningGate": true,
-        // 压缩档位保守 clamp（2026-11-17 P1-1）：Kilo 7.8.18+ 运行时 variant 钉选失效，
-        // agent.compaction.variant=low 未生效（近 30 天 DB 快照 low 仅 2.0%）。开启后 provider
-        // 只对「无 tools + 非流式 + max_tokens<=8192」的压缩形态请求把 reasoning_effort 压到
-        // low，命中写 failover-events.jsonl（action=compaction_effort_clamped）；不命中零接触。
-        // 监控：node scripts/audit-compaction.mjs --days 30。缺省关闭。
+        // 压缩请求强制 reasoning_effort=low。
         "compactionEffort": "low",
-        // 故障降级链：主模型失败→依次切换，每跳重试 2 次，
-        // 失败模型冷却 60s（冷却对全链生效：主模型上一轮刚降级过，本轮直接从首个
-        // 未冷却备用起跑，省去对已知故障模型的 3 连重试+退避；主模型与备用全冷却
-        // 时仍从主模型起跑——空转不如再试一次），切换时流首注入 ⚠️ [failover] 可见提示
-        // （同一「主模型→备用」的提示在冷却窗口内只注入一次，持续故障期不刷屏）。
-        // 过载感知退避（2026-09-24 Tool execution aborted 专项）：503/cpu overloaded/
-        // Retry-After 类错误退避 2s/6s（给 CPU 99%+ 的网关喘息窗口，对齐 lib/hx-client
-        // OVERLOAD_BACKOFF_MS），普通可重试错误仍 500/1500ms；retry 遥测带 overload:true。
-        // failover.overloadBackoffMs 可注入覆盖（测试用，缺省 [2000,6000]）；
-        // failover.noticeCooldownMs 可单独调通知去重窗口（缺省 = cooldownMs）。
-        // ※ 模型切换的唯一真源就是本配置文件——provider/moa/dual-review 代码均无内置默认链/兜底模型，
-        //   换模型只改这里（agent 路由 / failover / moa / dual_review 都在本文件内）
-        // 链序口径（2026-10-20 按实测速度重排；2026-11-14 视觉修复末跳换 qwen4-max）：1017 最快居首，
-        // minimax 次之，qwen4-max 居末。2026-11-14 实弹：三跳全部 VISION-OK（1017 3.1s / minimax 2.6s /
-        // qwen 4.4s 带图 200）；glm-5.3 带图 400（网关纯文本 code 1210）故退出链——视觉任务双跳降级
-        // 不再剥图/400。原「qwen 不入链」裁定被覆盖：末跳仅在两连败时触发（历史 failover-events
-        // 全量仅 9 条 fallback，且集中于 11-14 账号级 429 风暴——该场景换任何末跳都失败），
-        // 高频争用风险实测极低；qwen 另兼 verify/positive/moa 三个低频岗，四岗并发观察期监控
-        // failover-events.jsonl + dual_review/moa 调用日志。
-        // 回滚预案（单变量、三方同步、可审计）：触发条件=任一新席模型连续 2 日 404/400(code 1210)
-        // 或降级率 >30%，或账号级 429 风暴后复核确认链路引入新失败面。步骤=①先回滚 verify 模型
-        // （文本任务可回 glm-5.3@high，视觉任务保留 qwen 或改 kimi-k3.1-pro@high）；②再回滚链末跳
-        //（视觉安全优先，候选 glm-5.3-flash——视觉 OK 且注册在册，但兜底质量档下降需明示）；
-        // ③每次只改一处，kilo.json.tmpl + INSTRUCTIONS.md「模型使用口径」快照 + kilo_memory
-        // correct 同批回写，随后 install.ps1 部署 + -Check 漂移核对，禁止只改部署副本。
-        // ⚠️ chainOf 会无条件把「当前模型」置于链首再去重，models 是当前模型之后的
-        // 后备后缀，不是完整链。实际跳数随 agent 变化：code=[1017,minimax,qwen] 3 跳；
-        // plan=[kimi-k3.1-pro,1017,minimax,qwen] 4 跳；verify=[qwen,1017,minimax] 3 跳
-        //（qwen 是 verify 首跳，不是末跳）；explore/orchestrator=[minimax,1017,qwen]。
-        // 首项 1017 与 code 主模型同源，chainOf 去重后不产生额外跳；保留它使链自描述完整。
-        // 撤出路由的旧代（注册表保留、单变量可加回）：网关级过载时同网关多跳无意义——
-        // lib/hx-client 实证单网关 CPU 过载即全模型 503，多跳只是叠加退避与等待。
+        // models 是当前模型之后的备用后缀；运行时会把当前模型置于链首再去重。
+        // 末位固定实测快且视觉可用的模型：glm-5.3-flash 实测很慢，已撤出全部路由引用。
         "failover": {
           "chain": {
             "models": [
               "deepseek-v4.1-flash-1017",
               "minimax-m3.1-flash",
-              "qwen4-max"
+              "qwen3.8-flash",
             ],
           },
         },
-        // moa 工具配置（plugin/moa.ts 读这里）：2 个参考席独立分析 → 聚合席出交叉结论
-        // 聚合席用第三族 kimi-k3.1-pro（不再与参考席自评）；额度/渠道不足时 1017 兜底。
-        // 参考席（2026-11-13 用户点名多模型强化）：双旗舰 qwen4-max + glm-5.3，qwen/glm 双族
-        // 独立视角、与被审主体（code=deepseek）异族；「一强一轻」升双旗舰是难决策质量优先
-        // 的取舍——moa 按需调用，成本可接受。注：glm-5.3 网关渠道纯文本，moa 协议只传文本
-        // subject，故其失明不影响文本场景；视觉任务见下方 dual_review 视觉残余条目。
-        // fallback 1017 与主执行同族 → 该次结论须标注「降级复核」。
-        // moa/dual_review 走 lib/hx-client 直连，可选 reasoningEffort 已透传；空串 = 网关默认档
-        // （A/B 基线，不改变旧行为），实测后可改为 high/low；per-call 参数可覆盖配置。
-        // 渠道漂移口径：2026-10-27 qwen3.8-max 曾 404 NO_ROUTE_CANDIDATE；2026-11-13 复测
-        // qwen4-max/glm-5.3/glm-5.3-flash/minimax-m3.1-flash 全部在册且实弹 ALIVE（2026-11-12
-        // 的「死跳」为暂时性渠道故障，已恢复）；kimi-k3.1（非 pro 精确 ID）404 不存在，
-        // 聚合席仍钉 kimi-k3.1-pro。
+        // 参考席并行分析，聚合席汇总；effort 空串 = 网关默认档。
+        // fallback 只用非作者异源模型，禁止 deepseek（主执行模型自审）。
         "moa": {
-          "references": ["qwen4-max", "glm-5.3"],
+          "references": ["minimax-m4", "glm-5.4"],
+          // 参考席兜底只在参考席取自配置时生效（调用方显式传 references/单模型钉扎视为精确指定，
+          // 不套 fallback）；缺省等价空列表=旧行为。fallback 回答该席原本的视角提示词。
+          "reference_fallbacks": ["qwen3.8-flash"],
           "aggregator": "kimi-k3.1-pro",
-          "aggregator_fallbacks": ["deepseek-v4.1-flash-1017"],
-          // 主聚合席硬预留（ms）：与参考席消耗无关；上限 180s；fallback 保底另 90s；
-          // 审查最坏 480s 扇出 + 180s 预留 + 90s 保底 = 750s，quality-gate 等待 780s。
-          "aggregator_reserve_ms": 120000,
-          // per-seat effort（2026-11-17 P2-4）：空串 = 网关默认（A/B 基线）；per-call
-          // reference_effort/aggregator_effort 可覆盖。A/B 时只改一席，记录耗时/质量。
-          "reference_effort": "",
-          "aggregator_effort": "",
-          // 视角分工（2026-11-23 多模型视角互补）：diversify=true 时各参考席领不同分析
-          // 视角（正确性/风险边界/替代简化），聚合席保留分歧而非强行抹平——同题多视角
-          // 互补，防「多模型同问同答」的伪冗余。false = 旧行为（各席同题独立作答）。
+          "aggregator_fallbacks": ["qwen3.8-flash"],
+          "aggregator_reserve_ms": 180000,
+          "reference_effort": "high",
+          "aggregator_effort": "high",
           "diversify": true,
-          // 自定义视角列表：非空时替代内置三视角（过滤空串/去重/单条 ≤300 字）；
-          // 空数组 = 用内置三视角；视角数 < 席数时循环复用并在输出标注「视角复用」。
-          "perspectives": [],
+          "perspectives": [
+            "正确性、完整性与可行性：结论/方案是否成立，逻辑、事实与关键假设是否可靠，需求锚点是否有遗漏",
+            "风险边界与替代简化：失败模式、安全与回归风险、边界条件，以及更简或更优的替代路径",
+          ],
         },
-        // dual_review 工具配置（plugin/dual-review.ts 读这里）：三层交付检查层 3，
-        // quality-gate 在交付节点由插件直调，正常单次审查共 3 次上游调用
-        // （boundary 席启用时 +1，见下方 boundary 注释）：
-        //   ① positive 与 negative 两路并行独立扇出（互不见对方报告）
-        //   ② aggregator 读两份报告出终审结论（通过/不通过 + 必修项清单），
-        //       裁决不通过则阻断交付 —— 正反找得到的、裁决必须闭环落地
-        // positive   正向审查者：查遗漏（验收缺口 / 未覆盖场景 / 缺失的测试与边界）
-        // negative   反向审查者（红队）：专找错（bug / 安全 / 回归 / 错误假设）
-        // aggregator 裁决席：第三族 kimi-k3.1-pro，与 positive/negative 均不同族；
-        // 三族独立：qwen / glm / kimi（2026-11-13 用户点名多模型强化：positive minimax-m3.1-flash
-        // → qwen4-max 旗舰档，negative glm-5.3-flash → glm-5.3；qwen3.8-max 404 旧案不适用
-        // qwen4-max，同日实弹 ALIVE 3.3s）。
-        // 降级期双岗复用（≤5 引用约束下鸽笼核算的结构性后果，显式登记）：正席降级首选=
-        // 聚合席 kimi-k3.1-pro，聚合席降级首选=反席 glm-5.3——单族故障时同模型兼任两席、
-        // 独立性弱化（任一阵列最少 2 处此类重合，已证无法归零）；正常路径三席三族完全独立，
-        // 任一席动用 fallback 均标「降级复核」不计为完整三族交叉验证，回滚阈值见 failover 注释。
-        // fallback 仅在首选失败（400/404/503/超时）时续试，首选成功不增加调用；
-        // 先跨族轮换（避免三席同时落到同一模型），最后 1017 保底；任一席使用 fallback
-        // 都标注「降级复核」，不计为完整三族独立交叉验证。
-        // （三键均可被调用方 per-call 覆盖 positive_model/negative_model/aggregator；
-        //   per-call 覆盖时不套配置 fallback；提示词真源 = plugin/dual-review.ts 的 POSITIVE_PROMPT/NEGATIVE_PROMPT）
-        // 视觉审查（2026-11-17 P2-5）：dual_review 支持 images（data URI 或本地文件，总大小 ≤8MB，
-        // 正/反/裁决三席同发）；moa 仍只传文本 task。带图时插件按 models[].modalities.input 过滤
-        // 盲席：纯文本模型（如 glm-5.3）不直接收图，改用该席视觉 fallback；无视觉 fallback 时
-        // 拒绝并在输出标注，避免「200 但自述看不到图」的假成功。无 images 时协议与旧版一致。
-        // 真实文本截图探针：node scripts/probe-vision-text.mjs qwen4-max@high。
+        // 正/反并行审查，聚合席终审；boundary 为可选第三视角（空串关闭）。
+        // 反席首选为纯文本、带图时恒被跳过：视觉 fallback 为 qwen3.8-flash（与边界席同模，
+        // 输出标「同源复核」；核心正/反恢复 minimax vs qwen 异源）。所有 fallback 不含主执行 deepseek。
         "dual_review": {
-          "positive": "qwen4-max",
-          "positive_fallbacks": ["kimi-k3.1-pro", "deepseek-v4.1-flash-1017"],
-          "negative": "glm-5.3",
-          "negative_fallbacks": ["minimax-m3.1-flash", "deepseek-v4.1-flash-1017"],
+          "positive": "minimax-m4",
+          "positive_fallbacks": ["minimax-m3.1-flash"],
+          "negative": "glm-5.4",
+          "negative_fallbacks": ["qwen3.8-flash"],
           "aggregator": "kimi-k3.1-pro",
-          "aggregator_fallbacks": ["glm-5.3", "deepseek-v4.1-flash-1017"],
-          // 主聚合席硬预留（ms）：与参考席消耗无关；上限 180s；fallback 保底另 90s；
-          // 审查最坏 480s 扇出 + 180s 预留 + 90s 保底 = 750s，quality-gate 等待 780s。
-          "aggregator_reserve_ms": 120000,
-          // per-seat effort（2026-11-17 P2-4）：空串 = 网关默认（A/B 基线）；per-call
-          // positive_effort/negative_effort/aggregator_effort 可覆盖。只改一席做 A/B。
-          "positive_effort": "",
-          "negative_effort": "",
-          "aggregator_effort": "",
-          // 可选第三视角席（2026-11-23 多模型视角互补）：边界/安全/回归/兼容 lens，
-          // 与正向（查遗漏）/反向（找错）互补。缺省启用 deepseek-1017（第四族独立，
-          // 与 qwen 正向 / glm 反向 / kimi 裁决三族均不同源；已属 ≤5 引用集，不新增模型）；
-          // 空串 = 关闭（回退 3 次调用）。非空 = 并行附加席（首选全成功=4 次调用，
-          // 最坏=四席各自 Σ(1+len(fallbacks))）。尽力而为：独立短死线 boundary_timeout_ms
-          // （缺省 120s，钳制 [1s, 扇出预算]），失败/超时不短路正反裁决、缺席显式标注；
-          // 总墙钟上界不变（750s，与正反并行）。single 钉扎强制关闭（保单模型 3 次调用隔离）
-          // 并显式标注。启用后引用模型仍须满足 ≤5 约束（audit-config R9d/R9e 计入枚举）。
-          "boundary": "deepseek-v4.1-flash-1017",
+          "aggregator_fallbacks": ["minimax-m3.1-flash"],
+          "aggregator_reserve_ms": 180000,
+          "positive_effort": "high",
+          "negative_effort": "high",
+          "aggregator_effort": "high",
+          "boundary": "qwen3.8-flash",
           "boundary_fallbacks": ["minimax-m3.1-flash"],
           "boundary_effort": "high",
           "boundary_timeout_ms": 120000,
         },
       },
-      // 模型注册表（catalog：能力/上下文窗口/输出上限）
-      // variants 必须显式声明：openllamas 的 npm 是 file:/// 本地包，不命中
-      // Kilo 自动生成 variants 的白名单（@ai-sdk/openai-compatible 等），
-      // 不写则模型选择器里没有"思考强度"选项。key=reasoningEffort 会被
-      // openai-compatible 映射成请求体 reasoning_effort 透传给上游网关。
+      // variants 必须显式声明，否则选择器没有思考强度选项；
+      // key=reasoningEffort 会映射为请求体 reasoning_effort。
       "models": {
         "deepseek-v4.1-flash-1017": {
           "reasoning": true,
@@ -885,8 +467,6 @@
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },
-          // 2026-11-14 视觉修复：attachment:true 与 image modalities 同设（官方 custom-models
-          // 文档要求；启用 UI 附件按钮）。图像能力经实弹探测确认（红色 PNG data URI 正确应答）。
           "attachment": true,
           "modalities": {
             "input": ["text", "image"],
@@ -896,18 +476,9 @@
             "context": 200000,
             "output": 32000,
           },
-        },        
+        },
         "glm-5.3": {
           "reasoning": true,
-          // 2026-11-13 启用路由（用户点名 glm-5.3 强化）；2026-11-14 视觉修复后路由收敛：
-          // 仅保留 dual_review 反席 + moa 参考席 + dual_review 聚合降级首选（均为文本协议岗位）。
-          // verify 复核位与 failover 链末跳已移交 qwen4-max——实弹实证 glm-5.3 网关渠道纯文本：
-          // 首探带图 HTTP 400 {"code":"1210","message":"messages.content.type 参数非法，取值范围 ['text']"}；
-          // 同日复探（scripts/probe-models.mjs --vision）网关改为 HTTP 200 + 自述「无法看到图片…
-          // 当前模型不支持图片识别」——渠道行为漂移但纯文本结论不变，且实证「200 ≠ 能看图」，
-          // 视觉判定必须核应答内容而非状态码。视觉复核/视觉降级结构性失明，故退出一切可能收图的岗位。
-          // low/medium/high/max 文本档全 ALIVE。
-          // 显式声明 text-only modalities + attachment:false（与 UI 附件按钮一致，防 catalog 漂移误挂图）。
           "variants": {
             "low": { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },
@@ -926,39 +497,12 @@
         },
         "glm-5.3-flash": {
           "reasoning": true,
-          // 2026-11-13 退出路由（原 verify/链末跳/moa 参考/红队席/裁决降级五处引用全部改
-          // glm-5.3 或 qwen4-max）：注册保留作手动选择池/单变量回退口。退出当日实弹 ALIVE
-          // 2.8s——退出是 glm 族归并单旗舰的多模型强化取舍，非渠道判死。
           "variants": {
             "low": { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },
-          // 2026-11-14 视觉修复：attachment:true 与 image modalities 同设（官方 custom-models
-          // 文档要求；启用 UI 附件按钮）。图像能力经实弹探测确认（红色 PNG data URI 正确应答）。
-          "attachment": true,
-          "modalities": {
-            "input": ["text", "image"],
-            "output": ["text"],
-          },
-          "limit": {
-            "context": 200000,
-            "output": 32000,
-          },
-        },
-        "kimi-k2.6": {
-          "reasoning": true,
-          // 无路由引用（选择器备用/回退口）：不在 agent 路由 / failover / 审查面板中，
-          // 注册保留供手动选用与单变量回退。模型换代后本行可直接删除。
-          "variants": {
-            "low": { "reasoningEffort": "low" },
-            "medium": { "reasoningEffort": "medium" },
-            "high": { "reasoningEffort": "high" },
-            "max": { "reasoningEffort": "max" },
-          },
-          // 2026-11-14 视觉修复：attachment:true 与 image modalities 同设（官方 custom-models
-          // 文档要求；启用 UI 附件按钮）。图像能力经实弹探测确认（红色 PNG data URI 正确应答）。
           "attachment": true,
           "modalities": {
             "input": ["text", "image"],
@@ -971,80 +515,82 @@
         },
         "kimi-k3": {
           "reasoning": true,
-          // 无路由引用（选择器备用/回退口）：2026-10-24 plan 位换型 kimi-k3.1-pro。
-          // 官方仅支持 low/high/max 三档（默认 max），无 medium——多声明会产生
-          // 无效选择项，且 reasoningGate 死亡重试降档链（high→medium）会向 K3 发出
-          // 非法 reasoning_effort → 重试 400，救活路径落空。故只声明三档，降档链
-          // 对 K3 的落点为 high（合法值中比 max 低一档的最近值）。
           "variants": {
             "low": { "reasoningEffort": "low" },
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },
-          // 2026-11-14 视觉修复：attachment:true 与 image modalities 同设（官方 custom-models
-          // 文档要求；启用 UI 附件按钮）。图像能力经实弹探测确认（红色 PNG data URI 正确应答）。
           "attachment": true,
           "modalities": {
             "input": ["text", "image"],
             "output": ["text"],
           },
           "limit": {
-            // 2026-10-07 还原 600k→200k：600k 是本机从未有渠道验证过的数字（当日
-            // 与压缩换岗一起写入，随后实测 kimi-k3 在压缩位直接空响应，见
-            // agent.compaction 注释）。registry 里的 context 会参与上下文占用计算，
-            // 一个未经验证的大窗数字会让「何时该压缩」的判断失真。回到与上游实际
-            // 一致的 200k；K3 若日后确有更大窗可用，按实测再放宽。
             "context": 200000,
             "output": 32000,
           },
         },
         "kimi-k3.1-pro": {
           "reasoning": true,
-          // 路由引用：plan 首跳 + moa/dual_review 聚合席（用户定案「K3 只用于规划/裁决」；
-          // 2026-10-24 plan 位由 kimi-k3 换型至本档，上游 /v1/models 实探在册；2026-11-13
-          // 强化确认聚合席续任，同日 plan@max 实弹 ALIVE 2.8s）。官方仅支持 low/high/max
-          // 三档（默认 max），无 medium——多声明会产生
-          // 无效选择项，且 reasoningGate 死亡重试降档链（high→medium）会向 K3 发出
-          // 非法 reasoning_effort → 重试 400，救活路径落空。故只声明三档，降档链
-          // 对 K3 的落点为 high（合法值中比 max 低一档的最近值）。
           "variants": {
             "low": { "reasoningEffort": "low" },
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },
-          // 2026-11-14 视觉修复：attachment:true 与 image modalities 同设（官方 custom-models
-          // 文档要求；启用 UI 附件按钮）。图像能力经实弹探测确认（红色 PNG data URI 正确应答）。
           "attachment": true,
           "modalities": {
             "input": ["text", "image"],
             "output": ["text"],
           },
           "limit": {
-            // 2026-10-07 还原 600k→200k：600k 是本机从未有渠道验证过的数字（当日
-            // 与压缩换岗一起写入，随后实测 kimi-k3 在压缩位直接空响应，见
-            // agent.compaction 注释）。registry 里的 context 会参与上下文占用计算，
-            // 一个未经验证的大窗数字会让「何时该压缩」的判断失真。回到与上游实际
-            // 一致的 200k；K3 若日后确有更大窗可用，按实测再放宽。
             "context": 200000,
             "output": 32000,
           },
         },
         "minimax-m3.1-flash": {
           "reasoning": true,
-          // 2026-10-16 入链注册（用户点名新模型）：上游 /v1/models 在册。
-          // 2026-10-20 用户确认支持图像输入 → 补 modalities text+image（此前 text-only 口径作废）；
-          // limit 仍按注册表惯例口径登记（上游 /v1/models 不返回窗口元数据，未经独立实测）。
-          // failover 链第 2 跳；explore/orchestrator/small_model 亦用本档；2026-11-13 退出
-          // moa 参考席与 dual_review 正席（改 qwen4-max/glm-5.3），保留 dual_review 反席降级首选。
-          // 延迟口径：裸探冷启动 16.6s 属首探取样，@low 1.4s / @high 4.0s 正常；降级路径偏慢已知。
           "variants": {
             "low": { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },
-          // 2026-11-14 视觉修复：attachment:true 与 image modalities 同设（官方 custom-models
-          // 文档要求；启用 UI 附件按钮）。图像能力经实弹探测确认（红色 PNG data URI 正确应答）。
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"],
+          },
+          "limit": {
+            "context": 200000,
+            "output": 32000,
+          },
+        },
+        "minimax-m4": {
+          "reasoning": true,
+          "variants": {
+            "low": { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high": { "reasoningEffort": "high" },
+            "max": { "reasoningEffort": "max" },
+          },
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"],
+          },
+          "limit": {
+            "context": 200000,
+            "output": 32000,
+          },
+        },
+        "qwen3.8-flash": {
+          "reasoning": true,
+          "variants": {
+            "low": { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high": { "reasoningEffort": "high" },
+            "max": { "reasoningEffort": "max" },
+          },
           "attachment": true,
           "modalities": {
             "input": ["text", "image"],
@@ -1057,30 +603,33 @@
         },
         "qwen4-max": {
           "reasoning": true,
-          // 2026-11-13 用户点名 qwen4 强化启用：dual_review 正席 + moa 参考首席（qwen/glm/kimi
-          // 三族审查面板）；2026-11-14 视觉修复后新增 verify 复核位 + failover 链末跳（原「不入链」
-          // 裁定被覆盖：glm-5.3 网关纯文本致视觉任务双跳降级剥图/400，末跳须视觉可用；qwen 四岗
-          // 均为低频路径——verify 高风险按需、审查按需、末跳仅两连败触发，争用有限，监控见 failover 注释）。
-          // 上游 /v1/models 在册，同日实弹探测裸 ID 与 low/medium/high/max
-          // 四档全 ALIVE（1.7-3.4s；medium 为第四轮查漏补探）。reasoningGate 的 GATE_EFFORT_DOWN
-          // 硬编码降档链对缺档模型实测安全——网关接受未声明档位仍正常应答（qwen4-max / kimi-k3.1-pro
-          // / kimi-k3 三模型 @medium 探针实证，2026-11-13），重试仍死则原样透传不劣化。
-          // limit 200k/32k 系保守登记——registry 的 context 参与上下文占用计算，未验证的大窗数字
-          // 会失真「何时该压缩」判断，实测后回填。modalities/attachment 已于 2026-11-14 实弹回填（见下）。
           "variants": {
             "low": { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },
-          // 2026-11-14 视觉修复（实弹回填，满足上方「先实测再补」条件）：qwen4-max 图像能力
-          // 实证 VISION-OK——16x16/256x256 红色 PNG 均正确答「红色」、双图答「红色、蓝色」、
-          // @high 档带图 200（5.1s）；JPEG 格式被接受（网关读取宽高做尺寸校验，最小边须 >10px）。
-          // 此前未声明 modalities → Kilo 按 text-only 处理并经 unsupportedParts() 剥图（kilocode#10102），
-          // 现补 image modalities + attachment:true 修复。
           "attachment": true,
           "modalities": {
             "input": ["text", "image"],
+            "output": ["text"],
+          },
+          "limit": {
+            "context": 200000,
+            "output": 32000,
+          },
+        },
+        "glm-5.4": {
+          "reasoning": true,
+          "variants": {
+            "low": { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high": { "reasoningEffort": "high" },
+            "max": { "reasoningEffort": "max" },
+          },
+          "attachment": false,
+          "modalities": {
+            "input": ["text"],
             "output": ["text"],
           },
           "limit": {

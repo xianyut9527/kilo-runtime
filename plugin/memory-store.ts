@@ -138,17 +138,61 @@ function acquireLock(lockFile, now, waits = 3) {
 // 合并（不信任内存快照）→ 中性编译 → 落库+产物+injection-log，全程同一临界区。
 // 返回 false = 取不到锁（调用方不落盘、转 pending 队列——旧快照落盘正是要防的覆盖）。
 
-// 同 id 合并（2026-10-18 查漏）：旧快照不得抹掉盘上并发写入的 flag/hits/pinned。
-// 合并策略：hits/lastUsed 取 max（reinforce 竞争防双计）；flags 取并集（历史不丢）；
+// 数值映射合并（aff=计数 / searchLast=日号）：同 key 取 max——两侧都从同一快照累加时
+// 不双计，与 hits 口径一致；超过 12 键按值从大到小剪枝（越大越重要），与生产剪枝同规则。
+const MERGE_MAP_CAP = 12;
+function mergeNumericMaps(a, b, cap = MERGE_MAP_CAP) {
+  const out = {};
+  for (const map of [a, b]) {
+    for (const [k, v] of Object.entries(map ?? {})) {
+      if (!Number.isFinite(v)) continue;
+      out[k] = Math.max(out[k] ?? v, v);
+    }
+  }
+  const keys = Object.keys(out);
+  if (keys.length > cap) {
+    keys.sort((x, y) => (out[y] ?? 0) - (out[x] ?? 0) || (x < y ? -1 : 1));
+    for (const k of keys.slice(cap)) delete out[k];
+  }
+  return out;
+}
+
+// 同 id 合并（2026-10-18 查漏）：旧快照不得抹掉盘上并发写入的 flag/hits/searchHits/pinned。
+// 合并策略：hits/lastUsed/searchHits 取 max（reinforce/search 竞争防双计）；searchLast/aff
+// 按 key 取 max 后剪枝；flags 取并集（历史不丢）；
 // status 只要任一侧为 flagged 就保持 flagged——若盘上已被人工复位（status 非 flagged，
 // 仅保留 flags 历史），两侧均非 flagged 时保留复位结果，不因 flags 并集重新置态；
-// 其余字段（text/tags/aff/createdIn…）取 hits 较大的版本，平局内存版赢（保留本进程刚做的管线意图）。
+// 其余字段（text/tags/createdIn…）取 hits 较大的版本，平局内存版赢（保留本进程刚做的管线意图）。
+// 复活例外：revivedAt 较新的一侧是最近一次复活，其使用/搜索历史已被重置，必须整组采用；
+// 若再与另一侧旧计数取 max，旧 hits/searchHits 会回填，trial 同轮转正 = 复活失效。
 function mergeEntries(diskEntries, memEntries) {
   const byId = new Map(diskEntries.map((e) => [e.id, e]));
   for (const e of memEntries) {
     const d = byId.get(e.id);
     if (!d) { byId.set(e.id, e); continue; }
+    // base 可能是 d/e 的别名；后续 life 赋值会改 status，先保存人工 flag 证据。
+    const flagged = e.status === "flagged" || d.status === "flagged";
+    const flagPrev = d.status === "flagged" ? d.prevStatus : e.prevStatus;
     const base = (e.hits ?? 0) >= (d.hits ?? 0) ? e : d;
+    const eRev = Number.isFinite(e.revivedAt) ? e.revivedAt : 0;
+    const dRev = Number.isFinite(d.revivedAt) ? d.revivedAt : 0;
+    const life = eRev === dRev ? null : (eRev > dRev ? e : d);
+    if (life) {
+      base.status = life.status;
+      base.created = life.created;
+      base.revivedAt = life.revivedAt;
+      base.hits = life.hits ?? 0;
+      base.lastUsed = life.lastUsed ?? 0;
+      base.searchHits = life.searchHits ?? 0;
+      base.searchLast = { ...(life.searchLast ?? {}) };
+      base.aff = { ...(life.aff ?? {}) };
+    } else {
+      base.hits = Math.max(e.hits ?? 0, d.hits ?? 0);
+      base.lastUsed = Math.max(e.lastUsed ?? 0, d.lastUsed ?? 0);
+      base.searchHits = Math.max(e.searchHits ?? 0, d.searchHits ?? 0);
+      base.searchLast = mergeNumericMaps(e.searchLast, d.searchLast);
+      base.aff = mergeNumericMaps(e.aff, d.aff);
+    }
     const flags = [];
     const seen = new Set();
     for (const f of [...(d.flags ?? []), ...(e.flags ?? [])]) {
@@ -157,12 +201,10 @@ function mergeEntries(diskEntries, memEntries) {
       seen.add(k);
       flags.push(f);
     }
-    base.hits = Math.max(e.hits ?? 0, d.hits ?? 0);
-    base.lastUsed = Math.max(e.lastUsed ?? 0, d.lastUsed ?? 0);
     if (flags.length) base.flags = flags.sort((a, b) => (a?.ts ?? 0) - (b?.ts ?? 0));
-    if (e.status === "flagged" || d.status === "flagged") {
+    if (flagged) {
       base.status = "flagged";
-      base.prevStatus = base.prevStatus ?? (d.status === "flagged" ? d.prevStatus : e.prevStatus);
+      base.prevStatus = base.prevStatus ?? flagPrev;
     }
     if (e.pinned || d.pinned) base.pinned = true;
     byId.set(e.id, base);
@@ -370,7 +412,7 @@ const MemoryStoreImpl = async ({ directory } = {}) => {
     tool: {
       mem_add: {
         description:
-          "写入一条跨项目通用经验到全局记忆 store。管线：脱敏 → lint（<12 或 >400 字符拒收；模板/词表为提示）→ hash 精确跳过 → Jaccard≥0.85 强化 → 新增（命中外联+祈使投毒规则进隔离区）。限速：>50 条/日直写熔断转存 inbox。",
+          "写入一条跨项目通用经验到全局记忆 store。管线：脱敏 → lint（<12 或 >400 字符拒收；模板/词表为提示）→ hash 精确命中（归档条目走复活，其余跳过）→ Jaccard≥0.85 强化（归档复活）→ 新增（命中外联+祈使投毒规则进隔离区）。限速：>50 条/日直写熔断转存 inbox。",
         args: {
           text: { type: "string", description: "经验正文（一行一条，建议模板「当<条件>，<动作>（原因）」）" },
           tags: {
@@ -409,8 +451,10 @@ const MemoryStoreImpl = async ({ directory } = {}) => {
             let ok = false;
             try { ok = writeThroughCompile(storePath, entries, now); } catch { ok = false; }
             if (!ok) {
+              // 复活必须携带 revive 标记：仅 {id,ts} 的 reinforce 重放只做 hits+1，
+              // 在 archived 落点上不会恢复 status/重置使用历史（锁竞争时 revive 丢失）。
               const opLine = r.action === "reinforced"
-                ? { op: "reinforce", id: r.id, ts: now }
+                ? { op: "reinforce", id: r.id, ts: now, ...(r.revived ? { revive: true, ws: pk } : {}) }
                 : { op: "add", text: redactSecrets(text), tags, source: "agent", ws: pk, createdIn: pk };
               try {
                 fs.mkdirSync(storeDir(), { recursive: true });

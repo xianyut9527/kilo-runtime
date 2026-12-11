@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=0e3a85270daa932d4a9550fd55e3af900b86248c91850b93ba62cf32579d5d7c
+// kilo-build: src-sha256=d2a6257b84c4271b1e61187829a74da28f3baaf59b78f16f7c8a3512a4fb354e
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)
@@ -28535,6 +28535,142 @@ function withQueuedAckGuard(baseFetch) {
     return response;
   };
 }
+var GUARD_LINE_LIMIT = 1 << 20;
+var GUARD_ERROR_ANCHOR = /"error"\s*:/;
+function guardErrorOf(payload) {
+  if (!GUARD_ERROR_ANCHOR.test(payload)) return null;
+  let json2;
+  try {
+    json2 = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  const err = json2?.error;
+  if (!err) return null;
+  const of = typeof err === "object" && err !== null ? err : {};
+  return {
+    code: typeof of.code === "string" || typeof of.code === "number" ? String(of.code) : void 0,
+    type: typeof of.type === "string" ? of.type : void 0
+  };
+}
+function sseGuardStream(body, meta3) {
+  const reader = body.getReader();
+  const dec = new TextDecoder();
+  let lineBuf = "";
+  let stopScan = false;
+  let finished = false;
+  const release = () => {
+    finished = true;
+    Promise.resolve(reader.cancel?.()).catch(() => {
+    });
+  };
+  return new ReadableStream({
+    async pull(controller) {
+      if (finished) return;
+      let r;
+      try {
+        r = await reader.read();
+      } catch (err) {
+        finished = true;
+        try {
+          controller.error(err);
+        } catch {
+        }
+        return;
+      }
+      if (r.done) {
+        const hit = stopScan ? null : guardErrorOf(lineBuf.trim().startsWith("data:") ? lineBuf.trim().slice(5).trim() : "");
+        finished = true;
+        if (hit) {
+          logFailover({ action: "sse_error_frame", via: "guard_eof", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
+          });
+          const e = new APICallError({
+            message: `SSE \u6D41\u5C3E\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
+            url: meta3?.url,
+            statusCode: 200,
+            isRetryable: true
+          });
+          try {
+            controller.error(e);
+          } catch {
+          }
+          return;
+        }
+        try {
+          controller.close();
+        } catch {
+        }
+        return;
+      }
+      if (!stopScan) {
+        lineBuf += dec.decode(r.value, { stream: true });
+        if (lineBuf.length > GUARD_LINE_LIMIT) {
+          lineBuf = "";
+          stopScan = true;
+        }
+        let nl;
+        while (!stopScan && (nl = lineBuf.indexOf("\n")) >= 0) {
+          const line = lineBuf.slice(0, nl).trim();
+          lineBuf = lineBuf.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const hit = guardErrorOf(line.slice(5).trim());
+          if (hit) {
+            release();
+            logFailover({ action: "sse_error_frame", via: "guard", code: hit.code, type: hit.type, ...meta3 }).catch(() => {
+            });
+            const e = new APICallError({
+              message: `SSE \u6D41\u5185\u9519\u8BEF\u5E27\uFF08${hit.code ?? hit.type ?? "unknown"}\uFF09\u2014\u2014\u534A\u622A\u5185\u5BB9\u4E0D\u4F5C\u5B8C\u6574\u4EA4\u4ED8`,
+              url: meta3?.url,
+              statusCode: 200,
+              isRetryable: true
+            });
+            try {
+              controller.error(e);
+            } catch {
+            }
+            return;
+          }
+        }
+      }
+      try {
+        controller.enqueue(r.value);
+      } catch {
+        release();
+      }
+    },
+    cancel(reason) {
+      release();
+      return Promise.resolve(reader.cancel?.(reason)).catch(() => {
+      });
+    }
+  });
+}
+function withSseGuard(baseFetch, enabled) {
+  const call = baseFetch ?? globalThis.fetch;
+  return async function sseGuardFetch(input2, init) {
+    const res = await call(input2, init);
+    try {
+      if (!enabled) return res;
+      if (!res || typeof res !== "object" || !res.body) return res;
+      const status = res.status;
+      if (typeof status === "number" && (status < 200 || status >= 300)) return res;
+      const ct = String(res.headers?.get?.("content-type") ?? "");
+      if (!/text\/event-stream/i.test(ct)) return res;
+      const headers = new Headers(res.headers);
+      try {
+        headers.delete("content-length");
+      } catch {
+      }
+      return new Response(sseGuardStream(res.body, { url: typeof input2 === "string" ? input2 : void 0 }), {
+        status: res.status,
+        statusText: res.statusText,
+        headers
+      });
+    } catch {
+      return res;
+    }
+  };
+}
 function withReasoningEcho(baseFetch) {
   const call = baseFetch ?? globalThis.fetch;
   return async function reasoningEchoFetch(input2, init) {
@@ -28548,15 +28684,60 @@ function withReasoningEcho(baseFetch) {
     return call(input2, init);
   };
 }
+var COMPACTION_SYSTEM_MARKER_RE = /context summarization agent|only output the structured summary/i;
+var COMPACTION_USER_ANCHOR_RE = /here is the conversation so far:/i;
+var COMPACTION_USER_INSTRUCTION_RE = /create a new anchored summary from the conversation history/i;
 var COMPACTION_TEXT_RE = /compact|summari[sz]e|summary/i;
-var COMPACTION_MAX_TOKENS = 8192;
-var COMPACTION_FALLBACK_TEXT_CHARS = 4e3;
-function messageTextOf(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map((part) => part && typeof part.text === "string" ? part.text : "").join("\n");
+var COMPACTION_CONTEXT_RE = /conversation|session|transcript/i;
+var COMPACTION_FALLBACK_TEXT_CHARS = 2e4;
+var COMPACTION_MAX_OUTPUT_TOKENS = 65536;
+var COMPACTION_NEAR_MISS_COOLDOWN_MS = 10 * 6e4;
+var compactionNearMissBudget = /* @__PURE__ */ new Map();
+function contentTextMatches(content, re) {
+  if (typeof content === "string") return re.test(content);
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (part && typeof part.text === "string" && re.test(part.text)) return true;
+  }
+  return false;
 }
-function isCompactionRequest(bodyText) {
+function messagesTextMatches(messages, roles, re) {
+  for (const m of messages) {
+    if (!m) continue;
+    if (roles && !roles.includes(m.role)) continue;
+    if (contentTextMatches(m.content, re)) return true;
+  }
+  return false;
+}
+function contentTextChars(content) {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (part && typeof part.text === "string") chars += part.text.length;
+  }
+  return chars;
+}
+function messageTextChars(messages) {
+  let chars = 0;
+  for (const m of messages) chars += contentTextChars(m?.content);
+  return chars;
+}
+function hasToolSurface(parsed) {
+  const tools = parsed.tools;
+  return Array.isArray(tools) ? tools.length > 0 : tools != null;
+}
+function compactionShapeOf(parsed) {
+  const maxTokens = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? Number.NaN);
+  return {
+    maxTokens: Number.isFinite(maxTokens) ? maxTokens : null,
+    stream: parsed.stream === true,
+    tools: Array.isArray(parsed.tools) ? parsed.tools.length : parsed.tools == null ? 0 : 1,
+    textChars: messageTextChars(parsed.messages),
+    messages: parsed.messages.length
+  };
+}
+function classifyCompactionRequest(bodyText) {
   let parsed;
   try {
     parsed = JSON.parse(bodyText);
@@ -28564,14 +28745,29 @@ function isCompactionRequest(bodyText) {
     return null;
   }
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.messages)) return null;
-  if (parsed.stream === true) return null;
-  const tools = parsed.tools;
-  if (Array.isArray(tools) ? tools.length > 0 : tools != null) return null;
-  const maxTokens = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? Number.NaN);
-  if (!Number.isFinite(maxTokens) || maxTokens <= 0 || maxTokens > COMPACTION_MAX_TOKENS) return null;
-  const text = parsed.messages.map((m) => messageTextOf(m?.content)).join("\n");
-  if (COMPACTION_TEXT_RE.test(text)) return parsed;
-  return text.length >= COMPACTION_FALLBACK_TEXT_CHARS ? parsed : null;
+  const model = typeof parsed.model === "string" ? parsed.model : null;
+  if (messagesTextMatches(parsed.messages, ["system", "developer"], COMPACTION_SYSTEM_MARKER_RE)) {
+    return { shape: compactionShapeOf(parsed), model, match: { parsed, signal: "system_prompt" } };
+  }
+  if (hasToolSurface(parsed)) return null;
+  if (messagesTextMatches(parsed.messages, ["user"], COMPACTION_USER_ANCHOR_RE) && messagesTextMatches(parsed.messages, ["user"], COMPACTION_USER_INSTRUCTION_RE)) {
+    return { shape: compactionShapeOf(parsed), model, match: { parsed, signal: "user_prompt" } };
+  }
+  const shape = compactionShapeOf(parsed);
+  const result = { shape, model };
+  if (!messagesTextMatches(parsed.messages, null, COMPACTION_TEXT_RE)) {
+    return shape.textChars >= COMPACTION_FALLBACK_TEXT_CHARS ? { ...result, nearMiss: { reason: "large_no_summary_keyword" } } : result;
+  }
+  if (shape.textChars < COMPACTION_FALLBACK_TEXT_CHARS) {
+    return { ...result, nearMiss: { reason: "small_summary_no_marker" } };
+  }
+  if (!messagesTextMatches(parsed.messages, null, COMPACTION_CONTEXT_RE)) {
+    return { ...result, nearMiss: { reason: "large_summary_no_context" } };
+  }
+  if (shape.maxTokens !== null && shape.maxTokens > COMPACTION_MAX_OUTPUT_TOKENS) {
+    return { ...result, nearMiss: { reason: "max_tokens_out_of_range" } };
+  }
+  return { ...result, nearMiss: { reason: "large_summary_no_marker" } };
 }
 function clampCompactionEffort(parsed, effort) {
   const nested = parsed.reasoning && typeof parsed.reasoning === "object" ? parsed.reasoning : null;
@@ -28586,13 +28782,32 @@ function clampCompactionEffort(parsed, effort) {
   }
   return { changed: true, from };
 }
+function logCompactionNearMiss(decision, reason) {
+  const key = `${decision.model ?? "unknown"}:${reason}`;
+  const now = Date.now();
+  if (now - (compactionNearMissBudget.get(key) ?? 0) < COMPACTION_NEAR_MISS_COOLDOWN_MS) return;
+  compactionNearMissBudget.set(key, now);
+  if (compactionNearMissBudget.size > 200) {
+    for (const [k, ts] of compactionNearMissBudget) {
+      if (now - ts >= COMPACTION_NEAR_MISS_COOLDOWN_MS) compactionNearMissBudget.delete(k);
+    }
+  }
+  logFailover({
+    action: "compaction_effort_near_miss",
+    reason,
+    model: decision.model,
+    ...decision.shape
+  }).catch(() => {
+  });
+}
 function withCompactionEffort(baseFetch, effort) {
   const call = baseFetch ?? globalThis.fetch;
   return async function compactionEffortFetch(input2, init) {
     try {
       if (init && typeof init.body === "string" && init.body.length > 0) {
-        const parsed = isCompactionRequest(init.body);
-        if (parsed) {
+        const decision = classifyCompactionRequest(init.body);
+        if (decision?.match) {
+          const { parsed, signal } = decision.match;
           const { changed, from } = clampCompactionEffort(parsed, effort);
           if (changed) {
             init = { ...init, body: JSON.stringify(parsed) };
@@ -28600,9 +28815,15 @@ function withCompactionEffort(baseFetch, effort) {
               action: "compaction_effort_clamped",
               from,
               to: effort,
-              model: typeof parsed.model === "string" ? parsed.model : null
+              model: decision.model,
+              signal,
+              ...decision.shape
             });
+          } else {
+            logCompactionNearMiss(decision, "already_at_effort");
           }
+        } else if (decision?.nearMiss) {
+          logCompactionNearMiss(decision, decision.nearMiss.reason);
         }
       }
     } catch {
@@ -29467,7 +29688,7 @@ function createHxFailover(options) {
   if (failoverOpts?.nested === true || Array.isArray(failoverOpts?.nested)) {
     throw new Error("\u7981\u6B62\u5D4C\u5957 failover \u914D\u7F6E\uFF08legacy \u8BED\u4E49\uFF0C\u9632\u5FAA\u73AF\u4F9D\u8D56\uFF09");
   }
-  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel"];
+  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel", "sseGuard"];
   const reasoningEcho = options?.reasoningEcho === true;
   const compactionEffort = typeof options?.compactionEffort === "string" && options.compactionEffort.trim() ? options.compactionEffort.trim() : null;
   const gateCfg = options?.reasoningGate === true ? {} : options?.reasoningGate && typeof options.reasoningGate === "object" ? options.reasoningGate : null;
@@ -29475,6 +29696,7 @@ function createHxFailover(options) {
   if (reasoningEcho) fetchFn = withReasoningEcho(fetchFn);
   if (gateCfg !== null) fetchFn = withReasoningGate(fetchFn, gateCfg);
   if (compactionEffort) fetchFn = withCompactionEffort(fetchFn, compactionEffort);
+  fetchFn = withSseGuard(fetchFn, options?.sseGuard !== false);
   const sdkOptions = {
     ...rest,
     name: name15,

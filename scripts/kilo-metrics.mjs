@@ -32,9 +32,14 @@ function usage() {
   ].join("\n");
 }
 
+class CliError extends Error {}
+
+// 不用 process.exit：大输出（--json / 长表格）写入 stdout 是异步的，立即 exit 会在
+// pipe/重定向下截断尾部。抛出 CliError 由 main().catch 统一置 exitCode，让 Node
+// 在队列自然排空后退出（2026-12-10 修复）。
 function fail(msg) {
   console.error(`${TAG}: ${msg}`);
-  process.exit(1);
+  throw new CliError(msg);
 }
 
 function defaultDbPath() {
@@ -42,6 +47,7 @@ function defaultDbPath() {
 }
 
 // ── 参数解析（简单 while，不引依赖）────────────────────────────
+async function main() {
 let days = 3;
 let topN = 12;
 let sessionsLimit = 500;
@@ -76,7 +82,7 @@ while (i < argv.length) {
     jsonOut = true;
   } else if (arg === "--help" || arg === "-h") {
     console.log(usage());
-    process.exit(0);
+    return;
   } else {
     console.error(usage());
     fail(`未知参数：${arg}`);
@@ -307,7 +313,7 @@ if (jsonOut) {
       2,
     ),
   );
-  process.exit(0);
+  return;
 }
 
 const fmtInt = (n) => (n == null ? "-" : Math.round(n).toLocaleString("en-US"));
@@ -368,3 +374,9 @@ out.push(
 out.push("");
 out.push(NOTE);
 console.log(out.join("\n"));
+}
+
+main().catch((e) => {
+  if (!(e instanceof CliError)) console.error(`${TAG}: ${e?.stack ?? e}`);
+  process.exitCode = 1;
+});

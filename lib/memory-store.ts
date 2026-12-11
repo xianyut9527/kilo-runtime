@@ -339,6 +339,9 @@ export function applyUsage(entries, usageEvents, now) {
     if (!e) continue;
     consumed++;
     const ts = Number.isFinite(ev.ts) ? ev.ts : now;
+    // 复活前的排队反馈属于旧生命周期：cursor 照常前进，但不得重置后立刻凭旧 hits/search
+    // 转正。lastUsed/searchLast 也只接受 revivedAt 及之后的事件。
+    if (ts < (e.revivedAt ?? 0)) continue;
     if (ev.t === "search") {
       const day = Math.floor(ts / DAY_MS);
       const ws = String(ev.ws || "global");
@@ -385,7 +388,11 @@ export function appendUsage(file, id, type, now, ws) {
 //（1 代，先 unlink 旧 .old 防跨轮累积）；tmp+rename 原子替换——读者永远看到完整文件。
 export function rotateLog(file, now, keepDays = 7) {
   let raw = "";
-  try { raw = fs.readFileSync(file, "utf8"); } catch { return { kept: 0, rotated: 0 }; }
+  try { raw = fs.readFileSync(file, "utf8"); }
+  catch (e) {
+    if (e?.code === "ENOENT") return { kept: 0, rotated: 0 };
+    throw e; // 读取权限/I/O 错误必须让调用方 report，不能伪装成“无日志可轮转”
+  }
   const keep = [];
   const old = [];
   for (const line of raw.split(/\r?\n/)) {
@@ -396,14 +403,17 @@ export function rotateLog(file, now, keepDays = 7) {
     (ts >= now - keepDays * DAY_MS ? keep : old).push(t);
   }
   if (!old.length) return { kept: keep.length, rotated: 0 };
+  const tmp = `${file}.tmp-${process.pid}`;
   try {
     const oldFile = `${file}.old`;
     if (fs.existsSync(oldFile)) fs.unlinkSync(oldFile); // Windows 已存在时先删，失败由外层容错
     fs.writeFileSync(oldFile, old.join("\n") + "\n", "utf8");
-    const tmp = `${file}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, keep.join("\n") + (keep.length ? "\n" : ""), "utf8");
     renameWithRetry(tmp, file);
-  } catch { return { kept: keep.length, rotated: 0 }; }
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 清理失败保留原始错误 */ }
+    throw e; // 调用方 maintain 的 report 依赖异常，吞掉会让日志轮转故障永久静默
+  }
   return { kept: keep.length, rotated: old.length };
 }
 
@@ -436,16 +446,41 @@ export function recalcLifecycle(entries, now) {
 }
 
 // ── A13 写管线 / flag / pending ──────────────────────────
-// A13 写管线（顺序硬约束）：脱敏 → lint（有 reject 不写）→ hash 精确 skip → Jaccard≥0.85 强化
-// （archived 命中走复活：重置 created/status=trial，不采纳新文本；新文本投毒命中则不合并）
-// → 新增（投毒命中 → quarantine，否则 trial）。violations 随返回值透传给工具层拼接提示。
+// 复活语义（exact / Jaccard 命中共用）：进入新的试用期——重置观察时钟与使用/搜索历史，
+// 防止旧 hits/searchHits 让同轮 recalcLifecycle 立即转正，绕过 trial 观察窗。
+// 项目亲和同属使用历史一并清零；调用方传 ws 时只记录「本次复活发生项目」一次。
+function reviveEntry(entry, now, ws) {
+  entry.status = "trial";
+  entry.created = now;
+  entry.lastUsed = now;
+  entry.revivedAt = now;
+  entry.hits = 0;
+  entry.searchHits = 0;
+  entry.searchLast = {};
+  entry.aff = {};
+  if (ws) bumpAffinity(entry, ws);
+  return entry;
+}
+
+// A13 写管线（顺序硬约束）：脱敏 → lint（有 reject 不写）→ hash 精确命中（archived 走复活，
+// 其余 skip）→ Jaccard≥0.85 强化（archived 命中走复活：重置 created/status=trial 与使用历史，
+// 不采纳新文本；新文本投毒命中则不合并）→ 新增（投毒命中 → quarantine，否则 trial）。
+// violations 随返回值透传给工具层拼接提示。
 export function addWithPipeline(entries, { text, tags, date, source, ws, createdIn }, now) {
   const clean = normalizeText(redactSecrets(String(text ?? "")));
   const { tags: lintTags, violations } = lintEntry(clean, Array.isArray(tags) ? tags : []);
   if (violations.some((v) => v.sev === "reject")) return { action: "rejected", violations };
   const hash = hashText(clean);
   const exact = entries.find((e) => e.hash === hash);
-  if (exact) return { action: "skip", id: exact.id, violations };
+  if (exact) {
+    // verbatim 重写归档条目与近似命中同语义：复活而非 skip（否则归档条目永远无法通过原样
+    // 重加恢复）；投毒文本不复活，避免借旧文本洗白。
+    if (exact.status === "archived" && !isQuarantineCandidate(clean)) {
+      reviveEntry(exact, now, ws);
+      return { action: "reinforced", id: exact.id, revived: true, violations };
+    }
+    return { action: "skip", id: exact.id, violations };
+  }
 
   const tokens = tokenize(clean);
   let best = null;
@@ -460,16 +495,15 @@ export function addWithPipeline(entries, { text, tags, date, source, ws, created
   }
   // 投毒筛查先于合并：新文本命中投毒规则不得借已有条目洗白，fall through 走下方 quarantine 新建
   if (best && bestJ >= 0.85 && !isQuarantineCandidate(clean)) {
+    if (best.status === "archived") {
+      // 复活：冻结旧文本（不采纳新内容，防借尸换内容）；重置观察时钟与使用历史，
+      // 不借 hits+1 绕过试用期，也不让旧 hits/searchHits 在同轮 recalcLifecycle 里直接转正
+      reviveEntry(best, now, ws);
+      return { action: "reinforced", id: best.id, revived: true, violations };
+    }
     best.lastUsed = now;
     if (ws) bumpAffinity(best, ws);
-    if (best.status === "archived") {
-      // 复活：冻结旧文本（不采纳新内容，防借尸换内容）；重置观察时钟且不借 hits+1 绕过试用期
-      best.status = "trial";
-      best.created = now;
-      best.revivedAt = now;
-    } else {
-      best.hits = (best.hits ?? 0) + 1;
-    }
+    best.hits = (best.hits ?? 0) + 1;
     return { action: "reinforced", id: best.id, violations };
   }
 
@@ -520,8 +554,8 @@ export function flagEntry(entries, { id, reason }, now) {
 }
 
 // pending 队列行格式：每行一个 JSON op——{op:"add",text,tags?,source?,ws?,createdIn?}、
-// {op:"reinforce",id,ts}（write-through 锁竞争时强化排队，裁决 #2）或 {op:"flag",id,reason}。
-// 坏行/未知 op 计入 bad（可丢数据，不炸队列）。
+// {op:"reinforce",id,ts[,revive:true,ws]}（write-through 锁竞争时强化/复活排队，裁决 #2）或
+// {op:"flag",id,reason}。坏行/未知 op 计入 bad（可丢数据，不炸队列）。
 export function parsePendingOps(text) {
   const ops = [];
   let bad = 0;
@@ -547,13 +581,35 @@ export function applyPendingOps(entries, ops, now) {
       const key = r.action === "skip" ? "skipped" : r.action;
       counts[key] = (counts[key] ?? 0) + 1;
     } else if (op.op === "reinforce") {
-      // 幂等重放（裁决 #2）：崩溃发生在消费后、队列截空前 → 同 op 重放；
-      // lastUsed>=op.ts 说明该次已计过，跳过防崩溃双计（skip 计入 deduped）
       const e = entries.find((x) => x.id === op.id);
       if (!e) { counts.dropped++; continue; }
-      if ((e.lastUsed ?? 0) >= (op.ts ?? 0)) { counts.deduped++; continue; }
+      const ts = Number.isFinite(op.ts) ? op.ts : now;
+      // 复活 op（锁竞争时本地已把 archived 条目复活）：落点仍是 archived 且未被更晚的复活
+      // 覆盖才执行；目标已非 archived（并发侧已复活/人工标记/复位）视为意图已达成，幂等跳过。
+      // 幂等锚用 revivedAt 而非 lastUsed——archived 条目也可能有 get/cite 的 lastUsed，
+      // 用 lastUsed 会把待复活误判为重放。
+      if (op.revive) {
+        if (e.status === "archived" && (e.revivedAt ?? 0) < ts) {
+          reviveEntry(e, ts, op.ws);
+          counts.reinforced++;
+        } else {
+          counts.deduped++;
+        }
+        continue;
+      }
+      // 强化 op 落到 archived（本地写时尚未归档，或并发 maintain 先归档）：按写管线同语义
+      // 复活；否则 hits+1 留在 archived，内容永远不会重新进入编译池。
+      if (e.status === "archived") {
+        if ((e.revivedAt ?? 0) >= ts) { counts.deduped++; continue; }
+        reviveEntry(e, ts, op.ws);
+        counts.reinforced++;
+        continue;
+      }
+      // 幂等重放（裁决 #2）：崩溃发生在消费后、队列截空前 → 同 op 重放；
+      // lastUsed>=op.ts 说明该次已计过，跳过防崩溃双计（skip 计入 deduped）
+      if ((e.lastUsed ?? 0) >= ts) { counts.deduped++; continue; }
       e.hits = (e.hits ?? 0) + 1;
-      e.lastUsed = op.ts ?? now;
+      e.lastUsed = ts;
       counts.reinforced++;
     } else {
       const r = flagEntry(entries, op, now);

@@ -99,11 +99,10 @@ async function ask(label) {
     });
   } catch (e) {
     fail(`${label} 请求失败：${String(e?.message ?? e).slice(0, 200)}`);
-  } finally {
-    clearTimeout(timer);
   }
   const ms = Math.round(performance.now() - t0);
   const text = await res.text().catch(() => "");
+  clearTimeout(timer);
   if (!res.ok) fail(`${label} HTTP ${res.status}：${text.replace(/\s+/g, " ").slice(0, 300)}`);
   let json;
   try {
@@ -131,12 +130,15 @@ const cacheFields = (u) => ({
 });
 const cachedOf = (u) => {
   const f = cacheFields(u);
-  const value = f["prompt_tokens_details.cached_tokens"]
-    ?? f["input_tokens_details.cached_tokens"]
-    ?? f.cached_tokens
-    ?? f.cache_read_input_tokens
-    ?? f.prompt_cache_hit_tokens;
-  return typeof value === "number" ? value : null;
+  const values = [
+    f["prompt_tokens_details.cached_tokens"],
+    f["input_tokens_details.cached_tokens"],
+    f.cached_tokens,
+    f.cache_read_input_tokens,
+    f.prompt_cache_hit_tokens,
+  ].filter((v) => typeof v === "number" && Number.isFinite(v));
+  // 不同网关会同时返回多套 usage 字段：一套为 0 不能覆盖另一套的真实正值。
+  return values.length ? Math.max(...values) : null;
 };
 const shortUsage = (u) => JSON.stringify(u).slice(0, 1200);
 

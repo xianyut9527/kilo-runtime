@@ -19,7 +19,10 @@ export function modelIdOf(info) {
 
 export function normalizeModelPin(value) {
   const raw = typeof value === "string" ? value : value?.model;
-  const id = typeof raw === "string" ? raw.trim() : "";
+  let id = typeof raw === "string" ? raw.trim() : "";
+  // 工具参数/序列化可能把缺失值写成字符串 "null"/"undefined"：一律视为未指定，
+  // 否则会真的向上游请求名为 null 的模型（404 NO_ROUTE_CANDIDATE）。
+  if (/^(null|undefined|none)$/i.test(id)) id = "";
   return id.startsWith("openllamas/") ? id.slice("openllamas/".length) : id;
 }
 
@@ -67,4 +70,19 @@ export function singleSessionInfoOf(list) {
   }
   const routable = !!id && (!providerID || providerID === "openllamas");
   return { isSingle: true, pin: routable ? id : "", providerID, routable, blocked: !!id && !routable };
+}
+
+// 会话当前执行模型（作者模型口径，与 singleSessionInfoOf 同一取法）：最近一条 user/assistant
+// 消息上的模型——换模型后旧消息不再代表当前模型。只认运行时来源，不回退配置默认 agent：
+// 回退会把其他 agent 产出的代码算到默认模型头上。取不到返回空串，调用方不标注。
+export function latestModelIdOf(list) {
+  const arr = Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : [];
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const info = arr[i]?.info;
+    const role = String(info?.role ?? "");
+    if (role !== "user" && role !== "assistant") continue;
+    const id = modelIdOf(info).id;
+    if (id) return id;
+  }
+  return "";
 }

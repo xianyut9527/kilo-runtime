@@ -46,27 +46,57 @@ const t = (name, cond) => {
   }
 };
 
-// mock 网关：前 N 次 429（带 Retry-After:1），之后 200 SSE。
-let mode = "one429"; // "one429" | "always429"
+// mock 网关：可配 429 模式 / Retry-After / 响应延迟。
+// mode: "one429"（首请求 429，之后 200）| "always429"（始终 429）| "ok"（始终 200）
+let mode = "one429";
 let requestCount = 0;
+let retryAfterHeader = "1";
+let responseDelayMs = 0;
 const server = http.createServer((req, res) => {
   req.resume();
   req.on("end", () => {
     requestCount++;
-    if (mode === "always429" || requestCount === 1) {
-      res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
-      res.end(JSON.stringify({ error: { message: "rate limited", code: "rate_limit_exceeded" } }));
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hello" } }] })}\n\n`);
-    res.write("data: [DONE]\n\n");
-    res.end();
+    const respond = () => {
+      if (mode !== "ok" && (mode === "always429" || requestCount === 1)) {
+        const headers = { "content-type": "application/json" };
+        if (retryAfterHeader != null) headers["retry-after"] = retryAfterHeader;
+        res.writeHead(429, headers);
+        res.end(JSON.stringify({ error: { message: "rate limited", code: "rate_limit_exceeded" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hello" } }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    };
+    if (responseDelayMs > 0) setTimeout(respond, responseDelayMs);
+    else respond();
   });
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const baseURL = `http://127.0.0.1:${server.address().port}`;
-const resetServer = (m) => { mode = m; requestCount = 0; };
+const resetServer = (m, opts = {}) => {
+  mode = m;
+  requestCount = 0;
+  retryAfterHeader = opts.retryAfter === undefined ? "1" : opts.retryAfter;
+  responseDelayMs = opts.delayMs ?? 0;
+};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(predicate, timeoutMs = 1000) {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timeout");
+    await sleep(5);
+  }
+}
+function readAskEvents(model, action) {
+  const file = path.join(tmpData, "kilo", "failover-events.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8")
+    .split(/\r?\n/).filter(Boolean)
+    .flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } })
+    .filter((x) => x.model === model && (!action || x.action === action));
+}
 const askArgs = (extra = {}) => ({
   baseURL, key: "test-key", model: "m1", prompt: "x", timeoutMs: 10000, idleMs: 5000, ...extra,
 });
@@ -136,6 +166,100 @@ try {
   t("冷却超出本次 ask 剩余预算 → 明确错误快速失败",
     () => /冷却剩余/.test(String(budgetErr?.message ?? "")) && /超出本次请求剩余预算/.test(String(budgetErr?.message ?? "")) && Date.now() - budgetStart < 600);
   t("预算不足失败后断路器仍 closed", () => hx2.circuitState() === "closed");
+
+  // ── ⑥ 2026-12-10 二轮审查：Retry-After 上限与共享窗口只延长不缩短 ──
+  const hx3 = await bundle(path.join(ROOT, "lib", "hx-client.ts"));
+  const MAX = hx3._test.rateLimitMaxMs;
+  t("测试缝暴露硬上限（120s）", () => MAX === 120_000);
+
+  // ⑥a 超大 Retry-After 秒数：capped 且快速失败，不真等 120s
+  resetServer("always429", { retryAfter: "31536000" });
+  const capSecStart = Date.now();
+  let capSecErr = null;
+  try { await hx3.ask(askArgs({ model: "cap-sec", attempts: 2, timeoutMs: 1500 })); } catch (e) { capSecErr = e; }
+  const capSecRemain = hx3._test.rateLimitUntil() - Date.now();
+  t("超大 Retry-After 秒数 → 冷却 capped ≤120s 且快速失败",
+    () => capSecErr?.statusCode === 429 && capSecRemain > MAX * 0.75 && capSecRemain <= MAX + 100
+      && Date.now() - capSecStart < 2000);
+  t("cap 遥测保留原始 Retry-After 并标记截断", () => {
+    const rows = readAskEvents("cap-sec", "rate_limit_cooldown");
+    return rows.length >= 1
+      && rows.every((r) => r.capped === true && r.capMs === MAX && r.retryAfterMs >= 31536000 * 1000)
+      && rows.every((r) => r.elapsedMs <= MAX);
+  });
+  hx3._test.resetRateLimit();
+
+  // ⑥b far-future HTTP-date 同样 capped
+  resetServer("always429", { retryAfter: new Date(Date.now() + 365 * 86400000).toUTCString() });
+  let capDateErr = null;
+  try { await hx3.ask(askArgs({ model: "cap-date", attempts: 2, timeoutMs: 1500 })); } catch (e) { capDateErr = e; }
+  const capDateRemain = hx3._test.rateLimitUntil() - Date.now();
+  t("far-future HTTP-date → 冷却 capped ≤120s",
+    () => capDateErr?.statusCode === 429 && capDateRemain > MAX * 0.75 && capDateRemain <= MAX + 100);
+  t("far-future cap 遥测 capped=true 且原值 > 上限", () => {
+    const rows = readAskEvents("cap-date", "rate_limit_cooldown");
+    return rows.length >= 1 && rows.every((r) => r.capped === true && r.retryAfterMs > MAX && r.elapsedMs <= MAX);
+  });
+  hx3._test.resetRateLimit();
+
+  // ⑥c 缺省仍 5s（±20% jitter），cap 不改变缺省语义
+  resetServer("always429", { retryAfter: null });
+  let defErr = null;
+  try { await hx3.ask(askArgs({ model: "default-5s", attempts: 2, timeoutMs: 1500 })); } catch (e) { defErr = e; }
+  const defRemain = hx3._test.rateLimitUntil() - Date.now();
+  t("无 Retry-After → 缺省 5s 冷却（±20% jitter）",
+    () => defErr?.statusCode === 429 && defRemain >= 3500 && defRemain <= 6500);
+  hx3._test.resetRateLimit();
+
+  // ⑥d 长后短不缩短：延迟返回的短 Retry-After 遇到并发长窗口，必须保留长窗口
+  resetServer("always429", { retryAfter: "-1" });
+  let negativeErr = null;
+  try { await hx3.ask(askArgs({ model: "negative-retry-after", attempts: 2, timeoutMs: 1500 })); } catch (e) { negativeErr = e; }
+  const negativeRemain = hx3._test.rateLimitUntil() - Date.now();
+  t("负数 Retry-After 按非法值回退 5s，不得被 Date.parse 变成 0",
+    () => negativeErr?.statusCode === 429 && negativeRemain >= 3500 && negativeRemain <= 6500);
+  hx3._test.resetRateLimit();
+
+  resetServer("always429", { retryAfter: "1", delayMs: 500 });
+  const longUntil = Date.now() + 4000;
+  let longShortErr = null;
+  const longShortP = hx3.ask(askArgs({ model: "long-short", attempts: 1, timeoutMs: 6000 })).catch((e) => e);
+  await waitFor(() => requestCount >= 1, 1000);
+  hx3._test.setRateLimitUntil(longUntil);
+  longShortErr = await longShortP;
+  const afterLongShort = hx3._test.rateLimitUntil();
+  t("并发长窗口后短 Retry-After 不缩短（Math.max）",
+    () => longShortErr?.statusCode === 429 && afterLongShort >= longUntil - 5);
+  hx3._test.resetRateLimit();
+
+  // ⑥e 等待中窗口延长 → 醒来重查新 deadline，等满后仅发一次
+  resetServer("ok");
+  hx3._test.setRateLimitUntil(Date.now() + 250);
+  const extendStart = Date.now();
+  const extendP = hx3.ask(askArgs({ model: "wait-extend", attempts: 1, timeoutMs: 5000 }));
+  await sleep(80);
+  hx3._test.setRateLimitUntil(Date.now() + 700);
+  let extendOut = null, extendErr = null;
+  try { extendOut = await extendP; } catch (e) { extendErr = e; }
+  const extendElapsed = Date.now() - extendStart;
+  t("等待中窗口延长 → 循环重查并等满新 deadline",
+    () => !extendErr && extendOut === "hello" && extendElapsed >= 600 && extendElapsed < 2000 && requestCount === 1);
+  hx3._test.resetRateLimit();
+
+  // ⑥f 等待中延长超出本次预算 → 快速失败，不发请求、不二次超预算等待
+  resetServer("ok");
+  hx3._test.setRateLimitUntil(Date.now() + 200);
+  const overStart = Date.now();
+  const overP = hx3.ask(askArgs({ model: "wait-budget", attempts: 1, timeoutMs: 600 })).catch((e) => e);
+  await sleep(60);
+  hx3._test.setRateLimitUntil(Date.now() + 2000);
+  const overErr = await overP;
+  const overElapsed = Date.now() - overStart;
+  t("等待中延长超预算 → 快速失败且未发请求",
+    () => /冷却剩余/.test(String(overErr?.message ?? ""))
+      && /超出本次请求剩余预算/.test(String(overErr?.message ?? ""))
+      && overElapsed < 800 && requestCount === 0);
+  hx3._test.resetRateLimit();
 } finally {
   server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));

@@ -90,6 +90,19 @@ function writeIfAbsent(file, content) {
   if (!fs.existsSync(file)) fs.writeFileSync(file, content, "utf8");
 }
 
+// 原子写（tmp+rename）：写临时文件成功后才替换目标，覆盖失败不会截断原文件。
+// Windows 的 rename 覆盖已有文件是原子替换（MoveFileExW+REPLACE_EXISTING）。
+function writeFileAtomic(file, content) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmp, content, "utf8");
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 临时文件清理失败不阻断 */ }
+    throw e;
+  }
+}
+
 // ── 项目记忆封顶（2026-10-08 根治：autoinject 静态内容无限膨胀）────────────────
 // 背景：每会话 autoInject=true 把项目记忆 <root>/{project.md,corrections.md,environment.md,index.kmem}
 // 全量塞进 system prompt。实测 14 天无封顶：project.md 涨到 277KB / corrections.md 47KB，
@@ -98,10 +111,14 @@ function writeIfAbsent(file, content) {
 // 该机制已于 2026-10-11 由 memory-store 编译取代，此处沿用其旁路裁剪策略）。
 // 本节把同一套机制应用到项目记忆 4 个文件 —— 旁路访问路径（kilo 走 4 个文件本体，不是
 // project.md 头部解析），故策略比 GLOBAL-NOTES 简单：按「文件大小」直接裁，超限全量进 parked。
+// 2026-12-11 无损化：活跃注入量仍有上限（≤24KB），但历史内容不再删除——
+//   · .parked 超 256KB 时，较旧的一段移入 <记忆根>/archive/parked/ 的唯一时间戳文件；
+//   · 超 90 天的 sessions/*.md 移入 sessions/archive/<年份>/（独占创建，重名加后缀，绝不覆盖）；
+//   · 归档顺序严格「先写归档成功、再动源」，失败只跳过归档，绝不产生丢数据窗口。
 const PROJECT_FILE_CAP_BYTES = 32 * 1024;       // 32KB/文件：远超正常项目记忆承载量
 const PROJECT_TARGET_BYTES = 24 * 1024;        // 封顶时裁到 ≤24KB，给接下来几轮留余量
-const PARKED_KEEP_BYTES = 256 * 1024;          // .parked 自身上限（append-only 防二次膨胀）
-const SESSION_ARCHIVE_DAYS = 90;               // sessions/<会话>.md 保留窗（只增不减项）
+const PARKED_KEEP_BYTES = 256 * 1024;          // .parked 活跃上限（超出的旧段无损归档）
+const SESSION_ARCHIVE_DAYS = 90;               // sessions/<会话>.md 归档窗（移入 archive/）
 const PROJECT_FILES = ["project.md", "corrections.md", "environment.md", "index.kmem"];
 
 function projectRoot() {
@@ -115,53 +132,111 @@ function enforceProjectMemoryCap() {
   //    DATA_DIR 的同源取法：DATA_DIR 在文件顶部 const 定义（与 hx-client 同源）；
   //    此处只需"哪几个文件夹的 4 个 md/kn 文件超了"，遍历主工作目录的 4 个文件足够——
   //    每会话仅在 MemoryBootstrapImpl 初始化时被调用一次，开销可忽略。
-  // 2) 任何异常静默（never-throw 约定：自愈/封顶失败绝不影响宿主与记忆自举主流程）。
+  // 2) never-throw 约定：封顶失败绝不能影响宿主与记忆自举主流程；但失败必须可观测，
+  //    且单个记忆根的权限/磁盘异常不能中止其余全部根的封顶（否则记忆持续膨胀无日志）。
+  let folders: string[] = [];
   try {
-    for (const folderName of fs.readdirSync(path.join(DATA_DIR, "memory"))) {
-      const root = path.join(DATA_DIR, "memory", folderName);
+    folders = fs.readdirSync(path.join(DATA_DIR, "memory"));
+  } catch (e) {
+    // 新机器首次启动时 memory/ 尚不存在（bootstrap 随后创建）：ENOENT 是正常空态，
+    // 不能每会话刷一条错误日志；其它权限/IO 异常才可观测。
+    if ((e as { code?: string })?.code !== "ENOENT") {
+      console.error(`${TAG} 无法枚举记忆根，跳过本轮封顶：${e?.message ?? e}`);
+    }
+    return;
+  }
+  for (const folderName of folders) {
+    const root = path.join(DATA_DIR, "memory", folderName);
+    try {
       if (!fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) continue;
       for (const fname of PROJECT_FILES) {
         const file = path.join(root, fname);
         let st;
         try { st = fs.statSync(file); } catch { continue; }
         if (st.size <= PROJECT_FILE_CAP_BYTES) continue;
-        const { trimmed, parkedPath, bak } = capOneProjectFile(file, st.size);
-        if (trimmed) {
-          console.error(`${TAG} project-memory 超 ${PROJECT_FILE_CAP_BYTES}B 封顶：${file.replace(DATA_DIR + path.sep, "")} ${st.size}B→${fs.statSync(file).size}B，parked → ${parkedPath.replace(DATA_DIR + path.sep, "")}，备份 ${path.basename(bak)}`);
+        try {
+          const { trimmed, parkedPath, bak } = capOneProjectFile(file, st.size);
+          if (trimmed) {
+            console.error(`${TAG} project-memory 超 ${PROJECT_FILE_CAP_BYTES}B 封顶：${file.replace(DATA_DIR + path.sep, "")} ${st.size}B→${fs.statSync(file).size}B，parked → ${parkedPath.replace(DATA_DIR + path.sep, "")}，备份 ${path.basename(bak)}`);
+          }
+        } catch (e) {
+          console.error(`${TAG} 单文件封顶失败（保留原文件，继续其它文件）：${file}：${e?.message ?? e}`);
         }
       }
       // sessions/<时间戳>_<sessionID>_id_<hash>.md：每会话落一个（2026-10-08 二轮查漏：
-      // 实测 92 文件/362KB 且只增不减）。按 mtime 保留窗回收——这是「会话存档」性质，
-      // 与 project.md（活记忆）不同：过期即删，无 parked/备份（内容已进 project.md）。
+      // 实测 92 文件/362KB 且只增不减）。按 mtime 把超龄文件无损移入 sessions/archive/<年份>/，
+      // 不再删除——会话存档也是历史内容的一部分（2026-12-11 无损化）。
       pruneSessionArchive(root);
+    } catch (e) {
+      console.error(`${TAG} 单记忆根处理失败（继续其它根）：${root}：${e?.message ?? e}`);
     }
-  } catch {
-    // 静默 —— 封顶失败不影响主流程
   }
 }
 
-// sessions/ 存档回收（2026-10-08 二轮查漏）：每会话一个 .md，只增不减。
-// 按文件 mtime 判保留窗（SESSION_ARCHIVE_DAYS），过期删除——会话存档的实质内容已由
-// consolidate 汇总进 project.md，这里只是过程留痕，无需 parked/备份。
+// sessions/ 存档归档（2026-10-08 二轮查漏；2026-12-11 无损化）：
+// sessions/*.md 每会话一个、只增不减。超 SESSION_ARCHIVE_DAYS 的文件移入
+// sessions/archive/<mtime 年份>/，文件名与内容原样保留；重名时追加 .1/.2 后缀，绝不覆盖。
+// 窗口内文件与非 .md 文件不动；归档失败只保留原处，不删除、不阻断主流程。
 function pruneSessionArchive(root) {
   try {
     const dir = path.join(root, "sessions");
     if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
     const cutoff = Date.now() - SESSION_ARCHIVE_DAYS * 86400_000;
-    let removed = 0;
+    let moved = 0;
+    let kept = 0;
+    let deduped = 0;
     for (const name of fs.readdirSync(dir)) {
+      if (name === "archive") continue;                     // 归档目录自身不参与
       const p = path.join(dir, name);
       let st;
       try { st = fs.lstatSync(p); } catch { continue; }
-      if (!st.isFile()) continue;                          // symlink/目录跳过
-      if (!/\.md$/.test(name)) continue;                    // 只回收 .md 存档
-      if (st.mtimeMs >= cutoff) continue;                   // 保留窗内不动
-      try { fs.rmSync(p, { force: true }); removed++; } catch { /* 删除失败跳过 */ }
+      if (!st.isFile()) continue;                           // symlink/目录跳过
+      if (!/\.md$/.test(name)) continue;                     // 只归档 .md 存档
+      if (st.mtimeMs >= cutoff) continue;                    // 窗口内不动
+      const adir = path.join(dir, "archive", String(new Date(st.mtimeMs).getFullYear()));
+      try {
+        fs.mkdirSync(adir, { recursive: true });
+        const { dest, duplicate } = sessionArchiveDestination(adir, name, p);
+        if (duplicate) {
+          // 上次 copy 成功但删源失败：同内容已在归档，直接清理重复源，不再制造 .1/.2。
+          try { fs.rmSync(p, { force: true }); deduped++; } catch { kept++; }
+          continue;
+        }
+        // COPYFILE_EXCL 是原子“不存在才创建”：即使另一个 Kilo 进程在选定路径后
+        // 抢先写入同名归档，也只会失败并保留源文件，不会像 rename 那样覆盖对方内容。
+        fs.copyFileSync(p, dest, fs.constants.COPYFILE_EXCL);
+        try { fs.rmSync(p, { force: true }); moved++; }
+        catch { kept++; } // copy 已成功但源仍在：下轮按同内容去重，不再复制新副本
+      } catch {
+        kept++;
+      }
     }
-    if (removed > 0) {
-      console.error(`${TAG} sessions/ 存档回收：${removed} 个超 ${SESSION_ARCHIVE_DAYS} 天文件已删（${root.replace(DATA_DIR + path.sep, "")}）`);
+    if (moved > 0 || kept > 0 || deduped > 0) {
+      console.error(
+        `${TAG} sessions/ 存档归档：${moved} 个超 ${SESSION_ARCHIVE_DAYS} 天文件已无损移至 sessions/archive/<年份>/` +
+        (deduped > 0 ? `，${deduped} 个同内容重复源已去重` : "") +
+        (kept > 0 ? `，${kept} 个归档/删源失败保留原处` : "") +
+        `（${root.replace(DATA_DIR + path.sep, "")}）`
+      );
     }
-  } catch { /* 回收失败不影响主流程 */ }
+  } catch { /* 归档失败不影响主流程 */ }
+}
+
+// 同目录唯一归档路径：已有同内容文件时返回 duplicate=true，供调用方清理重复源；
+// 否则追加 .1/.2…，配合 COPYFILE_EXCL 保证并发下也绝不覆盖。
+function sessionArchiveDestination(dir, name, sourceFile) {
+  const source = fs.readFileSync(sourceFile);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  for (let n = 0; n < 1000; n++) {
+    const dest = path.join(dir, n === 0 ? name : `${stem}.${n}${ext}`);
+    if (!fs.existsSync(dest)) return { dest, duplicate: false };
+    try {
+      if (fs.statSync(dest).isFile() && fs.readFileSync(dest).equals(source)) return { dest, duplicate: true };
+    } catch { /* 无法比较的既有文件不覆盖，尝试下一个名字 */ }
+  }
+  throw new Error("session archive filename collision limit exceeded");
 }
 
 function capOneProjectFile(file, currentSize) {
@@ -196,29 +271,109 @@ function capOneProjectFile(file, currentSize) {
   }
   const trimmedText = lines2.filter((l) => l !== null).join(nl2);
   // ③ 无 parked 视为不动（结构异常/无可删条目）—— 但有 capbak，原始内容已留底
-  if (parked.length === 0) return { trimmed: false, parkedPath: "", bak };
+  if (parked.length === 0) {
+    if (currentSize > PROJECT_FILE_CAP_BYTES) {
+      console.error(`${TAG} project-memory 超 ${PROJECT_FILE_CAP_BYTES}B 但无可裁剪条目，保留原文件：${file}`);
+    }
+    return { trimmed: false, parkedPath: "", bak };
+  }
   // ④ parked 归档（按 `<!-- parked ... -->` 块，与 GLOBAL-NOTES 风格一致）
-  //    ⚠️ parked 自身也封顶（2026-10-08 二轮查漏）：append-only 会让它成为下一个无限增长源
-  //    （实测已 640KB 累计）。保留最新 PARKED_KEEP_BYTES，旧的丢弃——capbak 才是完整兜底。
+  //    parked 自身仍封顶，防止它成为下一个无限增长源；但 2026-12-11 起不再「旧项丢弃」：
+  //    超出 PARKED_KEEP_BYTES 时，把较旧的一段整体移入 <记忆根>/archive/parked/ 的唯一
+  //    时间戳文件，当前 .parked 只保留最新一块。顺序严格「归档写成功 → 才覆盖 .parked」，
+  //    归档失败则整体保留 combined（宁可暂时变大，也绝不丢内容）。capbak 仍是完整兜底。
   const parkedPath = file + ".parked";
   const note = `<!-- parked ${new Date().toISOString().slice(0, 10)} —— 超 ${PROJECT_FILE_CAP_BYTES}B 封顶裁出（2026-10-08 根治：autoinject 静态膨胀），内容无损仅不再注入 -->`;
   const parkedBlock = nl2 + note + nl2 + parked.join(nl2) + nl2;
+  let archived = "";
+  let parkedSettled = true;
+  let previousParked: string | null = null;
+  // 并发写者（另一 Kilo 进程/会话原生沉淀）可能在读取后追加记录。封顶是读-改-写，
+  // 写回前必须确认活跃文件仍是快照：否则旧快照会覆盖并发新增行。CAS 失败就放弃本轮。
+  const activeUnchanged = () => {
+    try { return fs.readFileSync(file, "utf8") === text2; } catch { return false; }
+  };
+  if (!activeUnchanged()) {
+    console.error(`${TAG} 活跃记忆在封顶期间被并发修改，放弃本轮裁剪：${file}`);
+    return { trimmed: false, parkedPath: "", bak };
+  }
   try {
-    const prev = fs.existsSync(parkedPath) ? fs.readFileSync(parkedPath, "utf8") : "";
-    const combined = prev + parkedBlock;
-    if (Buffer.byteLength(combined, "utf8") > PARKED_KEEP_BYTES) {
-      // 保尾（最新裁出项）——按字节从尾部截，找行边界避免切碎一行
-      let cut = combined.length - PARKED_KEEP_BYTES;
-      const nlIdx = combined.indexOf(nl2, cut);
-      if (nlIdx > 0) cut = nlIdx + nl2.length;
-      fs.writeFileSync(parkedPath, `<!-- 已按 ${PARKED_KEEP_BYTES}B 封顶截断（旧项丢弃，完整原始见同目录 .capbak-<日期>） -->${nl2}${combined.slice(cut)}`, "utf8");
+    previousParked = fs.existsSync(parkedPath) ? fs.readFileSync(parkedPath, "utf8") : "";
+    const combined = previousParked + parkedBlock;
+    const combinedBuf = Buffer.from(combined, "utf8");
+    if (combinedBuf.length > PARKED_KEEP_BYTES) {
+      // 只保留最新一块：从尾部按「字节」回退，并对齐到行边界，避免切碎多字节字符/单行。
+      const nlBuf = Buffer.from(nl2, "utf8");
+      let cutBytes = combinedBuf.length - PARKED_KEEP_BYTES;
+      let idx = combinedBuf.indexOf(nlBuf, cutBytes);
+      if (idx >= 0 && idx + nlBuf.length >= combinedBuf.length) idx = -1; // 尾部单行：改为向前找
+      if (idx < 0) idx = combinedBuf.lastIndexOf(nlBuf, cutBytes);         // 宁可多留，不切行
+      cutBytes = idx >= 0 ? idx + nlBuf.length : -1;
+      if (cutBytes > 0 && cutBytes < combinedBuf.length) {
+        const tail = combinedBuf.subarray(cutBytes).toString("utf8");
+        try {
+          const older = combinedBuf.subarray(0, cutBytes).toString("utf8");
+          archived = archiveParkedChunk(dir, path.basename(file), older);
+          // 只有归档文件完整写成功后才覆盖 .parked —— 不存在「先删源再写归档」窗口；
+          // 覆盖本身走原子写，即使 rename 前失败也保留原 .parked 不变。
+          const header = `<!-- 已保留最新 ${PARKED_KEEP_BYTES}B；更早内容已无损归档 archive/parked/${path.basename(archived)} -->${nl2}`;
+          writeFileAtomic(parkedPath, header + tail);
+        } catch (e) {
+          // 归档写失败：整体保留 combined（.parked 暂时变大），裁出内容绝不只留在会被
+          // 下一次封顶覆盖的 .capbak 里；同时必须可观测，不能静默无限增长。
+          console.error(`${TAG} parked 分片归档失败，完整 parked 保留（活跃注入仍封顶）：${file}：${e?.message ?? e}`);
+          archived = "";
+          writeFileAtomic(parkedPath, combined);
+        }
+      } else {
+        // 找不到可用行边界（如整块单行）：保持原样，不截断、不丢弃
+        writeFileAtomic(parkedPath, combined);
+      }
     } else {
-      fs.writeFileSync(parkedPath, combined, "utf8");
+      writeFileAtomic(parkedPath, combined);
     }
-  } catch { /* parked 封顶失败不阻断主流程（capbak 已落） */ }
-  // ⑤ 写回裁剪版（只动这一会话的 project memory 根，无并发读者）
-  fs.writeFileSync(file, trimmedText.endsWith(nl2) ? trimmedText : trimmedText + nl2, "utf8");
-  return { trimmed: true, parkedPath, bak };
+  } catch (e) {
+    // .parked 本身都没写成功：此时裁剪活跃文件会把裁出内容只留在 .capbak（下次封顶即被
+    // 覆盖）——放弃本轮裁剪，宁可活跃文件暂时偏大，也绝不丢内容；日志暴露持续膨胀原因。
+    console.error(`${TAG} parked 写入失败，本轮放弃裁剪并保留活跃原文件：${file}：${e?.message ?? e}`);
+    parkedSettled = false;
+  }
+  // ⑤ 原子写回裁剪版：capbak + parked 已先落盘，再替换活跃文件，任何失败都保留原文件。
+  if (!parkedSettled) return { trimmed: false, parkedPath: "", bak };
+  if (!activeUnchanged()) {
+    // parked 已追加本次裁出块，但活跃文件仍完整；回滚 parked 防止下次封顶重复追加。
+    // 若回滚也失败只记录日志——内容仍在，不会为保性能而覆盖并发新行。
+    if (previousParked !== null) {
+      try { writeFileAtomic(parkedPath, previousParked); }
+      catch (e) { console.error(`${TAG} 并发中止后 parked 回滚失败（可能重复但不丢内容）：${file}：${e?.message ?? e}`); }
+    }
+    console.error(`${TAG} 活跃记忆在写回前被并发修改，放弃本轮裁剪（已尝试回滚 parked）：${file}`);
+    return { trimmed: false, parkedPath, bak, archived };
+  }
+  writeFileAtomic(file, trimmedText.endsWith(nl2) ? trimmedText : trimmedText + nl2);
+  return { trimmed: true, parkedPath, bak, archived };
+}
+
+// 无损归档 .parked 旧段：<记忆根>/archive/parked/<文件名>.<ISO时间戳>[-n].parked.md。
+// 用 wx 独占创建，天然不覆盖任何已有归档；写入失败会清理半成品并把异常抛给调用方，
+// 后者据此放弃覆盖 .parked（源内容因此始终完好）。
+function archiveParkedChunk(rootDir, baseName, text) {
+  const archiveDir = path.join(rootDir, "archive", "parked");
+  fs.mkdirSync(archiveDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const safeBase = safeName(baseName) || "parked";
+  for (let n = 0; n < 1000; n++) {
+    const dest = path.join(archiveDir, `${safeBase}.${stamp}${n > 0 ? `-${n}` : ""}.parked.md`);
+    try {
+      fs.writeFileSync(dest, text, { encoding: "utf8", flag: "wx" });
+      return dest;
+    } catch (e) {
+      if (e?.code === "EEXIST") continue; // 同一毫秒并发：换后缀重试
+      try { fs.rmSync(dest, { force: true }); } catch { /* 半成品清理失败不阻断 */ }
+      throw e;
+    }
+  }
+  throw new Error("parked archive filename collision limit exceeded");
 }
 
 function bootstrap(dir) {

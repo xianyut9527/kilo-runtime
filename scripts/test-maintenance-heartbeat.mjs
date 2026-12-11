@@ -30,10 +30,12 @@ try {
 } finally {
   fs.rmSync(bundle, { force: true });
 }
-const { computeMaintReasons, maintPathsFor, readStatsFile, computeReclaimIntent,
+const { computeMaintReasons, maintPathsFor, readStatsFile, readStatsHistory, computeReclaimIntent,
+  readVacuumBootOutcome, newestErrorEvidenceMs,
   gcWarnCache, refreshWarning, consumeWarning,
   WARN_TTL_MS, WARN_RECHECK_MS, WARN_CACHE_KEEP_MS, WARN_CACHE_MAX,
-  STALE_DAYS, BOOTSTRAP_STALE_DAYS, RECLAIM_BOOST_ROUNDS, STATE_DIR_MAX_BYTES } = mod._export ?? mod;
+  STALE_DAYS, BOOTSTRAP_STALE_DAYS, RECLAIM_BOOST_ROUNDS, STATE_DIR_MAX_BYTES, MEMORY_DIR_WARN_BYTES,
+  VACUUM_MIN_PCT_DEFAULT } = mod._export ?? mod;
 // 文案红线（2026-11-05）：健康/可自愈路径不得要求用户执行命令（用户明确拒绝半自动）。
 const SRC = fs.readFileSync(path.join(ROOT, "plugin", "maintenance-heartbeat.ts"), "utf8");
 
@@ -73,6 +75,9 @@ const touch = (f, hoursAgo) => {
   const t = new Date(Date.now() - hoursAgo * 3600 * 1000);
   fs.utimesSync(f, t, t);
 };
+// db-stats-history.jsonl（db-maintain.sh 每轮追加的持久快照）——用于一天多次维护的基线
+const writeHistory = (p, entries) => fs.writeFileSync(p.statsHistoryFile,
+  entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
 
 console.log("== 1) 健康基线（全程无 DB 文件 → 判定不读 DB 尺寸，v1 误报回归钉死）==");
 t("维护健康（新 state、无 error/flag、stats 正常）零告警", sandbox((p) => {
@@ -106,6 +111,20 @@ t("state 时间戳在未来（时钟回拨/格式异常）→ 不抑制，仍告
   fs.writeFileSync(p.stateFile, `{"lastCleanup":"${iso(-0.1)}","lastDb":"${iso(-0.1)}"}`);
   touch(p.errorLog, 6);
 }).some((r) => /error\.log/.test(r)));
+t("error.log 被轮转（主文件不在，*rotated-error.log 新鲜）→ 仍告警（证据不消失）", sandbox((p) => {
+  freshState(p);
+  fs.writeFileSync(path.join(path.dirname(p.errorLog), "20261210-010203-rotated-error.log"), "x");
+}).some((r) => /error\.log/.test(r)));
+t("轮转副本超 48h 不再告警", sandbox((p) => {
+  freshState(p);
+  touch(path.join(path.dirname(p.errorLog), "20261210-010203-rotated-error.log"), 72);
+}).length === 0);
+t("并发兜底唯一名错误文件（*-PID-error.log）新鲜 → 告警", sandbox((p) => {
+  freshState(p);
+  fs.writeFileSync(path.join(path.dirname(p.errorLog), "20261210-010203-4242-error.log"), "x");
+}).some((r) => /error\.log/.test(r)));
+t("newestErrorEvidenceMs 无错误证据目录 → null", newestErrorEvidenceMs(
+  path.join(os.tmpdir(), `mh-none-${process.pid}-${Date.now()}`, "error.log"), NOW) === null);
 
 console.log("== 4) 引导死锁 flag 三态 ==");
 const flagWith = (p, sinceDays) => fs.writeFileSync(p.flagFile,
@@ -135,6 +154,101 @@ t("flag + 非 win32：告警需手动引导", (() => {
   fs.rmSync(dir, { recursive: true, force: true });
   return reasons.some((r) => /POSIX/.test(r));
 })());
+t("flag + 自愈 lnk + 日志报 sqlite3 缺失 → 阻断告警，不声称重启可修", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] ABORT sqlite3 not found（留 flag；安装 sqlite3 或 PATH 后下次重试）\n");
+}).some((r) => /自愈被阻断：sqlite3 缺失/.test(r) && !/重启电脑即可自动修复/.test(r)));
+t("flag + lnk + 日志报磁盘空间不足 → 阻断告警", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] SKIP_SPACE 剩余 1.0GB < 需要 20.0GB\n");
+}).some((r) => /自愈被阻断：磁盘剩余空间不足/.test(r)));
+t("flag + lnk + 日志报 EFS → 不判环境阻断（登录通道可读 EFS，按排队静默）", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] ABORT_EFS db 被 EFS 加密\n");
+}).length === 0);
+t("flag + lnk + 日志报上次 VACUUM 失败 → 失败告警（不冒充排队中）", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] FAILED rc=1 auto_vacuum=0（留 flag，下次登录重试）\n");
+}).some((r) => /上次执行失败\/超时/.test(r) && !/重启电脑即可自动修复/.test(r)));
+t("flag + lnk + 日志报 sqlite3 启动失败（FAIL_START）→ 失败告警", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] FAIL_START sqlite3 启动失败: Access denied\n");
+}).some((r) => /上次执行失败\/超时/.test(r) && /sqlite3 启动失败/.test(r)));
+t("日志最后一条结论=SKIP no flag（健康秒退）→ 不把更早 mutex/sqlite 异常当当前阻断", (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-nof-"));
+  const f = path.join(dir, "vacuum-boot.log");
+  fs.writeFileSync(f, "[2026-12-10T00:00:00Z] SKIP mutex unavailable（旧异常）\n[2026-12-11T00:00:00Z] SKIP no flag（健康态快速退出，Trigger=login）\n");
+  const r = readVacuumBootOutcome(f);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return r.kind === "none";
+})());
+t("日志最后一条=维护锁占用 → 按排队，不报阻断", (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-lock-"));
+  const f = path.join(dir, "vacuum-boot.log");
+  fs.writeFileSync(f, "[2026-12-11T00:00:00Z] SKIP maintenance lock busy（日常维护正在运行，留 flag 下次重试）\n");
+  const r = readVacuumBootOutcome(f);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return r.kind === "queued";
+})());
+t("flag + lnk + mutex unavailable → 阻断告警（不误判普通 busy 排队）", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] SKIP mutex unavailable（互斥创建/等待异常：UnauthorizedAccessException，Trigger=login）\n");
+}).some((r) => /自愈被阻断：VACUUM 互斥体创建\/等待异常/.test(r) && !/重启电脑即可自动修复/.test(r)));
+t("flag + 缺 lnk + sqlite3 安装阶段证据 → 直接报真实阻断，不再只承诺自动补装", sandbox((p) => {
+  freshState(p); flagWith(p, 4);
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-11T00:00:00Z] ABORT sqlite3 not found（自动安装登录自愈阶段）\n");
+}).some((r) => /自愈被阻断：sqlite3 缺失/.test(r)));
+t("flag + 缺 lnk 超 3 天且无其它证据 → 报补装超时", sandbox((p) => {
+  freshState(p); flagWith(p, 4);
+}).some((r) => /自愈补装已 4 天/.test(r)));
+t("VACUUM 成功但 flag 删除失败 → 阻断告警，不记 DONE", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-11T00:00:00Z] FAILED_FLAG_REMOVE auto_vacuum=2 已转换，但 flag 删除失败\n");
+}).some((r) => /flag 删除失败/.test(r) && !/重启电脑即可自动修复/.test(r)));
+t("startup-path.txt 指向重定向 Startup → 不误报快捷方式缺失", (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-startup-"));
+  fs.mkdirSync(path.join(dir, ".local", "state", "kilo", "maintenance"), { recursive: true });
+  const startup = path.join(dir, "redirected-startup");
+  fs.mkdirSync(startup, { recursive: true });
+  fs.writeFileSync(path.join(dir, ".local", "state", "kilo", "maintenance", "startup-path.txt"), startup + "\n");
+  const p = maintPathsFor(dir);
+  const expected = path.join(startup, "kilo-vacuum-bootstrap.lnk");
+  const ok = p.bootstrapLnk === expected;
+  fs.rmSync(dir, { recursive: true, force: true });
+  return ok;
+})());
+t("run.lock 环境错误 → 阻断告警（不误判正常维护并发）", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-11T00:00:00Z] ABORT maintenance lock error（UnauthorizedAccessException）\n");
+}).some((r) => /维护 run\.lock 异常/.test(r) && !/重启电脑即可自动修复/.test(r)));
+t("flag + lnk + 日志报无法读取盘符剩余空间 → 阻断告警", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] ABORT 无法读取盘符剩余空间: C:\\kilo.db\n");
+}).some((r) => /自愈被阻断：无法读取磁盘剩余空间/.test(r)));
+t("flag + lnk + 最新日志=有写者排队（≤3 天）→ 静默", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog, "[2026-12-10T00:00:00Z] SKIP kilo writers=2（留 flag 与快捷方式，下次登录重试）\n");
+}).length === 0);
+t("日志最后一条结论优先（旧 sqlite3 缺失后已进入排队 → 不再报阻断）", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(p.vacuumBootLog,
+    "[2026-12-10T00:00:00Z] ABORT sqlite3 not found\n[2026-12-10T01:00:00Z] SKIP kilo writers=1\n");
+}).length === 0);
+t("flag 缺 unresolvedSince：不抛错，且 state/error 告警不被吞掉", (() => {
+  const reasons = sandbox((p) => {
+    fs.writeFileSync(p.flagFile, "reason=legacy flag without unresolvedSince\n");
+    fs.writeFileSync(p.bootstrapLnk, "lnk");
+    touch(p.errorLog, 1); // 无 state.json → state 缺失 + error.log 两条告警
+  });
+  return reasons.some((r) => /state\.json 不存在/.test(r)) && reasons.some((r) => /error\.log/.test(r));
+})());
+t("vacuum-boot.log 被轮转（主文件不在，*rotated-vacuum-boot.log 报 sqlite3 缺失）→ 阻断仍可见", sandbox((p) => {
+  freshState(p); flagWith(p, 1); fs.writeFileSync(p.bootstrapLnk, "lnk");
+  fs.writeFileSync(path.join(path.dirname(p.vacuumBootLog), "20261210-020304-rotated-vacuum-boot.log"),
+    "[2026-12-10T00:00:00Z] ABORT sqlite3 not found（留 flag）\n");
+}).some((r) => /自愈被阻断：sqlite3 缺失/.test(r)));
+t("vacuum-boot.log 缺失 → 判 none（不影响既有排队/超时逻辑）", readVacuumBootOutcome(
+  path.join(os.tmpdir(), `mh-nolog-${process.pid}-${Date.now()}`)).kind === "none");
 t(`BOOTSTRAP_STALE_DAYS=${BOOTSTRAP_STALE_DAYS} 常量`, BOOTSTRAP_STALE_DAYS === 3);
 
 console.log("== 4b) POSIX 活性证据（state.json 在 POSIX 无写入者，改用 db-stats.txt）==");
@@ -198,10 +312,80 @@ t("同日双跑（间隔 <1 天）不误报空闲页不收敛", sandbox((p) => {
   writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 13 * 1024 ** 3,
     prevUpdatedAt: iso(0.2), freeBytes: 3 * 1024 ** 3, prevFreeBytes: 3 * 1024 ** 3, autoVacuum: 2 });
 }).length === 0);
-t("stats autoVacuum=0 且无 flag：告警 flag 丢失", sandbox((p) => {
+t("一天两次维护（相邻 prev 仅 12h）+ 历史 1.5 天基线：日增 3GB 仍告警", sandbox((p) => {
   freshState(p);
-  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, autoVacuum: 0, freeBytes: 0 });
-}).some((r) => /flag 不在/.test(r)));
+  writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 12.95 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), freeBytes: 10 ** 6, prevFreeBytes: 10 ** 6, autoVacuum: 2 });
+  writeHistory(p, [{ at: iso(1.5), dbBytes: 8.5 * 1024 ** 3, freeBytes: 10 ** 6 }]);
+}).some((r) => /日增 3\.0GB/.test(r)));
+t("一天两次维护 + 历史基线：空闲页连续 1.5 天 ≥2GB 未收敛告警", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 13 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), freeBytes: 3 * 1024 ** 3, prevFreeBytes: 3 * 1024 ** 3, autoVacuum: 2 });
+  writeHistory(p, [{ at: iso(1.5), dbBytes: 13 * 1024 ** 3, freeBytes: 3 * 1024 ** 3 }]);
+}).some((r) => /空闲页连续多轮/.test(r)));
+t("最新历史 freeBytes=null 时回退更早有效空闲页基线（不掩盖连续不收敛）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 13 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), freeBytes: 3 * 1024 ** 3, prevFreeBytes: 0, autoVacuum: 2 });
+  writeHistory(p, [
+    { at: iso(2), dbBytes: 13 * 1024 ** 3, freeBytes: 3 * 1024 ** 3 },
+    { at: iso(1), dbBytes: 13 * 1024 ** 3, freeBytes: null },
+  ]);
+}).some((r) => /空闲页连续多轮/.test(r)));
+t("无历史且相邻 prev 仅 12h：不可判定，不误报（兼容存量数据）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), freeBytes: 3 * 1024 ** 3, prevFreeBytes: 0, autoVacuum: 2 });
+}).length === 0);
+t("历史基线过旧（>7 天）不用于速率判定（避免远古均值误报）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 12.99 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), freeBytes: 10 ** 6, prevFreeBytes: 10 ** 6, autoVacuum: 2 });
+  writeHistory(p, [{ at: iso(9), dbBytes: 1 * 1024 ** 3, freeBytes: 10 ** 6 }]);
+}).length === 0);
+t("stats lastResult=failed → 失败告警（失败任务不再被当健康）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(1.1), freeBytes: 10 ** 6, prevFreeBytes: 10 ** 6, autoVacuum: 2,
+    lastResult: "failed", failStreak: 2, failedAt: iso(0.1) });
+}).some((r) => /执行失败（连续 2 次）/.test(r)));
+t("stats lastResult=ok → 不因失败状态告警", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(1.1), freeBytes: 10 ** 6, prevFreeBytes: 10 ** 6, autoVacuum: 2,
+    lastResult: "ok", failStreak: 0, failedAt: "" });
+}).length === 0);
+t("历史文件损坏行不影响有效快照解析", (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-hist-"));
+  const p = maintPathsFor(dir);
+  fs.mkdirSync(path.dirname(p.statsHistoryFile), { recursive: true });
+  fs.writeFileSync(p.statsHistoryFile, "not-json\n" + JSON.stringify({ at: iso(1.5), dbBytes: 1, freeBytes: 2 }) + "\n{}\n");
+  const h = readStatsHistory(p.statsHistoryFile);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return h.length === 1 && h[0].dbBytes === 1 && h[0].freeBytes === 2;
+})());
+t("stats AV≠2 + 有写者 + 无 flag → 告警（确实需要引导）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(1.1), autoVacuum: 0, freeBytes: 10 ** 6, writers: 3, freePct: 5 });
+}).some((r) => /flag 不在/.test(r) && /有 3 个 kilo 写者/.test(r)));
+t("stats AV≠2 + 无写者 + freePct≥阈值 + 无 flag → 告警（转换到期）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(1.1), autoVacuum: 0, freeBytes: 3 * 1024 ** 3, writers: 0, freePct: 30 });
+}).some((r) => /flag 不在/.test(r) && /空闲页占比 30%/.test(r)));
+t("stats AV≠2 + 无写者 + freePct<阈值 → 不误报（健康库不需要引导）", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(1.1), autoVacuum: 0, freeBytes: 10 ** 6, writers: 0, freePct: 10 });
+}).length === 0);
+t("stats AV≠2 但缺 writers/freePct（旧 stats）→ 无证据不告警", sandbox((p) => {
+  freshState(p);
+  writeStats(p, { updatedAt: iso(0.1), dbBytes: 10 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(1.1), autoVacuum: 0, freeBytes: 0 });
+}).length === 0);
+t(`VACUUM_MIN_PCT_DEFAULT=${VACUUM_MIN_PCT_DEFAULT}（与 db-maintain 默认同口径）`, VACUUM_MIN_PCT_DEFAULT === 25);
 t("stats 缺失/过期不告警（state 新鲜=任务在跑）", sandbox((p) => {
   freshState(p);
   writeStats(p, { updatedAt: iso(8), dbBytes: 10 * 1024 ** 3, autoVacuum: 2 });
@@ -226,6 +410,22 @@ t("日增 3GB → 下发 {rounds:40}", (() => {
 t("日增 0.5GB → 不下发", computeReclaimIntent(intentStats({ ...GROW, dbBytes: 10.5 * 1024 ** 3 }), NOW) === null);
 t("stats 过期 8 天 → 不下发", computeReclaimIntent(intentStats({ ...GROW, updatedAt: iso(8) }), NOW) === null);
 t("缺 prev 链 → 不下发", computeReclaimIntent(intentStats({ updatedAt: iso(1), dbBytes: 13 * 1024 ** 3, autoVacuum: 2 }), NOW) === null);
+t("一天两次维护 + 历史 1.5 天基线：日增 3GB 仍下发 {rounds:40}", (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-intent-h-"));
+  const p = maintPathsFor(dir);
+  fs.mkdirSync(path.dirname(p.stateFile), { recursive: true });
+  writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 12.95 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), freeBytes: 10 ** 6, prevFreeBytes: 10 ** 6, autoVacuum: 2 });
+  writeHistory(p, [{ at: iso(1.5), dbBytes: 8.5 * 1024 ** 3, freeBytes: 10 ** 6 }]);
+  const r = computeReclaimIntent(readStatsFile(p.statsFile), NOW, readStatsHistory(p.statsHistoryFile));
+  fs.rmSync(dir, { recursive: true, force: true });
+  return r !== null && r.rounds === RECLAIM_BOOST_ROUNDS;
+})());
+t("一天两次维护但无历史：相邻 prev 12h 不足以判定 → 不下发", (() => {
+  const s = intentStats({ updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 10 * 1024 ** 3,
+    prevUpdatedAt: iso(0.5), autoVacuum: 2 });
+  return computeReclaimIntent(s, NOW) === null;
+})());
 t("readStatsFile 缺失/不可读 → null", readStatsFile(path.join(os.tmpdir(), "mh-nonexistent-stats.txt")) === null);
 t("readStatsFile 解析 key=value、跳过乱行", (() => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-parse-"));
@@ -248,7 +448,13 @@ t("健康小目录不因体量告警", sandbox((p) => {
     prevUpdatedAt: iso(1.1), freeBytes: 0, prevFreeBytes: 0, autoVacuum: 2 });
   fs.writeFileSync(path.join(path.dirname(p.stateFile), "tiny.log"), "x");
 }).length === 0);
+t("记忆目录超阈值只告警不删除（无损归档体量可见）", sandbox((p) => {
+  freshState(p);
+  fs.mkdirSync(p.memoryDir, { recursive: true });
+  fs.writeFileSync(path.join(p.memoryDir, "archive.md"), "memory-content");
+}, { memoryDirWarnBytes: 1 }).some((r) => /项目记忆目录/.test(r)));
 t("STATE_DIR_MAX_BYTES=200MB 常量", STATE_DIR_MAX_BYTES === 200 * 1024 * 1024);
+t("MEMORY_DIR_WARN_BYTES=512MB 常量", MEMORY_DIR_WARN_BYTES === 512 * 1024 * 1024);
 
 console.log("== 8) never-throw / 契约 ==");
 t("损坏 stats（乱码行）不抛错、不告警", sandbox((p) => {
@@ -280,6 +486,24 @@ t("TTL 内重复 consume 被节流（不刷屏）", (() => {
   refreshWarning(c, "s", 1000, () => "W");
   consumeWarning(c, "s", 1001);
   return consumeWarning(c, "s", 1002) === null;
+})());
+t("refresh 文案变化：新故障重置 delivered/notifyAfter（不被旧告警 30min TTL 抑制）", (() => {
+  const c = new Map();
+  const T2 = 1000 + WARN_RECHECK_MS;
+  refreshWarning(c, "s", 1000, () => "OLD");
+  consumeWarning(c, "s", 1001); // 已投递，notifyAfter=1001+TTL
+  refreshWarning(c, "s", T2, () => "NEW");
+  const e = c.get("s");
+  return e.text === "NEW" && e.delivered === false && e.notifyAfter === 0
+    && consumeWarning(c, "s", T2 + 1) === "NEW";
+})());
+t("refresh 文案不变：仍按 TTL 抑制重复提醒", (() => {
+  const c = new Map();
+  const T2 = 1000 + WARN_RECHECK_MS;
+  refreshWarning(c, "s", 1000, () => "SAME");
+  consumeWarning(c, "s", 1001);
+  refreshWarning(c, "s", T2, () => "SAME");
+  return consumeWarning(c, "s", T2 + 1) === null;
 })());
 t("TTL 到期后同一告警可再次提醒（不是每会话永久沉默）", (() => {
   const c = new Map();
@@ -346,8 +570,15 @@ const hookSandbox = (setup) => {
   return { dir, p };
 };
 const endHook = (h) => { os.homedir = realHomedir; Date.now = realDateNow; fs.rmSync(h.dir, { recursive: true, force: true }); };
+// 宿主真实契约（与 quality-gate 一致）：tool.execute.after(input, output)，结果在第二参
+// output.output。旧测试用单参 input.output.output，掩盖了生产恒不注入的死通道。
 const afterTodo = async (hooks, sid) => {
-  const input = { tool: "todowrite", sessionID: sid, output: { output: "OUT" } };
+  const output = { output: "OUT" };
+  await hooks["tool.execute.after"]({ tool: "todowrite", sessionID: sid }, output);
+  return output.output;
+};
+const afterTodoLegacy = async (hooks, sid) => {
+  const input = { tool: "todowrite", sessionID: sid, output: { output: "LEGACY" } };
   await hooks["tool.execute.after"](input);
   return input.output.output;
 };
@@ -359,6 +590,38 @@ t("session.created({type,properties}) 后 todowrite 输出被追加告警（v2 �
     await hooks.event({ event: { type: "session.created", properties: { sessionID: "s1" } } });
     const out = await afterTodo(hooks, "s1");
     return out.includes("[maintenance-heartbeat]") && out.includes("尚未跑过");
+  } finally { endHook(h); }
+})());
+t("宿主两参契约 (input, output)：告警写入 output.output（生产通道）", await (async () => {
+  const h = hookSandbox();
+  try {
+    const hooks = await mod.maintenanceHeartbeat({});
+    await hooks.event({ event: { type: "session.created", properties: { sessionID: "s2arg" } } });
+    const output = { output: "OUT" };
+    await hooks["tool.execute.after"]({ tool: "todowrite", sessionID: "s2arg" }, output);
+    return output.output.includes("[maintenance-heartbeat]");
+  } finally { endHook(h); }
+})());
+t("单参旧形态兜底仍可注入（兼容旧宿主/旧测试）", await (async () => {
+  const h = hookSandbox();
+  try {
+    const hooks = await mod.maintenanceHeartbeat({});
+    await hooks.event({ event: { type: "session.created", properties: { sessionID: "s-legacy-out" } } });
+    return (await afterTodoLegacy(hooks, "s-legacy-out")).includes("[maintenance-heartbeat]");
+  } finally { endHook(h); }
+})());
+t("增长告警经工具调用路径实际下发 reclaim-intent（旧版仅 session.created 写）", await (async () => {
+  const h = hookSandbox((p) => {
+    freshState(p);
+    writeStats(p, { updatedAt: iso(0), dbBytes: 13 * 1024 ** 3, prevBytes: 12.95 * 1024 ** 3,
+      prevUpdatedAt: iso(0.5), freeBytes: 10 ** 6, prevFreeBytes: 10 ** 6, autoVacuum: 2 });
+    writeHistory(p, [{ at: iso(1.5), dbBytes: 8.5 * 1024 ** 3, freeBytes: 10 ** 6 }]);
+  });
+  try {
+    const hooks = await mod.maintenanceHeartbeat({});
+    // 不发 session.created：只走 tool.execute.after 的重估路径
+    await hooks["tool.execute.after"]({ tool: "bash", sessionID: "s-intent" }, { output: "OK" });
+    return fs.existsSync(h.p.intentFile);
   } finally { endHook(h); }
 })());
 t("同会话第二次 todowrite 不重复告警（TTL 节流）", await (async () => {
@@ -405,6 +668,36 @@ t("session.idle 兜底：无 todowrite 的会话经 promptAsync 收到首条告�
     await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s9" } } });
     return sent.length === 1 && sent[0].path.id === "s9"
       && sent[0].body.parts[0].text.includes("[maintenance-heartbeat]");
+  } finally { endHook(h); }
+})());
+t("session.idle：task 子会话不注入维护告警（避免额外模型回合污染）", await (async () => {
+  const h = hookSandbox();
+  try {
+    const sent = [];
+    const ctx = { client: { session: {
+      get: async () => ({ data: { parentID: "parent-1" } }),
+      promptAsync: async (a) => { sent.push(a); },
+    } } };
+    const hooks = await mod.maintenanceHeartbeat(ctx);
+    await hooks.event({ event: { type: "session.created", properties: { sessionID: "child-1" } } });
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "child-1" } } });
+    return sent.length === 0;
+  } finally { endHook(h); }
+})());
+t("idle：旧告警已投递后出现新故障（文案变化）→ 30min TTL 内仍注入新告警", await (async () => {
+  const h = hookSandbox(); // 无 state → 告警 A：state.json 不存在
+  try {
+    const sent = [];
+    const hooks = await mod.maintenanceHeartbeat({ client: { session: { promptAsync: async (a) => { sent.push(a); } } } });
+    await hooks.event({ event: { type: "session.created", properties: { sessionID: "s-newfault" } } });
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s-newfault" } } });
+    if (sent.length !== 1) return false; // A 已投递，delivered=true
+    // 故障集合变化：state 修复（A 消失）+ error.log 新故障（B 出现）；文案不同
+    freshState(h.p);
+    touch(h.p.errorLog, 0); // mtime 晚于 state 成功时间 → 不被“已覆盖”抑制
+    Date.now = () => realDateNow() + WARN_RECHECK_MS + 1000; // 越过重估窗口，仍在 A 的 30min TTL 内
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s-newfault" } } });
+    return sent.length === 2 && sent[1].body.parts[0].text.includes("error.log");
   } finally { endHook(h); }
 })());
 t("无 client 时 idle 兜底 fail-open（不抛错、不影响 todowrite 通道）", await (async () => {

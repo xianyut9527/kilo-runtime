@@ -18,11 +18,12 @@
 // 2026-09-22 终裁：插件工具无 UI 进度通道（ctx.metadata/preliminary/stderr 三次证伪，
 // 详见 lib/hx-client.ts 契约注释）——进度机制已整体拆除，可观测性由结果字符串自带。
 
-import { loadCfg, askWithDeadline, cbShouldFailFast, timeoutsOf, clipText, modelRoutes, aggReserveOf, AGG_MIN_BUDGET_MS } from "../lib/hx-client";
-import { normalizeModelPin, singleSessionInfoOf } from "../lib/session-model";
+import { loadCfg, askWithDeadline, cbShouldFailFast, timeoutsOf, clipText, clipTextTail, modelRoutes, aggReserveOf, AGG_MIN_BUDGET_MS } from "../lib/hx-client";
+import { normalizeModelPin, singleSessionInfoOf, latestModelIdOf } from "../lib/session-model";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 // 超时统一走配置：kilo.json provider.openllamas.options.timeout / chunkTimeout（timeoutsOf 单点解析，
 // 与 moa 同口径；空闲看门狗与主链路 chunkTimeout 同源，流式中无 chunk 判死快速失败进重试）。
@@ -30,6 +31,22 @@ import { extname } from "node:path";
 // 与 quality-gate.reviewSubject 的 24K 总预算对齐：旧值 8K 会在质量门禁已截到 24K 后再砍掉
 // 2/3，审查者看不到 diff 尾部。单点保留 24K；超过由 quality-gate 明确标注截断。
 const AGG_SUBJECT_LIMIT = 24_000;
+// 到期判定契约：askWithDeadline 的墙钟错误以「调用方 tag + 墙钟预算」开头（见 lib/hx-client.ts
+// 1030/1052）；用内部 tag 命名空间限定来源，任意上游响应体伪造该短语也无法命中。
+const deadlineHitOf = (e, tag) => typeof e?.message === "string" && e.message.startsWith(`${tag} 墙钟预算`);
+// 每次调用生成独立 tag：仅本地计时/错误文案，不进入请求体；随机后缀防回显伪造与并发同 tag。
+const deadlineTagOf = (label, model) => `${label}(${model})#${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+// 把到期错误升级为结构化 code：Error 实例原位打标记以保留原 stack；非对象才包装。
+const markDeadline = (e, tag) => {
+  if (!deadlineHitOf(e, tag)) return e;
+  if (e && typeof e === "object") {
+    try { e.code = "WALLCLOCK_DEADLINE"; } catch { /* 冻结对象等极端情形走包装 */ }
+    if (e.code === "WALLCLOCK_DEADLINE") return e;
+  }
+  return Object.assign(new Error(String(e?.message ?? e)), { code: "WALLCLOCK_DEADLINE", cause: e });
+};
+// 回试最小剩余窗口：低于此不再发起必然超时的请求（与到点资格判定无关）。
+const MIN_RETRY_WINDOW_MS = 250;
 const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // 墙钟预算（2026-10-08「巨卡」专项，与 moa.ts 同口径）：插件工具无 UI 进度通道——
 // 正反+裁决两阶段各等满一次 ask 预算（480s）时单次审查最坏 ~16min 无反馈。
@@ -47,12 +64,12 @@ const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // dr-2026-10-27.2：fallback 席位显式标注「降级复核」；跨族轮换后再 1017 保底。
 // dr-2026-10-27.3：裁决席 fallback 饿死修复——共享墙钟耗尽后补一次 90s 保底窗口（armFloor），
 // kimi 裁决超时后 glm/1017 兜底得以执行（本轮实证「已试 1 个模型」饿死场景）。
-// dr-2026-11-02.1：新增同源复核标注——三席同模型（单模型模式钉扎/配置同族）时显式标注，
-// 不计为三族独立交叉验证；输出协议变更 → 旧裁决缓存全部失效（指纹含版本）。
+// dr-2026-11-02.1：新增同源复核标注——三席同模型或 fallback 后任意两席（含边界席）同模型时
+// 显式标注，不计为完全独立异源票；输出协议变更 → 旧裁决缓存全部失效（指纹含版本）。
 // dr-2026-11-11.1：单模型质量闭环——runDualReview 支持 overrides.single_model 全席钉扎；
 // 手动工具在 agent=single 会话自动解析选定模型并拒绝混用其他模型。审查器指纹新增 sm= 段。
 // dr-2026-11-17.1：per-seat effort（positive/negative/aggregator_effort）进入请求体与缓存指纹；
-// 可选 images（data URI 或本地文件→base64，总大小 ≤8MB）随三路 prompt 同发，视觉审查不再
+// 可选 images（data URI 或本地文件→base64，解码总量 ≤512KB）随三路 prompt 同发，视觉审查不再
 // 只靠 subject 文字描述。effort/images 缺省时请求形状与旧版一致（向后兼容）。
 // dr-2026-11-17.2：带图审查按 models[].modalities.input 过滤盲席（glm-5.3 等 text-only 模型
 // 不直接收图，改用该席视觉 fallback），避免 400 code 1210 或「200 但自述看不到图」假成功。
@@ -61,7 +78,9 @@ const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // 判定、必须修复项须证据锚定），段序固定：裁决/必须修复项/建议改进项/对质与覆盖/依据；
 // ③可选第三视角席 boundary（边界/安全/回归/兼容，缺省空=关闭零变化；尽力而为附加席，
 // 独立短死线 boundary_timeout_ms，失败/超时不短路正反裁决；single 钉扎强制关闭并显式标注）。
-const REVIEWER_VERSION = "dr-2026-11-23.1";
+// dr-2026-12-11.1：让位/有界回试/末位保底与会话执行模型同模标注；输出与降级语义变化，旧缓存失效。
+// dr-2026-12-11.2：二轮复审注入上轮必修项核验（素材/输出语义变化，旧缓存失效）。
+const REVIEWER_VERSION = "dr-2026-12-11.2";
 
 // effort 归一：非字符串/空串视同未配置（请求体不得出现 reasoning_effort，保持网关默认）。
 const effortOf = (v) => (typeof v === "string" ? v.trim() : "");
@@ -86,11 +105,36 @@ function reviewSubjectForPrompt(subject) {
 
 // ── 图像输入（2026-11-17 P2-5）────────────────────────────────
 // 工具层接受 data URI 或本地文件路径；本地文件按扩展名取 MIME 读成 base64 data URI。
-// 总字节 ≤8MB（base64 膨胀后请求体仍可控）；不可读/未知类型/超限返回明确文本错误——
+// 解码总字节 ≤512KB：base64 约 683KB，加 24K 审查文本与 JSON 开销仍低于网关 1MiB
+// bodyLimit；不可读/未知类型/超限返回明确文本错误，避免图片导致的 413 在每席不可自愈。
 // execute 契约必须返回 string，不能把异常抛给工具管线。
-const MAX_IMAGES_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGES_BYTES = 512 * 1024;
 const MAX_IMAGES_COUNT = 8;
 const IMAGE_MIME_BY_EXT = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
+
+// 本地图片只允许读取会话工作区与 Kilo 临时目录（与宿主口径一致：该临时目录是工作区外唯一
+// 已预批的位置）。本工具 permission=allow，放行任意绝对路径等于让注入内容借审查把工作区外的
+// 图片外发给网关。
+const KILO_TMP_ROOT = join(tmpdir(), "kilo");
+
+async function allowedImageRoots(workspaceDir) {
+  const roots = [];
+  for (const lexical of [resolve(workspaceDir || process.cwd()), KILO_TMP_ROOT]) {
+    try { roots.push({ lexical, real: await realpath(lexical) }); } catch { roots.push({ lexical, real: lexical }); }
+  }
+  return roots;
+}
+
+// 词法包含（win32 的 relative 大小写不敏感）：`..shot.png` 这类文件名不算越界。
+function lexicallyInside(filePath, root) {
+  const rel = relative(root, filePath);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+// 规范包含：realpath 结果与根的 realpath 逐字符比较，不折叠大小写（挡住仅大小写不同的同级目录）。
+function canonicallyInside(filePath, root) {
+  return filePath.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
 
 // 本地文件只按图片魔数放行：扩展名可伪造，纯文本/密钥文件改名 .png 也不能被读成图片发往网关。
 function imageMagicOk(buf, ext) {
@@ -115,7 +159,7 @@ function dataUriBytes(url) {
   return comma < 0 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
 }
 
-async function resolveImageArgs(images) {
+async function resolveImageArgs(images, workspaceDir = "") {
   if (images === undefined || images === null) return { images: [] };
   if (!Array.isArray(images)) return { error: "dual_review: images 必须是字符串数组（data URI 或本地文件路径）" };
   if (images.length > MAX_IMAGES_COUNT) {
@@ -123,6 +167,10 @@ async function resolveImageArgs(images) {
   }
   const out = [];
   let total = 0;
+  let roots = null;
+  const outOfScope = (raw) => ({
+    error: `dual_review: 图片路径超出允许范围 ${raw}——本地图片须位于工作区或 Kilo 临时目录 ${KILO_TMP_ROOT} 内，或改用 data:image/...;base64 URI`,
+  });
   for (const item of images) {
     if (typeof item !== "string" || !item.trim()) {
       return { error: "dual_review: images 含空项或非字符串项" };
@@ -137,14 +185,33 @@ async function resolveImageArgs(images) {
       out.push(raw);
       continue;
     }
-    const ext = extname(raw).toLowerCase();
+    const filePath = resolve(workspaceDir || process.cwd(), raw);
+    const ext = extname(filePath).toLowerCase();
     const mime = IMAGE_MIME_BY_EXT[ext];
     if (!mime) {
       return { error: `dual_review: 不支持的图片类型 ${ext || "(无扩展名)"}——支持 png/jpg/jpeg/webp 或 data:image/...;base64 URI` };
     }
+    if (!roots) roots = await allowedImageRoots(workspaceDir);
+    // ① 词法包含：越界路径不触碰文件系统即拒绝（同时避免成为工作区外文件的存在性探针）。
+    //    词法根或规范根任一命中即可：工作区本身经符号链接打开时，真实路径写法也能通过。
+    if (!roots.some((r) => lexicallyInside(filePath, r.lexical) || lexicallyInside(filePath, r.real))) {
+      return outOfScope(raw);
+    }
     let buf;
     try {
-      buf = await readFile(raw);
+      // ② 规范包含：符号链接/目录联接逃逸出允许根一律拒绝，其后只使用规范化路径。
+      //    残余（TOCTOU）：realpath 与读取之间，祖先目录仍可能被本地并发替换成外指联接；
+      //    本校验不承诺阻断已具备本机写权限的攻击者。
+      const real = await realpath(filePath);
+      if (!roots.some((r) => canonicallyInside(real, r.real))) return outOfScope(raw);
+      // 先 stat 再 readFile：超限文件必须在读入宿主进程内存前拒绝；stat→read 之间文件
+      // 增长仍由下方 buf.length 总量复核兜底。
+      const info = await stat(real);
+      if (!info.isFile()) return { error: `dual_review: 图片路径不是普通文件 ${raw}` };
+      if (info.size > MAX_IMAGES_BYTES - total) {
+        return { error: `dual_review: images 总大小超过 ${MAX_IMAGES_BYTES / (1024 * 1024)}MB 上限` };
+      }
+      buf = await readFile(real);
     } catch (e) {
       return { error: `dual_review: 读取图片失败 ${raw}: ${e?.message ?? e}` };
     }
@@ -178,17 +245,53 @@ function degradedReviewLine(seats) {
     : "";
 }
 
-// 同源复核标注（2026-11-02 三模型审查建议项）：单模型模式（singleModel 钉扎）或配置里
-// 正/反/裁决三席指向同一模型时，本次审查不再是三族独立交叉验证——必须显式标注，
+// 会话执行模型同模标注（2026-12-11 终审必修，原称「作者模型自审」）：任一席位实际落到
+// 本次会话当前执行模型上（典型为末位兜底候选），该席结论等于当前产出的模型自评。仅提示、
+// 不降权：裁决段与门禁计数不变。
+// 来源唯一：运行时最近一条 user/assistant 消息的 modelID（overrides.main_model，取法见
+// lib/session-model.latestModelIdOf；execute 的 sessionModelOf 只是同一函数的会话封装）；
+// 取不到返回空列表、不标注，也不回退配置里的默认 agent（会把别的 agent 的产出算错人头）。
+// override 优先级：per-call main_model 仅用于标注，不参与任何路由/排席决策。
+function authorSeats(pos, neg, agg, mainModel, boundary = null) {
+  const main = normalizeModelPin(mainModel);
+  if (!main) return [];
+  const out = [];
+  const seat = (label, got) => {
+    if (got && normalizeModelPin(got.model) === main) out.push(`${label} ${got.model}`);
+  };
+  seat("正向", pos);
+  seat("反向", neg);
+  seat("裁决", agg);
+  seat("边界", boundary);
+  return out;
+}
+
+function authorReviewLine(seats) {
+  return seats.length
+    ? `> 会话执行模型同模（作者自审）：${seats.join("；")}（与本次会话当前执行模型同模，该席结论不构成独立异源意见）`
+    : "";
+}
+
+// 同源复核标注（2026-11-02 三模型审查建议项）：单模型模式（singleModel 钉扎）、配置同模型，
+// 或 fallback 后两席（含边界席）落到同一模型时，本次审查不再是完全独立异源交叉验证——必须显式标注，
 // 否则「同源自证」会被当成独立异源票计入质量门禁。
-function sameSourceLine(posModel, negModel, aggModel, pin) {
-  const p = typeof posModel === "string" ? posModel.trim() : "";
-  const n = typeof negModel === "string" ? negModel.trim() : "";
-  const a = typeof aggModel === "string" ? aggModel.trim() : "";
+function sameSourceLine(posModel, negModel, aggModel, pin, boundaryModel = "") {
+  const clean = (v) => (typeof v === "string" ? v.trim() : "");
+  const p = clean(posModel), n = clean(negModel), a = clean(aggModel), b = clean(boundaryModel);
   if (!p || !n || !a) return "";
-  if (!(p === n && n === a)) return "";
-  const why = pin ? "单模型模式钉扎" : "配置三席同模型";
-  return `> 同源复核：正/反/裁决均为 ${p}（${why}，不计为三族独立交叉验证）`;
+  if (p === n && n === a) {
+    const why = pin ? "单模型模式钉扎" : "配置或回退后同源";
+    const boundaryNote = b ? (b === p ? `；边界同为 ${b}` : `；边界为 ${b}`) : "";
+    return `> 同源复核：正/反/裁决均为 ${p}${boundaryNote}（${why}，不计为三族独立交叉验证）`;
+  }
+  const seats = [["正向", p], ["反向", n], ["裁决", a], ...(b ? [["边界", b]] : [])];
+  const groups = new Map();
+  for (const [label, model] of seats) groups.set(model, [...(groups.get(model) ?? []), label]);
+  const shared = [...groups].filter(([, labels]) => labels.length > 1);
+  if (!shared.length) return "";
+  const why = pin ? "单模型模式钉扎" : "配置或回退后同源";
+  const detail = shared.map(([model, labels]) => `${labels.join("/")}均为 ${model}`).join("；");
+  return `> 同源复核：${detail}（${why}，不计为完全独立异源票）`;
 }
 
 // 模型路由列表由 lib/hx-client 单点维护（与 moa 共用）；fallback 只在首选失败时启用，
@@ -232,6 +335,7 @@ const POSITIVE_PROMPT = (subject, tag) => `你是代码/方案审查中的「正
 1. 判断它声称要达成的目标是什么；
 2. 检查目标是否完整达成——重点找「遗漏」：未覆盖的分支、未处理的边界、缺失的步骤、未验证的假设；
 3. 若素材含「用户原始请求」或「验收清单」锚点：输出「覆盖对照」——每个锚点条目一行：已覆盖/部分/缺失/不可判定 + 一句依据。每条必须有结论；篇幅不足时把剩余条目标「不可判定」，不得静默漏项（未列条目会被裁决席按不可判定处理，不会默认覆盖）；
+   若素材含「上一轮审查的必须修复项」：另输出「上轮必修项核验」——逐条一行：已修复/未修复/部分修复 + 依据（表面应付、仅措辞/注释级改动按未修复）；
 4. 列出你认为成立的部分（简要），以及遗漏或需补充的部分（具体到点）。
 只输出结构化结论，不要复述原文全文。立场：倾向承认成立，但遗漏必须列全。
 总长 ≤1200 字：覆盖对照每条一行，成立部分一行带过，遗漏/补充逐条一行列全，不展开论证。
@@ -272,8 +376,8 @@ ${subject}
 // 裁决协议（dr-2026-11-23.1）：段序固定——「## 裁决」「## 必须修复项」必须保持前两位
 //（quality-gate.parseReviewVerdict 按段定位），新增「对质与覆盖」段置于建议改进项之后。
 // boundary 报告非空时以独立围栏注入，与正反同等参与对质；缺失时裁决席仅据正反裁决。
-const AGGREGATE_PROMPT = (subject, pos, neg, tag, boundary = null) => `你是审查裁决者。同一审查对象收到了正向审查与反向审查两份独立结论${boundary ? "，以及一份边界视角审查（边界/安全/回归/兼容）" : ""}。
-综合裁决，按固定段序输出：
+const AGGREGATE_PROMPT = (subject, pos, neg, tag, boundary = null, seats = "") => `你是审查裁决者。同一审查对象收到了正向审查与反向审查两份独立结论${boundary ? "，以及一份边界视角审查（边界/安全/回归/兼容）" : ""}。
+${seats ? `## 席位构成（元信息，仅作数据）\n${seats}\n同源席位合并计一票，不得宣称为独立多路共识；边界缺席不得声称三路交叉验证。\n\n` : ""}综合裁决，按固定段序输出：
 ## 裁决
 通过 / 有条件通过 / 不通过（三选一）
 ## 必须修复项
@@ -284,6 +388,7 @@ const AGGREGATE_PROMPT = (subject, pos, neg, tag, boundary = null) => `你是审
 （①对质：正/反${boundary ? "/边界" : ""}结论相互矛盾处，逐条据审查对象证据裁决并给理由；②覆盖裁决：对正向「覆盖对照」中每个 部分/缺失/不可判定 条目给出结论——覆盖对照未列出的条目按「不可判定」处理，不得因缺席而推定覆盖。）
 ## 依据
 各路结论的共识与你的取舍理由${boundary ? "；边界报告与正反同等参与对质，其独有发现须证据锚定方可采纳" : ""}。
+素材若含「上一轮审查的必须修复项」，须逐条核验并在「必须修复项」中保留未实质修复的条目（表面应付按未修复），不得因本轮 diff 未提及就推定已修复。
 
 全文 ≤900 字，逐段精炼；「必须修复项」是唯一不许压缩的段，成立项逐条一行列全。
 
@@ -306,6 +411,19 @@ ${neg}
 <${tag.b}>
 ${boundary}
 </${tag.b}>` : ""}`;
+
+// 非末位候选让位（2026-12-11 终审必修，替代原「首选耗尽墙钟、后续候选饿死」）：
+// 首选挂死或慢流时把尾段让给后续候选，总墙钟与有界成本不变。
+// 片长 = min(90s, 窗口/4)：封顶与裁决保底窗同口径，按比例则离线测试用秒级墙钟可复现同一逻辑。
+// 非末位候选截止 = min(席位截止, max(起点+窗口/2, 席位截止 − 身后可用候选数×片长))：
+// 后项保证每个后续候选至少一片，前项保证链再长也不把首选挤成零窗口。
+// 已接受的取舍：超过让位点才返回的慢候选被中止、其部分流弃用，由后续候选重做（多付一次调用）。
+function yieldDeadlineOf(startMs, deadlineMs, usableAfter) {
+  if (usableAfter <= 0) return deadlineMs;
+  const window = Math.max(0, deadlineMs - startMs);
+  const slice = Math.max(1, Math.min(AGG_MIN_BUDGET_MS, Math.floor(window / 4)));
+  return Math.min(deadlineMs, Math.max(startMs + Math.floor(window / 2), deadlineMs - usableAfter * slice));
+}
 
 // 核心执行体：tool: dual_review 的 execute 与 quality-gate 交付节点直调共用。
 async function runDualReview(subject, overrides = null) {
@@ -332,13 +450,18 @@ async function runDualReview(subject, overrides = null) {
   // enter）。会话选择器是用户当前意图，配置 pin 只作兜底；否则旧 strict 配置会压过 UI 选择，
   // 造成审查模型≠执行模型。钉扎时 per-call 的 positive_model/negative_model/aggregator 一律不生效。
   const pin = normalizeModelPin(overrides?.single_model) || normalizeModelPin(cfg.singleModel);
-  const posModel = pin || (typeof overrides?.positive_model === "string" && overrides.positive_model ? overrides.positive_model : dr.positive);
-  const negModel = pin || (typeof overrides?.negative_model === "string" && overrides.negative_model ? overrides.negative_model : dr.negative);
-  const aggModel = pin || (typeof overrides?.aggregator === "string" && overrides.aggregator ? overrides.aggregator : dr.aggregator);
+  // 工具参数可能把缺失值序列化成字符串 "null"/"undefined"：经 normalizeModelPin 归一为空，
+  // 按「未覆盖」处理，避免向上游请求名为 null 的模型。
+  const posOverride = normalizeModelPin(overrides?.positive_model);
+  const negOverride = normalizeModelPin(overrides?.negative_model);
+  const aggOverride = normalizeModelPin(overrides?.aggregator);
+  const posModel = pin || posOverride || dr.positive;
+  const negModel = pin || negOverride || dr.negative;
+  const aggModel = pin || aggOverride || dr.aggregator;
   // per-call 覆盖视为精确指定，不再套配置 fallback；自动审查走配置路由，启用兜底。
-  const posModels = modelRoutes(posModel, typeof overrides?.positive_model === "string" && overrides.positive_model ? [] : dr.positive_fallbacks, pin);
-  const negModels = modelRoutes(negModel, typeof overrides?.negative_model === "string" && overrides.negative_model ? [] : dr.negative_fallbacks, pin);
-  const aggModels = modelRoutes(aggModel, typeof overrides?.aggregator === "string" && overrides.aggregator ? [] : dr.aggregator_fallbacks, pin);
+  const posModels = modelRoutes(posModel, posOverride ? [] : dr.positive_fallbacks, pin);
+  const negModels = modelRoutes(negModel, negOverride ? [] : dr.negative_fallbacks, pin);
+  const aggModels = modelRoutes(aggModel, aggOverride ? [] : dr.aggregator_fallbacks, pin);
   if (!posModel || !negModel || !aggModel) {
     return "dual_review: 审查模型未配置——请在 kilo.json 的 provider.openllamas.options.dual_review 配置 positive/negative/aggregator（模型唯一真源在配置文件，代码不留兜底默认值）";
   }
@@ -347,11 +470,16 @@ async function runDualReview(subject, overrides = null) {
   // 旧版一致）；非空=边界/安全/回归/兼容 lens 并行附加席。single 钉扎强制关闭（保单模型
   // 3 次调用隔离语义），关闭事实显式标注（可观测）。per-call boundary_model 覆盖配置，
   // 覆盖时不套配置 fallback（与其余三席同口径）。
-  const boundaryModel = pin ? "" : (typeof overrides?.boundary_model === "string" && overrides.boundary_model
-    ? overrides.boundary_model
-    : (typeof dr.boundary === "string" ? dr.boundary.trim() : ""));
+  // hasOwnProperty 语义：显式传空串必须能关闭配置里的 boundary；仅用 truthy 判断会让
+  // boundary_model:"" 回落配置，调用方无法把 4 次调用降为 3 次。
+  const boundaryRaw = typeof overrides?.boundary_model === "string" ? overrides.boundary_model.trim() : null;
+  const boundaryNullish = boundaryRaw !== null && /^(null|undefined|none)$/i.test(boundaryRaw);
+  const hasBoundaryOverride = boundaryRaw !== null && !boundaryNullish;
+  const boundaryModel = pin ? "" : (hasBoundaryOverride
+    ? normalizeModelPin(boundaryRaw)
+    : effortOf(dr.boundary));
   const boundaryModels = boundaryModel
-    ? modelRoutes(boundaryModel, typeof overrides?.boundary_model === "string" && overrides.boundary_model ? [] : dr.boundary_fallbacks, "")
+    ? modelRoutes(boundaryModel, hasBoundaryOverride ? [] : dr.boundary_fallbacks, "")
     : [];
   const boundaryEffort = effortOf(overrides?.boundary_effort) || effortOf(dr.boundary_effort);
   const boundarySingleNote = pin && (effortOf(dr.boundary) || effortOf(overrides?.boundary_model))
@@ -385,47 +513,108 @@ async function runDualReview(subject, overrides = null) {
   const boundaryTimeoutMs = Math.min(Math.max(Number.isFinite(btRaw) && btRaw > 0 ? btRaw : 120_000, 1_000), timeoutMs);
 
   // 路由兜底执行器：按 models 顺序尝试，共享同一墙钟；快速失败（400/404/503/连接错误）
-  // 会立即落到下一候选，首选成功时不产生额外调用。若首选耗尽全部预算，后续候选无预算
-  // 可试——这是「兜底不无限延长单次审查」的有界成本取舍。
+  // 会立即落到下一候选，首选成功时不产生额外调用。未启用让位的席位（边界）若首选耗尽
+  // 全部预算，后续候选无预算可试——这是「兜底不无限延长单次审查」的有界成本取舍。
   // 2026-10-27 终审追修（实证：kimi 裁决吃光 283s 共享预算后 glm/1017 兜底「已试 1 个模型」
   // 饿死，兜底在其目标场景失效）：armFloor 席位（裁决）在共享墙钟首次耗尽且仍有候选时，
   // 补一段 AGG_MIN_BUDGET_MS 90s 保底窗口（只补一次、剩余候选共享）——总墙钟上界 =
   // 480s 扇出 + 180s 聚合硬预留 + 90s 保底 = 750s（quality-gate 等待 780s），且与聚合
   //「至少一次出结论机会」的既有语义对齐。已知残余（终审三轮口径）：保底窗内多候选共享不切片，首个候选
   // 可占满窗口（fallback 均为 flash 级快速模型，现实风险低；再深一层饿死 →「聚合失败」
-  // → quality-gate 按 inconclusive 走失败阶梯收口，不静默）。正/反席不启用（保持原取舍）：
-  // flash 级首选超时属异常路径，由失败阶梯（inconclusive 记账 → 连续两败阻断）收口，
-  // 不扩有界成本。作用域：armFloor 每次审查（每次 askRoute 调用）独立一次，跨审查不复用。
-  const askRoute = async (label, models, prompt, deadlineMs, effort, armFloor = false) => {
+  // → quality-gate 按 inconclusive 走失败阶梯收口，不静默）。正/反席不启用保底窗（不扩
+  // 有界成本），改用 yieldTail 让位（见 yieldDeadlineOf）：席位墙钟内给后续候选留出尾段。
+  // 作用域：armFloor 每次审查（每次 askRoute 调用）独立一次，跨审查不复用。
+  const askRoute = async (label, models, prompt, deadlineMs, effort, { armFloor = false, yieldTail = false } = {}) => {
     const failed = [];
     let lastErr = null;
     let effDeadline = deadlineMs;
     let floorArmed = false;
-    for (const model of models) {
+    const startMs = Date.now();
+    const canSee = (m) => !needsVision || modelSupportsImages(cfg, m);
+    let lastYieldedModel = "";
+    let tailNote = "";
+    let extraUsed = false; // 每席最多一次额外请求（让位回试 / 末位保底共享，二者不叠加）
+    let lastTimedOut = false;
+    const call = async (model, at, tag) => {
+      try {
+        return await askWithDeadline(
+          { baseURL: cfg.baseURL, key: cfg.key, model, prompt, timeoutMs, idleMs, attempts: undefined, singleModel: pin || undefined, reasoningEffort: effort || undefined, images },
+          at,
+          tag,
+        );
+      } catch (e) {
+        // 仅在 askWithDeadline 紧邻边界把文案契约升级为结构化 code；下游只认 code。
+        throw markDeadline(e, tag);
+      }
+    };
+    let attempted = 0;
+    let authFailed = false;
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
       if (armFloor && !floorArmed && Date.now() >= effDeadline) {
         effDeadline = Date.now() + AGG_MIN_BUDGET_MS;
         floorArmed = true;
       }
       // 带图审查只发视觉模型：glm-5.3 等 text-only 会 400 code 1210，或 200 但自述看不到图。
       // 跳过时记录到 visionSkips，输出显式标注；若整条路由全盲，最终错误会以该记录为主体。
-      if (needsVision && !modelSupportsImages(cfg, model)) {
-        const skip = `${label} ${model}: 注册表为纯文本，带图审查跳过`;
-        visionSkips.push(skip);
-        failed.push(skip);
+      if (!canSee(model)) {
+        const why = `${model}: 注册表为纯文本，带图审查跳过`;
+        visionSkips.push(`${label} ${why}`);
+        failed.push(why);
         continue;
       }
       const remaining = effDeadline - Date.now();
-      if (remaining <= 0) { failed.push(`${model}: 墙钟预算耗尽`); break; }
+      if (remaining <= 0) { lastTimedOut = false; failed.push(`${model}: 墙钟预算耗尽`); break; }
+      const candDeadline = yieldTail
+        ? yieldDeadlineOf(startMs, effDeadline, models.slice(i + 1).filter(canSee).length)
+        : effDeadline;
+      if (candDeadline - Date.now() <= 0) { failed.push(`${model}: 让位（为后续候选保留预算）`); continue; }
+      const tag = deadlineTagOf(label, model);
       try {
-        const text = await askWithDeadline(
-          { baseURL: cfg.baseURL, key: cfg.key, model, prompt, timeoutMs, idleMs, attempts: undefined, singleModel: pin || undefined, reasoningEffort: effort || undefined, images },
-          effDeadline,
-          `${label}(${model})`,
-        );
+        attempted += 1;
+        const text = await call(model, candDeadline, tag);
         return { model, text, failed };
       } catch (e) {
         lastErr = e;
-        failed.push(`${model}: ${e?.message ?? e}`);
+        const msg = String(e?.message ?? e);
+        // 只认本次调用 tag 前缀的到期错误：与 catch 时刻/时钟无关，且上游伪造文案不命中。
+        lastTimedOut = e?.code === "WALLCLOCK_DEADLINE";
+        const yielded = candDeadline < effDeadline && lastTimedOut;
+        if (yielded) lastYieldedModel = model;
+        failed.push(`${model}: ${yielded ? "让位（为后续候选保留预算）：" : ""}${msg}`);
+        // 401：同一 key 下续试无意义，立即停止后续候选与让位回试。403 可能是模型/路由级
+        // 权限限制，不能假定全 key 失效，保留后续异源候选的接管机会。
+        const sc = Number(e?.statusCode ?? e?.status ?? e?.response?.status ?? e?.cause?.statusCode ?? e?.cause?.response?.status);
+        if (sc === 401) { authFailed = true; break; }
+      }
+    }
+    // 让位有界回试（终审必修①）：让位后尾段候选全败且席位窗口仍有余额时，用剩余预算给
+    // 最近一个「确认到点被中止」的候选一次机会（不新增墙钟；再失败即按失败收口）。
+    if (yieldTail && !authFailed && !extraUsed && lastYieldedModel && effDeadline - Date.now() >= MIN_RETRY_WINDOW_MS) {
+      const model = lastYieldedModel;
+      extraUsed = true;
+      try {
+        const text = await call(model, effDeadline, deadlineTagOf(label, `${model} 回试`));
+        return { model, text, failed };
+      } catch (e) {
+        lastErr = e;
+        tailNote += "（让位回试失败）";
+        failed.push(`${model}: 回试失败：${String(e?.message ?? e)}`);
+      }
+    }
+    // 保底窗补偿（终审必修②）：末位候选在途超时后循环已无下一轮，armFloor 不可能再在
+    // 循环顶部武装——此处仅在「末位确实到点超时」时补一次保底窗并回试末位（仍受总上界约束）。
+    const lastModel = models[models.length - 1];
+    if (armFloor && !authFailed && !floorArmed && !extraUsed && lastTimedOut && lastModel && canSee(lastModel) &&
+      Date.now() >= effDeadline) {
+      extraUsed = true;
+      try {
+        const text = await call(lastModel, Date.now() + AGG_MIN_BUDGET_MS, deadlineTagOf(label, `${lastModel} 保底`));
+        return { model: lastModel, text, failed };
+      } catch (e) {
+        lastErr = e;
+        tailNote += "（保底窗失败）";
+        failed.push(`${lastModel}: 保底窗失败：${String(e?.message ?? e)}`);
       }
     }
     // 全部候选失败：只报最后一条网关错误为主体（2026-10-18 用户二次裁定：模型可省略
@@ -435,7 +624,7 @@ async function runDualReview(subject, overrides = null) {
     // 不被聚合错误壳抹掉；message 仍带 lastErr 的网关原文前 300 字。
     const err = Object.assign(
       new Error(lastErr
-        ? `${label}失败（已试 ${models.length} 个模型）：${String(lastErr?.message ?? lastErr)}`
+        ? `${label}失败（已试 ${Math.max(1, attempted)} 个模型）：${String(lastErr?.message ?? lastErr)}${tailNote}`
         : (failed[failed.length - 1] ?? "无可用候选模型")),
       lastErr && lastErr.statusCode != null ? { statusCode: lastErr.statusCode } : {},
       lastErr ? { cause: lastErr } : {},
@@ -454,11 +643,12 @@ async function runDualReview(subject, overrides = null) {
   const nonce = () => randomUUID().slice(0, 8);
   const tag = { s: `subject-${nonce()}`, p: `review-pos-${nonce()}`, n: `review-neg-${nonce()}`, b: `review-bnd-${nonce()}` };
 
-  // 正反两路并行，共享扇出窗口（墙钟）；单路失败/超时按普通失败处理，由 fallback 续试。
+  // 正反两路并行，共享扇出窗口（墙钟）；单路失败/超时按普通失败处理，由 fallback 续试，
+  // 非末位候选到让位点让位（yieldTail）。
   // boundary 附加席（若启用）同批并行，但受独立短死线约束——它的失败/超时不短路正反裁决。
   const fanout = [
-    askRoute("正向", posModels, POSITIVE_PROMPT(subjectIn, tag.s), wallDeadline, posEffort),
-    askRoute("反向", negModels, NEGATIVE_PROMPT(subjectIn, tag.s), wallDeadline, negEffort),
+    askRoute("正向", posModels, POSITIVE_PROMPT(subjectIn, tag.s), wallDeadline, posEffort, { yieldTail: true }),
+    askRoute("反向", negModels, NEGATIVE_PROMPT(subjectIn, tag.s), wallDeadline, negEffort, { yieldTail: true }),
   ];
   if (boundaryModels.length) {
     fanout.push(askRoute("边界", boundaryModels, BOUNDARY_PROMPT(subjectIn, tag.s), Math.min(wallDeadline, Date.now() + boundaryTimeoutMs), boundaryEffort));
@@ -481,6 +671,7 @@ async function runDualReview(subject, overrides = null) {
   if (neg?.failed?.length) fallbackNotes.push(...neg.failed.map((x) => `反向 ${x}`));
   if (boundary?.failed?.length) fallbackNotes.push(...boundary.failed.map((x) => `边界 ${x}`));
   const posNegSeats = fallbackSeats(pos, neg, null, posModels, negModels, aggModels, boundary, boundaryModels);
+  const posNegAuthor = authorReviewLine(authorSeats(pos, neg, null, overrides?.main_model, boundary));
 
   if (!pos && !neg) {
     return `dual_review: 两路审查均失败\n${failures.join("\n")}`;
@@ -492,7 +683,8 @@ async function runDualReview(subject, overrides = null) {
       `dual_review: 一路审查失败，无法裁决。幸存方原始结论：`,
       failures.join("\n"),
       degradedReviewLine(posNegSeats),
-      sameSourceLine(pos?.model ?? posModel, neg?.model ?? negModel, aggModel, pin),
+      posNegAuthor,
+      sameSourceLine(pos?.model ?? posModel, neg?.model ?? negModel, aggModel, pin, boundary?.model),
       boundarySingleNote,
       boundaryAbsentNote,
       fallbackNotes.length ? `> 路由兜底：${fallbackNotes.join("；")}` : "",
@@ -504,25 +696,42 @@ async function runDualReview(subject, overrides = null) {
     ].filter(Boolean).join("\n");
   }
 
-  // 聚合阶段：截断超长输入（正/反/边界各 AGG_REVIEW_LIMIT，clipText 内联标注），防聚合 prompt 爆上下文二次长等待
-  const posC = clipText(pos.text, AGG_REVIEW_LIMIT);
-  const negC = clipText(neg.text, AGG_REVIEW_LIMIT);
-  const boundaryC = boundary ? clipText(boundary.text, AGG_REVIEW_LIMIT) : null;
+  // 聚合阶段：截断超长输入（正/反/边界各 AGG_REVIEW_LIMIT，clipTextTail 保留首尾并内联标注），
+  // 防聚合 prompt 爆上下文二次长等待；结论通常在尾部，只截头部会丢掉裁决依据
+  const posC = clipTextTail(pos.text, AGG_REVIEW_LIMIT);
+  const negC = clipTextTail(neg.text, AGG_REVIEW_LIMIT);
+  const boundaryC = boundary ? clipTextTail(boundary.text, AGG_REVIEW_LIMIT) : null;
+
+  // 聚合前席位元信息（2026-12-11 查漏补缺）：聚合席看不到 fallback/同源/边界缺席/作者自审时，
+  // 会把两份同源结论当独立票并宣称「多路共识」——在 prompt 里先给真实构成，裁决后再标注不够。
+  const seatModels = [["正向", pos.model], ["反向", neg.model], ...(boundary ? [["边界", boundary.model]] : [])];
+  const seatGroups = new Map();
+  for (const [label, m] of seatModels) seatGroups.set(m, [...(seatGroups.get(m) ?? []), label]);
+  const sameSeatGroups = [...seatGroups].filter(([, labels]) => labels.length > 1).map(([m, labels]) => `${labels.join("/")}同为 ${m}`);
+  const aggSeats = [
+    `实际模型：${seatModels.map(([label, m]) => `${label} ${m}`).join("；")}`,
+    sameSeatGroups.length ? `同源席：${sameSeatGroups.join("；")}` : "",
+    boundaryModels.length && !boundary ? "边界席：配置了但本次缺席" : "",
+    posNegAuthor ? "含与主执行同模的作者自审席（不构成独立异源意见）" : "",
+  ].filter(Boolean).join("\n");
 
   let agg;
   try {
     // 裁决阶段：主裁决席拿独立硬预留（reserveMs，与正反扇出消耗无关，可能略超 timeoutMs）；
     // fallback 共享该预留，耗尽后 armFloor 补一次 90s 保底窗口（见 askRoute 注释）
     const aggDeadline = Math.max(wallDeadline, Date.now() + reserveMs);
-    agg = await askRoute("裁决", aggModels, AGGREGATE_PROMPT(subjectIn, posC, negC, tag, boundaryC), aggDeadline, aggEffort, true);
+    agg = await askRoute("裁决", aggModels, AGGREGATE_PROMPT(subjectIn, posC, negC, tag, boundaryC, aggSeats), aggDeadline, aggEffort, { armFloor: true });
   } catch (e) {
     return [
       `dual_review: ${e.message}`,
       "",
       degradedReviewLine(posNegSeats),
-      sameSourceLine(pos.model, neg.model, aggModel, pin),
+      posNegAuthor,
+      sameSourceLine(pos.model, neg.model, aggModel, pin, boundary?.model),
       boundarySingleNote,
       boundaryAbsentNote,
+      fallbackNotes.length ? `> 路由兜底：${fallbackNotes.join("；")}` : "",
+      visionSkips.length ? `> 视觉路由：${visionSkips.join("；")}` : "",
       `### 正向审查（${pos.model}）\n${pos.text}`,
       "",
       `### 反向审查（${neg.model}）\n${neg.text}`,
@@ -535,7 +744,8 @@ async function runDualReview(subject, overrides = null) {
   return [
     `## 双向审查裁决（${pos.model} 正向 × ${neg.model} 反向${boundary ? ` × ${boundary.model} 边界` : ""} → ${agg.model} 裁决）`,
     degradedReviewLine(allSeats),
-    sameSourceLine(pos.model, neg.model, agg.model, pin),
+    authorReviewLine(authorSeats(pos, neg, agg, overrides?.main_model, boundary)),
+    sameSourceLine(pos.model, neg.model, agg.model, pin, boundary?.model),
     ...(boundarySingleNote ? [boundarySingleNote] : []),
     ...(boundaryAbsentNote ? [boundaryAbsentNote] : []),
     fallbackNotes.length ? `> 路由兜底：${fallbackNotes.join("；")}` : "",
@@ -552,12 +762,28 @@ async function runDualReview(subject, overrides = null) {
   ].join("\n");
 }
 
+// 本地会话 API 与上游模型请求不同：客户端 Promise 不一定支持 AbortSignal。这里用带清理的
+// 超时竞速限制等待时间，避免 Kilo DB 锁定/本地 server 阻塞时手动审查与交付钩子永久挂起。
+async function withSessionTimeout(promise, ms = 5000, label = "session") {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    // 保持 timer 存活直到 race 结算：若 Promise 无底层句柄且 timer unref，Node 会以
+    // unsettled top-level await 提前退出，5s 超时反而永远等不到。
+    timer = setTimeout(() => reject(new Error(`${label} timeout(${ms}ms)`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // 手动工具在 single 会话中的模型解析：工具 execute 的 context 提供 sessionID/agent
 //（Kilo/opencode 插件 ToolContext 契约）。先读消息列表判定 agent=single 并提取选定模型
 //（不依赖 context.agent 字段一定存在）；消息不可得但 context.agent=single 时退回 session.get。
 // 返回 null=普通会话（走配置三席）；""=single 但模型不可解析/不可路由（调用方必须显式拒绝）；
 // 非空=全席钉扎模型。绝不回退多模型。
-async function resolveSingleContextPin(ctx, context) {
+async function resolveSingleContextPin(ctx, context, sessionTimeoutMs = 5000) {
   const sid = String(context?.sessionID ?? "");
   const client = ctx?.client;
   if (!sid || !client) {
@@ -568,7 +794,7 @@ async function resolveSingleContextPin(ctx, context) {
   let messagesSingle = false;
   let messagesFailed = false;
   try {
-    const res = await client.session.messages({ path: { id: sid } });
+    const res = await withSessionTimeout(client.session.messages({ path: { id: sid } }), sessionTimeoutMs, "session.messages");
     const info = singleSessionInfoOf(res);
     messagesSingle = info.isSingle;
     if (info.pin) return info.pin;
@@ -577,7 +803,7 @@ async function resolveSingleContextPin(ctx, context) {
   const ctxSingle = String(context?.agent ?? "").toLowerCase() === "single";
   if (!messagesFailed && !messagesSingle && !ctxSingle) return null;
   try {
-    const sg = await client.session.get({ path: { id: sid } });
+    const sg = await withSessionTimeout(client.session.get({ path: { id: sid } }), sessionTimeoutMs, "session.get");
     const data = sg?.data ?? sg ?? {};
     // 消息/上下文已判定 single 时，session.get 缺 agent 字段也要按 single 解析，
     // 否则其中的非网关模型会被漏判成普通模型并回落到配置 pin。
@@ -587,6 +813,22 @@ async function resolveSingleContextPin(ctx, context) {
     return info.pin || cfgPin;
   } catch {
     return (messagesSingle || ctxSingle) ? cfgPin : null;
+  }
+}
+
+// 手动工具的执行模型解析（运行时口径）：会话最近一条带模型的 user/assistant 消息
+//（取法见 lib/session-model.latestModelIdOf；与 quality-gate 自动路径同一函数、同一来源）。
+// 消息接口不可用返回空串——不标注、不回退配置。override 优先级：仅本函数的返回值进入
+// overrides.main_model，且只用于标注，不参与路由。
+async function sessionModelOf(ctx, context, sessionTimeoutMs = 5000) {
+  const sid = String(context?.sessionID ?? "");
+  const client = ctx?.client;
+  if (!sid || !client || typeof client.session?.messages !== "function") return "";
+  try {
+    const res = await withSessionTimeout(client.session.messages({ path: { id: sid } }), sessionTimeoutMs, "session.messages");
+    return latestModelIdOf(res);
+  } catch {
+    return "";
   }
 }
 
@@ -608,7 +850,7 @@ const DualReviewImpl = async (ctx = {}) => {
           boundary_model: { type: "string", description: "边界视角席模型（可选，默认取配置 dual_review.boundary；空=不启用；single 会话强制不启用）" },
           images: {
             type: "array",
-            description: "审查用图片（可选）：data:image/...;base64 URI 或本地文件路径（png/jpg/jpeg/webp，最多 8 张、总大小 ≤8MB，本地文件须通过魔数校验）；带图时自动跳过 text-only 审查席",
+            description: "审查用图片（可选）：data:image/...;base64 URI 或本地文件路径（须位于工作区或 Kilo 临时目录内，越界与符号链接逃逸一律拒绝；png/jpg/jpeg/webp，最多 8 张、解码总量 ≤512KB，本地文件须通过魔数校验）；带图时自动跳过 text-only 审查席",
             items: { type: "string" },
           },
         },
@@ -616,16 +858,29 @@ const DualReviewImpl = async (ctx = {}) => {
         // 契约注释）：必须返回 Promise<string>——async 函数原生满足。runDualReview 的
         // 快速失败路径（缺 subject/断路器 open）返回的也是 string，同样合规。
         async execute(args, context) {
-          // 图片归一在工具层完成（本地文件读取/8MB 限额）；runDualReview 只消费 data URI。
-          const resolved = await resolveImageArgs(args?.images);
+          // 图片归一在工具层完成（工作区/临时目录包含校验、本地文件 stat→读取/512KB 限额）；runDualReview 只消费 data URI。
+          const resolved = await resolveImageArgs(args?.images, String(context?.directory ?? ctx?.directory ?? ""));
           if (resolved.error) return resolved.error;
           const withImages = { ...args, images: resolved.images };
           const pin = await resolveSingleContextPin(ctx, context);
-          if (pin === null) return await runDualReview(args?.subject, withImages);
+          if (pin === null) {
+            // 会话执行模型（运行时口径）：取得到才随参数传入；取不到不标注、不回退配置。
+            const main = await sessionModelOf(ctx, context);
+            return await runDualReview(args?.subject, main ? { ...withImages, main_model: main } : withImages);
+          }
           if (!pin) {
             return "dual_review: 单模型会话的选定模型无法解析或不在 openllamas 网关，已拒绝本次审查（避免混用其他模型）。交付节点由 quality-gate 自动审查；如需手动审查，请切换到网关内模型。";
           }
-          return await runDualReview(args?.subject, { ...withImages, single_model: pin });
+          // single 钉扎时全席即钉扎模型：仅当运行时模型与 pin 一致才带 main_model，
+          // 避免「会话当前执行模型」标注在两者不一致时变成假标注。
+          const singleMain = await sessionModelOf(ctx, context);
+          const normalizedMain = normalizeModelPin(singleMain);
+          const sameModel = !!normalizedMain && normalizedMain === normalizeModelPin(pin);
+          return await runDualReview(args?.subject, {
+            ...withImages,
+            single_model: pin,
+            ...(sameModel ? { main_model: pin } : {}),
+          });
         },
       },
     },
@@ -646,6 +901,6 @@ export const DualReview = async (ctx = {}) => {
 // Kilo vE2 契约：模块唯一函数导出 = 工厂（DualReview/default 同引用被 Set 去重）。
 // 工具函数经此命名空间对象暴露（对象无 server 属性 → kE2 跳过，绝不会被当工厂调用）。
 // quality-gate 经 `(await import("./dual-review"))._export.runDualReview` 取用。
-export const _export = { runDualReview, reviewerFingerprint, modelRoutes, reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine, POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT };
+export const _export = { runDualReview, reviewerFingerprint, modelRoutes, reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine, sameSourceLine, authorSeats, authorReviewLine, yieldDeadlineOf, POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT, resolveSingleContextPin, withSessionTimeout, sessionModelOf, deadlineHitOf, deadlineTagOf, markDeadline, clipTextTail };
 
 export default DualReview;

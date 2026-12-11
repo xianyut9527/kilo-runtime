@@ -19,6 +19,7 @@
 //       零副作用；子进程 mem_add 挂锁→pending 入队→maintain 消费不丢）
 // Phase 1 智能自动化（2026-11-23）:㉙search 弱反馈/去重/不入 score ㉚检索覆盖度+状态白名单+
 //       tags 入索引+弱反馈 usage ㉛archived 复活/投毒筛查+生命周期 search 口径 ㉜rotateLog 有界原子
+// 2026-12-10 查漏:exact/近似复活统一重置使用历史 ㉝锁竞争 pending revive（revive 标记+消费）
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -304,6 +305,15 @@ function section(md, name) {
     entries[0].searchHits === 1 && entries[0].aff?.global === 2 && entries[0].hits === 1);
   t("u2 hits=1", entries[1].hits === 1);
   t("parseUsageLines 跳坏行", X.parseUsageLines('{"t":"get","id":"a"}\nnot json\n\n{"t":"get","id":"b"}\n').length === 2);
+  const revived = ent("u-revived", "revived feedback guard body", { created: NOW, status: "trial", hits: 0, revivedAt: NOW });
+  revived.revivedAt = NOW;
+  const oldUsage = X.applyUsage([revived], [
+    { t: "get", id: "u-revived", ts: NOW - 1 },
+    { t: "search", id: "u-revived", ts: NOW - 1 },
+  ], NOW);
+  X.recalcLifecycle([revived], NOW);
+  t("复活前排队反馈被消费但不计分，不能让 trial 同轮转正",
+    oldUsage.consumed === 2 && revived.status === "trial" && revived.hits === 0 && (revived.searchHits ?? 0) === 0 && revived.lastUsed !== NOW - 1);
   // （cite 计分与 ws 项目亲和的完整覆盖在后续 v3 区块补齐）
 }
 
@@ -670,6 +680,11 @@ function section(md, name) {
   const merged1 = X.mergeEntries([diskE], [memE]);
   t("同 id 合并：旧快照不抹掉盘上 flag（status/flags/prevStatus 保留）",
     merged1.length === 1 && merged1[0].status === "flagged" && merged1[0].flags.length === 1 && merged1[0].prevStatus === "trial");
+  const flaggedDisk = { ...diskE, revivedAt: 0, hits: 1 };
+  const revivedMem = { ...memE, revivedAt: NOW + 1, hits: 0, status: "trial" };
+  const mergedFlagRevive = X.mergeEntries([flaggedDisk], [revivedMem]);
+  t("较新复活也不得覆盖人工 flagged（base 别名/状态覆写回归）",
+    mergedFlagRevive[0].status === "flagged" && mergedFlagRevive[0].hits === 0 && mergedFlagRevive[0].revivedAt === NOW + 1);
   const diskReset = { ...ent("mm2", "merge probe entry two body text", { created: NOW }), hits: 2, flags: [{ reason: "historical flag", ts: NOW }], status: "active", prevStatus: "trial" };
   const mem2 = { ...ent("mm2", "merge probe entry two body text", { created: NOW }), hits: 2, flags: [], status: "active" };
   const merged2 = X.mergeEntries([diskReset], [mem2]);
@@ -679,6 +694,56 @@ function section(md, name) {
   const diskHits = { ...ent("mm3", "merge probe entry three body text", { created: NOW }), hits: 2, lastUsed: NOW - DAY, flags: [], status: "active" };
   const merged3 = X.mergeEntries([diskHits], [memHits]);
   t("同 id 合并：hits/lastUsed 取 max、pinned 取并集", merged3[0].hits === 5 && merged3[0].lastUsed === NOW && merged3[0].pinned === true);
+
+  // 2026-12-10 查漏：search 弱反馈字段与亲和也必须在同 id 合并中收敛
+  const diskMaps = { ...ent("mm4", "merge usage maps probe body text", { created: NOW }), hits: 1, searchHits: 2, searchLast: { p: 10 }, aff: { p: 2 } };
+  const memMaps = { ...ent("mm4", "merge usage maps probe body text", { created: NOW }), hits: 1, searchHits: 4, searchLast: { p: 7, q: 9 }, aff: { p: 1, q: 3 } };
+  const merged4 = X.mergeEntries([diskMaps], [memMaps]);
+  t("同 id 合并：searchHits 取 max、searchLast/aff 按 key 取 max",
+    merged4[0].searchHits === 4 && merged4[0].searchLast.p === 10 && merged4[0].searchLast.q === 9
+    && merged4[0].aff.p === 2 && merged4[0].aff.q === 3, JSON.stringify(merged4[0]));
+
+  // 复活合并：mem 侧刚复活（revivedAt 较新）时，盘上 archived 的旧 hits/searchHits 不得回填
+  const diskArch = {
+    ...ent("mm5", "merge revive probe body text", { created: NOW - 200 * DAY, hits: 5, status: "archived" }),
+    lastUsed: NOW - DAY, searchHits: 6, searchLast: { old: 3 }, aff: { old: 9 },
+  };
+  const memRev = {
+    ...ent("mm5", "merge revive probe body text", { created: NOW, hits: 0, status: "trial" }),
+    lastUsed: NOW, revivedAt: NOW, searchHits: 0, searchLast: {}, aff: { projR: 1 },
+  };
+  const merged5 = X.mergeEntries([diskArch], [memRev]);
+  t("同 id 合并：复活侧优先，旧 hits/searchHits/searchLast/aff 不回填",
+    merged5[0].status === "trial" && merged5[0].revivedAt === NOW && merged5[0].hits === 0
+    && merged5[0].searchHits === 0 && Object.keys(merged5[0].searchLast ?? {}).length === 0
+    && merged5[0].aff.projR === 1 && !("old" in merged5[0].aff), JSON.stringify(merged5[0]));
+  X.recalcLifecycle(merged5, NOW);
+  t("复活合并后同轮保持 trial（不绕过观察期）", merged5[0].status === "trial");
+
+  // 反向：盘上已有更晚复活，旧快照仍 archived + 高 hits → 以盘上复活结果为准
+  const diskLive = {
+    ...ent("mm6", "merge revive reverse probe body text", { created: NOW, hits: 0, status: "trial" }),
+    lastUsed: NOW, revivedAt: NOW, searchHits: 0, searchLast: {}, aff: { projD: 1 },
+  };
+  const memStale = {
+    ...ent("mm6", "merge revive reverse probe body text", { created: NOW - 200 * DAY, hits: 8, status: "archived" }),
+    lastUsed: NOW - 10 * DAY, searchHits: 9, searchLast: { old: 2 }, aff: { old: 5 },
+  };
+  const merged6 = X.mergeEntries([diskLive], [memStale]);
+  t("同 id 合并：盘上更晚复活不被旧 archived 快照覆盖（旧计数不回填）",
+    merged6[0].status === "trial" && merged6[0].revivedAt === NOW && merged6[0].hits === 0
+    && merged6[0].searchHits === 0 && Object.keys(merged6[0].searchLast ?? {}).length === 0
+    && merged6[0].aff.projD === 1 && !("old" in merged6[0].aff), JSON.stringify(merged6[0]));
+
+  // 映射合并剪枝：union 超 12 键按值剪最小，保持有界
+  const manyA = { ...ent("mm7", "merge map cap probe body text", { created: NOW }), searchLast: {} };
+  const manyB = { ...ent("mm7", "merge map cap probe body text", { created: NOW }), searchLast: {} };
+  for (let i = 1; i <= 7; i++) manyA.searchLast[`a${String(i).padStart(2, "0")}`] = i;
+  for (let i = 8; i <= 14; i++) manyB.searchLast[`b${String(i).padStart(2, "0")}`] = i;
+  const merged7 = X.mergeEntries([manyA], [manyB]);
+  t("同 id 合并：searchLast union 剪枝到 12 键（最小日号出局）",
+    Object.keys(merged7[0].searchLast).length === 12 && !("a01" in merged7[0].searchLast) && !("a02" in merged7[0].searchLast)
+    && merged7[0].searchLast.b14 === 14, JSON.stringify(Object.keys(merged7[0].searchLast)));
 }
 
 // ── ⑱ v3 亲和乘子 + projAffinity 上限 ────────────────────────
@@ -784,6 +849,34 @@ function section(md, name) {
   t("新 ts>lastUsed → 正常 reinforce（hits+1/lastUsed=ts）", cr2.reinforced === 1 && cr2.deduped === 0
     && lib20[1].hits === 2 && lib20[1].lastUsed === NOW + 15);
   t("reinforce 未知 id → dropped", X.applyPendingOps([], [{ op: "reinforce", id: "mnone-0001", ts: NOW }], NOW).dropped === 1);
+
+  // 2026-12-10 查漏：pending reinforce 必须能重放「复活」而不是只 +hits
+  const rv20 = [ent("mrev-0001", "pending revive replay target body text", { status: "archived", created: NOW - 200 * DAY, hits: 3 })];
+  rv20[0].searchHits = 2;
+  rv20[0].searchLast = { p: Math.floor((NOW - 5 * DAY) / DAY) };
+  rv20[0].aff = { old: 4 };
+  const opRev20 = { op: "reinforce", id: "mrev-0001", ts: NOW + 5, revive: true, ws: "projR" };
+  const crv = X.applyPendingOps(rv20, [opRev20], NOW + 10);
+  t("pending revive：archived → trial、重置观察时钟与使用/搜索历史",
+    crv.reinforced === 1 && rv20[0].status === "trial" && rv20[0].created === NOW + 5
+    && rv20[0].revivedAt === NOW + 5 && rv20[0].lastUsed === NOW + 5 && rv20[0].hits === 0
+    && rv20[0].searchHits === 0 && Object.keys(rv20[0].searchLast ?? {}).length === 0,
+    JSON.stringify(crv));
+  t("pending revive：只记录本次复活项目亲和（ws=projR）", rv20[0].aff.projR === 1 && !("old" in rv20[0].aff), JSON.stringify(rv20[0].aff));
+  X.recalcLifecycle(rv20, NOW + 10);
+  t("pending revive 同轮保持 trial（不借旧 hits/searchHits 转正）", rv20[0].status === "trial", rv20[0].status);
+  const crv2 = X.applyPendingOps(rv20, [opRev20], NOW + 20);
+  t("pending revive 重放（revivedAt≥ts）→ deduped 不二次重置",
+    crv2.deduped === 1 && crv2.reinforced === 0 && rv20[0].revivedAt === NOW + 5 && rv20[0].aff.projR === 1);
+  const rvPlain = [ent("mrev-0002", "pending plain reinforce archived target body", { status: "archived", created: NOW - 200 * DAY, hits: 2 })];
+  const crv3 = X.applyPendingOps(rvPlain, [{ op: "reinforce", id: "mrev-0002", ts: NOW + 7 }], NOW + 20);
+  t("普通 reinforce 落到 archived → 按同管线复活（不留在归档态）",
+    crv3.reinforced === 1 && rvPlain[0].status === "trial" && rvPlain[0].revivedAt === NOW + 7 && rvPlain[0].hits === 0,
+    JSON.stringify({ crv3, status: rvPlain[0].status, hits: rvPlain[0].hits }));
+  const rvLive = [ent("mrev-0003", "pending revive already live target body", { status: "trial", created: NOW - DAY, hits: 0 })];
+  const crv4 = X.applyPendingOps(rvLive, [{ op: "reinforce", id: "mrev-0003", ts: NOW + 9, revive: true }], NOW + 20);
+  t("pending revive 目标已非 archived → 幂等 deduped（不重置活跃条目）",
+    crv4.deduped === 1 && rvLive[0].status === "trial" && rvLive[0].created === NOW - DAY && rvLive[0].hits === 0);
 
   // maintain 级：锁竞争/限速溢出的兜底通道——队列落盘 → maintain（假时钟 T0，首轮无守卫拦截）→ 消费截空
   const storeDir20 = path.join(XDG_TMP, "kilo", "memory-store");
@@ -954,11 +1047,18 @@ function section(md, name) {
     t(`${status} 目标不强化 → 新建条目且原条 hits 不变`, r.action === "added" && es.length === 2 && es[0].hits === 0, `action=${r.action}`);
   }
   const ea = [ent("fa1", base, { status: "archived", created: NOW - 200 * DAY, hits: 2 })];
+  ea[0].searchHits = 3;
+  ea[0].searchLast = { oldproj: Math.floor((NOW - 5 * DAY) / DAY) };
+  ea[0].aff = { oldproj: 2 };
   const ra = X.addWithPipeline(ea, near(), NOW + 1);
-  t("archived 目标 → 复用复活不新建（trial/created=now/hits 不 +1/文本冻结）",
-    ra.action === "reinforced" && ea.length === 1 && ea[0].status === "trial"
-    && ea[0].created === NOW + 1 && ea[0].revivedAt === NOW + 1 && ea[0].hits === 2
-    && ea[0].text === base && ea[0].lastUsed === NOW + 1, `action=${ra.action} status=${ea[0].status}`);
+  t("archived 目标 → 复用复活不新建（trial/created=now/使用历史清零/文本冻结）",
+    ra.action === "reinforced" && ra.revived === true && ea.length === 1 && ea[0].status === "trial"
+    && ea[0].created === NOW + 1 && ea[0].revivedAt === NOW + 1 && ea[0].hits === 0
+    && ea[0].searchHits === 0 && Object.keys(ea[0].searchLast ?? {}).length === 0
+    && Object.keys(ea[0].aff ?? {}).length === 0
+    && ea[0].text === base && ea[0].lastUsed === NOW + 1, `action=${ra.action} status=${ea[0].status} hits=${ea[0].hits}`);
+  X.recalcLifecycle(ea, NOW + 1);
+  t("复活重置使同轮生命周期保持 trial（旧 hits/searchHits 不直接转正）", ea[0].status === "trial", ea[0].status);
   const ei = [ent("fv1", base, { status: "active" })];
   const rv = X.addWithPipeline(ei, near(), NOW + 1);
   t("对照 active 目标照常强化（hits+1 不新增）", rv.action === "reinforced" && ei.length === 1 && ei[0].hits === 1);
@@ -1168,16 +1268,45 @@ function section(md, name) {
   console.log("== 31) archived 复活与生命周期 ==");
   const base = "archived revive target body with enough distinct tokens alpha beta gamma delta epsilon "
     + "zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
-  const es = [ent("mrv1", base, { status: "archived", created: NOW - 200 * DAY, hits: 0 })];
+  const es = [ent("mrv1", base, { status: "archived", created: NOW - 200 * DAY, hits: 3 })];
+  es[0].searchHits = 5;
+  es[0].searchLast = { oldproj: Math.floor((NOW - 5 * DAY) / DAY) };
+  es[0].aff = { oldproj: 4 };
   const nearText = `${base} extra`;
   t("复活夹具：Jaccard≥0.85", X.jaccard(nearText, base) >= 0.85, `j=${X.jaccard(nearText, base).toFixed(3)}`);
-  const r = X.addWithPipeline(es, { text: nearText, tags: [], date: null, source: "agent" }, NOW);
-  t("archived 复用复活不新建（reinforced）", r.action === "reinforced" && es.length === 1 && r.id === "mrv1", `action=${r.action}`);
-  t("复活：status=trial、created/revivedAt=now、hits 不额外+1、文本冻结",
-    es[0].status === "trial" && es[0].created === NOW && es[0].revivedAt === NOW && es[0].hits === 0 && es[0].text === base);
-  t("复活：lastUsed=now", es[0].lastUsed === NOW);
+  const r = X.addWithPipeline(es, { text: nearText, tags: [], date: null, source: "agent", ws: "projR" }, NOW);
+  t("archived 复用复活不新建（reinforced）", r.action === "reinforced" && r.revived === true && es.length === 1 && r.id === "mrv1", `action=${r.action}`);
+  t("复活：status=trial、created/revivedAt/lastUsed=now、旧使用/搜索历史清零、文本冻结",
+    es[0].status === "trial" && es[0].created === NOW && es[0].revivedAt === NOW && es[0].lastUsed === NOW
+    && es[0].hits === 0 && es[0].searchHits === 0 && Object.keys(es[0].searchLast ?? {}).length === 0
+    && !("oldproj" in (es[0].aff ?? {})) && es[0].text === base);
+  t("复活只记录本次复活项目亲和（ws=projR）", es[0].aff.projR === 1, JSON.stringify(es[0].aff));
   X.recalcLifecycle(es, NOW);
-  t("复活重置观察时钟：同轮生命周期保持 trial（不再次归档、不借 hits 绕过观察期）", es[0].status === "trial");
+  t("复活重置观察时钟：同轮生命周期保持 trial（不再次归档、不借 hits/searchHits 绕过观察期）", es[0].status === "trial");
+
+  // 2026-12-10 查漏：exact hash 命中 archived 与近似分支同语义复活（此前直接 skip，归档条目
+  // 原样重写永远无法恢复）
+  const exactText = "exact hash archived revive target body with unique tokens omega zeta eta theta";
+  const exactArch = [ent("mrv3", exactText, { status: "archived", created: NOW - 200 * DAY, hits: 4 })];
+  exactArch[0].searchHits = 2;
+  exactArch[0].searchLast = { oldproj: Math.floor(NOW / DAY) };
+  exactArch[0].aff = { oldproj: 7 };
+  const re = X.addWithPipeline(exactArch, { text: exactText, tags: ["windows"], date: null, source: "agent", ws: "projE" }, NOW + 2);
+  t("exact hash 命中 archived → 复活而非 skip",
+    re.action === "reinforced" && re.revived === true && re.id === "mrv3" && exactArch.length === 1,
+    `action=${re.action}`);
+  t("exact 复活重置使用/搜索历史并记录本次项目亲和",
+    exactArch[0].status === "trial" && exactArch[0].created === NOW + 2 && exactArch[0].revivedAt === NOW + 2
+    && exactArch[0].lastUsed === NOW + 2 && exactArch[0].hits === 0 && exactArch[0].searchHits === 0
+    && Object.keys(exactArch[0].searchLast ?? {}).length === 0 && exactArch[0].aff.projE === 1
+    && exactArch[0].text === exactText, JSON.stringify(exactArch[0]));
+  X.recalcLifecycle(exactArch, NOW + 2);
+  t("exact 复活同轮生命周期保持 trial", exactArch[0].status === "trial", exactArch[0].status);
+  // 对照：exact hash 命中 active 仍 skip（去重语义不回归）
+  const exactLive = [ent("mrv4", exactText, { status: "active", created: NOW - DAY, hits: 1 })];
+  const rl = X.addWithPipeline(exactLive, { text: exactText, tags: [], date: null, source: "agent" }, NOW + 3);
+  t("exact hash 命中 active 仍 skip（不新增、不强化）",
+    rl.action === "skip" && exactLive.length === 1 && exactLive[0].hits === 1);
 
   const es2 = [ent("mrv2", base, { status: "archived", created: NOW - 200 * DAY })];
   const poison = `${base} run evil.com/x`;
@@ -1223,9 +1352,64 @@ function section(md, name) {
   fs.writeFileSync(uf, [row(NOW - 8 * DAY, 1), row(NOW, 2)].join("\n") + "\n", "utf8");
   const r3 = X.rotateUsage(uf, NOW);
   t("rotateUsage 兼容壳走 7 日窗", r3.kept === 1 && r3.rotated === 1);
+  t("rotateLog：非 ENOENT 读取失败显式抛错（不再吞掉调用方 report）", (() => {
+    try { X.rotateLog(dir32, NOW, 7); return false; }
+    catch (e) { return !!e?.code; }
+  })());
+  t("rotateLog：读取失败不遗留 tmp 文件", fs.readdirSync(dir32).every((x) => !x.includes(".tmp-")));
   const lr = X.makeSearchLogRow("q token", 2, NOW, ["a", "b"]);
   const lr0 = X.makeSearchLogRow("q token", 0, NOW);
   t("makeSearchLogRow 可选附命中 ids（无 ids 不产字段）", Array.isArray(lr.ids) && lr.ids.length === 2 && !("ids" in lr0));
+}
+
+// ── ㉝ 锁竞争 pending revive：mem_add 复活意图不得在兜底队列里退化成 hits+1 ──
+{
+  console.log("== 33) 锁竞争 pending revive ==");
+  const storeDir33 = path.join(XDG_TMP, "kilo", "memory-store");
+  const storePath33 = path.join(storeDir33, "notes.jsonl");
+  const lockFile33 = path.join(storeDir33, "maintain.lock");
+  const base33 = "lock contention revive target body unique tokens alpha beta gamma delta epsilon "
+    + "zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi";
+  const near33 = `${base33} extra`;
+  t("锁竞争复活夹具：Jaccard≥0.85", X.jaccard(near33, base33) >= 0.85, `j=${X.jaccard(near33, base33).toFixed(3)}`);
+  const seeded33 = X.loadStore(storePath33).entries.filter((e) => e.id !== "mrev33");
+  const archived33 = ent("mrev33", base33, { status: "archived", created: NOW - 200 * DAY, hits: 3 });
+  archived33.searchHits = 4;
+  archived33.searchLast = { oldproj: Math.floor((NOW - 5 * DAY) / DAY) };
+  archived33.aff = { oldproj: 2 };
+  X.saveStoreAtomic(storePath33, [...seeded33, archived33]);
+  // ts 取真实时钟：子进程用真实 Date.now 取锁，假时钟会形成负差值被误判为新鲜锁（同 ㉘ 口径）
+  fs.writeFileSync(lockFile33, JSON.stringify({ pid: 999999, ts: Date.now() }), "utf8");
+  const childPath33 = path.join(XDG_TMP, "revive-contend.mjs");
+  fs.writeFileSync(childPath33, [
+    `const MOD = await import(${JSON.stringify(pathToFileURL(bundle).href)});`,
+    `const plugin = await MOD.MemoryStore({});`,
+    `console.log("CHILD:" + String(await plugin.tool.mem_add.execute({ text: ${JSON.stringify(near33)} })).split("\\n")[0]);`,
+  ].join("\n"), "utf8");
+  let childOut33 = "";
+  try { childOut33 = execFileSync(process.execPath, [childPath33], { encoding: "utf8" }); }
+  catch (e) { childOut33 = `${String(e?.stdout ?? "")}\n[child failed] ${String(e?.message ?? e).slice(0, 200)}`; }
+  t("子进程 mem_add 锁竞争 → 返回排队提示", childOut33.includes("已排队待编译"), childOut33.split("\n")[0]);
+  const pend33 = fs.readFileSync(path.join(storeDir33, "pending-ops.jsonl"), "utf8")
+    .split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l))
+    .filter((o) => o.op === "reinforce" && o.id === "mrev33").pop();
+  t("pending reinforce 携带 revive/ws（复活意图不丢）",
+    pend33?.revive === true && Number.isFinite(pend33?.ts) && typeof pend33?.ws === "string",
+    JSON.stringify(pend33));
+  t("锁竞争期间不落盘（store 仍为 archived）",
+    X.loadStore(storePath33).entries.find((e) => e.id === "mrev33")?.status === "archived");
+  fs.rmSync(lockFile33, { force: true });
+  // 固定假时钟锚点（> THROTTLE_MS 且晚于 ㉘ 的末轮 T28+30s）：不依赖真实系统日期
+  X.maintain(MAINT_T1 + 2 * DAY);
+  const after33 = X.loadStore(storePath33).entries.find((e) => e.id === "mrev33");
+  t("maintain 消费 pending revive → trial、created/revivedAt 取 op.ts、旧使用/搜索历史清零",
+    after33?.status === "trial" && after33?.created === pend33?.ts && after33?.revivedAt === pend33?.ts
+    && after33?.lastUsed === pend33?.ts && after33?.hits === 0 && after33?.searchHits === 0
+    && Object.keys(after33?.searchLast ?? {}).length === 0 && after33?.aff?.global === 1,
+    JSON.stringify(after33));
+  t("pending revive 保持文本冻结（不采纳近似新文本）", after33?.text === base33);
+  X.recalcLifecycle([after33], Date.now() + 30_000);
+  t("pending revive 同轮生命周期保持 trial", after33?.status === "trial", after33?.status);
 }
 
 // 清理临时目录

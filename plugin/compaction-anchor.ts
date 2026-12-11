@@ -56,10 +56,10 @@ function extractUserAsks(msg) {
   // 与 plugin/quality-gate.ts 的 extractUserAsks 同规则本地副本（跨插件 import 会耦合
   // 模块加载半径，vE2 爆炸半径纪律禁止）——改规则时两处必须同步改。
   const mid = String(msg?.info?.id ?? msg?.info?.messageID ?? msg?.messageID ?? "");
-  if (mid.startsWith("msg_quality_gate_")) return [];
+  if (mid.startsWith("msg_quality_gate_") || mid.startsWith("msg_maintenance_heartbeat_")) return [];
   const raw = textOfParts(msg?.parts).join(" ");
   const t = String(raw).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ").replace(/\s+/g, " ").trim();
-  if (!t || t.startsWith("[quality-gate ")) return [];
+  if (!t || t.startsWith("[quality-gate ") || t.startsWith("[maintenance-heartbeat]")) return [];
   // 保留完整文本参与全局去重；只在最终锚点渲染时截断，否则长请求的不同修订会撞键。
   return [t];
 }

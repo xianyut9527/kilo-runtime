@@ -60,7 +60,8 @@ if (-not $SelfPath) { $SelfPath = $MyInvocation.MyCommand.Path }
 if (-not $SelfPath) { throw 'FAIL: 无法确定脚本自身路径（请用 -File 方式调用本脚本）' }
 
 $RepoDir  = Split-Path -Parent (Split-Path -Parent $SelfPath)   # <repo>/scripts -> <repo>
-$StateRoot = Join-Path $HOME '.local\state\kilo'
+$StateHome = if ($env:KILO_MAINT_STATE_HOME) { $env:KILO_MAINT_STATE_HOME } else { $HOME }
+$StateRoot = Join-Path $StateHome '.local\state\kilo'
 $LogDir   = Join-Path $StateRoot 'maintenance'
 $StateFile = Join-Path $LogDir 'state.json'
 $StartupDir = [Environment]::GetFolderPath('Startup')
@@ -73,19 +74,21 @@ $CleanupEveryDays = 1
 # 涨到 ~9GB。改为每日清事件（DELETE 分批短锁，Kilo 运行中也安全；VACUUM 仍按阈值+无写者门槛）。
 $DbEveryDays      = 1
 
-# 引导死锁自愈闭环（2026-11-04，MoA 升级双通道）：db-maintain.sh 检测到 auto_vacuum≠2
-# 且有写者时写 vacuum-needed.flag；本脚本据此自动装两路自愈通道：
-#   · 登录通道（Startup lnk，免管理员，保底常备，不再成功后自删——MoA 裁决：永久保留
-#     作 boot 任务被组策略禁用/损坏时的唯一非提权退路；vacuum-boot.ps1 无 flag 秒退）
-#   · 开机通道（SYSTEM AtStartup 计划任务，管理员注册后升格；开机未登录窗口即可跑）
-# flag 解决后仅清 flag，通道保留兜底。全程无人工步骤；用户可放 vacuum-bootstrap.disabled
-# 哨兵显式 opt-out（尊重手动删除快捷方式的意图）。
+# 引导死锁自愈闭环（2026-11-04；2026-12-10 安全收敛为单通道）：db-maintain.sh 检测到
+# auto_vacuum≠2 且有写者时写 vacuum-needed.flag；本脚本据此自动装**用户态登录通道**
+# （Startup lnk，免管理员；flag 解决后保留作兜底，vacuum-boot.ps1 无 flag 秒退）。
+# 历史 SYSTEM AtStartup 通道（kilo-vacuum-boot）已废止：SYSTEM 执行用户可写仓库脚本
+#（scripts/vacuum-boot.ps1）并回落到 PATH 上的 sqlite3，等于给普通用户一条以 SYSTEM
+# 运行任意代码的提权路径；且用户改仓库即改 SYSTEM 执行内容。现在只在管理员权限可用时
+# 清理遗留任务，不再创建/更新它（见 Remove-LegacyBootTask）。
+# 用户可放 vacuum-bootstrap.disabled 哨兵显式 opt-out：自动通道（登录 lnk）会被移除，
+# 手动 -VacuumNow（-Trigger manual）仍允许并在日志中说明。重跑 -InstallStartup /
+# -Register 成功会清除该哨兵、恢复完整自启语义（-UninstallStartup 仍会重新写入）。
 $FlagFile          = Join-Path $LogDir 'vacuum-needed.flag'
 $BootstrapLnk      = Join-Path $StartupDir 'kilo-vacuum-bootstrap.lnk'
 $BootstrapDisabled = Join-Path $LogDir 'vacuum-bootstrap.disabled'
 $VacuumBootScript  = Join-Path $RepoDir 'scripts\vacuum-boot.ps1'
-# 开机通道（MoA P0-2）：SYSTEM AtStartup 任务在「开机未登录」窗口跑离线 VACUUM；注册需
-# 管理员（-Register 管理员流程装；日常用户态尝试失败属预期，登录 lnk 兜底常备）。
+# 遗留 SYSTEM 开机任务名：只用于检测/清理（管理员），绝不再注册。
 $BootTaskName      = 'kilo-vacuum-boot'
 # 状态目录卫生门限（MoA P0-3）：时间戳日志年龄上限；追加式长文件滚动阈值 256KB；总量告警 200MB。
 $LogMaxAgeDays     = 30
@@ -166,9 +169,13 @@ function Enter-MaintRunLock {
     try {
         return [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate,
             [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    } catch {
-        Write-Host '[SKIP] 另一维护实例正在运行（单飞锁占用），本次跳过'
-        return $null
+    } catch [System.IO.IOException] {
+        $hr = $_.Exception.HResult -band 0xFFFF
+        if ($hr -eq 32 -or $hr -eq 33) {
+            Write-Host '[SKIP] 另一维护实例正在运行（单飞锁占用），本次跳过'
+            return $null
+        }
+        throw # 目录被同名目录/ACL/磁盘错误占用不是「另一实例在跑」，必须显式失败
     }
 }
 
@@ -226,12 +233,20 @@ function Invoke-RepoScript {
     # 日志自身也要封顶：只留最近 N 份。
     # 只轮转 Invoke-RepoScript 生成的 yyyyMMdd-HHmmss-*.log；error.log / vacuum-boot.log
     # 是长期故障/离线 VACUUM 证据，不能被日常轮转误删。
+    # 2026-12-10 查漏：Invoke-StateDirHygiene 把 >256KB 的 error.log/vacuum-boot.log 滚成
+    # yyyyMMdd-HHmmss-rotated-*.log（匹配普通轮转正则），会被这里的 KeepLogs 当普通日志
+    # 很快清掉——故障/离线 VACUUM 证据存活不到卫生年龄门。轮转/唯一名错误文件改由
+    # Invoke-StateDirHygiene 的 30 天年龄门单独管理，不计入 KeepLogs 份数。
     # 2026-11-12 并发专项补漏：只读入口（-DbStatus）按设计不拿单飞锁、却也走本函数，
     # 可能与本轮维护同时轮转——两个进程同时 Remove-Item 同一份超期日志时，后到者会因
     # 「文件不存在」抛错，在全局 EAP=Stop 下 trap 直接中止整轮维护。轮转是幂等清理，
     # 目标消失即视为已完成，一律 SilentlyContinue（不让删除竞态升级为维护失败）。
     Get-ChildItem -LiteralPath $LogDir -File -Filter '*.log' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^\d{8}-\d{6}-.+\.log$' } |
+        Where-Object {
+            $_.Name -match '^\d{8}-\d{6}-.+\.log$' -and
+            $_.Name -notmatch '-rotated-' -and
+            $_.Name -notmatch '-error\.log$'
+        } |
         Sort-Object LastWriteTime -Descending | Select-Object -Skip $KeepLogs |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
     return $rc
@@ -247,6 +262,13 @@ function Invoke-Cleanup {
     # 且永不回收——storage-maintain 现按「顶层目录 mtime 超期」整份删除（只删含 .git/objects 的目录，
     # 不碰活跃库），这是「越用越臃肿」的最后一个无回收增长项。
     $rc2 = Invoke-RepoScript -Script 'scripts/storage-maintain.mjs' -ScriptArgs @('--run', '--days', '30') -Label 'storage' -Node
+    # storage-maintain 退出码契约：0=正常 / 1=参数或目录不可读 / 2=部分缓存删除失败。
+    # 与 db-maintain.sh 同口径：exit 2 只说明个别被占用文件删不掉，不能把已完成的清理/DB
+    # 整体判失败——否则 lastCleanup 永不更新、每日任务反复重跑并误报停摆。保留警告。
+    if ($rc2 -eq 2) {
+        Write-Warning '[MAINT] storage-maintain 部分删除失败（exit 2）——按部分成功处理，可单独重跑'
+        $rc2 = 0
+    }
     if ($rc1 -ne 0) { return $rc1 }
     return $rc2
 }
@@ -262,13 +284,19 @@ function Invoke-DbMaintain {
     return Invoke-RepoScript -Script 'db-maintain.sh' -ScriptArgs $a -Label 'db'
 }
 
-# sqlite3 探测（安装期固化绝对路径进快捷方式，防登录时 PATH 差异/劫持）
+# sqlite3 探测（安装期固化绝对路径进快捷方式，防登录时 PATH 差异/劫持）。
+# 候选口径与 db-maintain.sh 的 resolve_sqlite3、scripts/vacuum-boot.ps1 保持一致：
+# PATH → SQLite 标准安装目录（ProgramFiles/x86/LOCALAPPDATA）→ Git for Windows usr/bin
+#（Git Bash 的 sqlite3 常在这里，而 Windows 原生 PowerShell 的 PATH 通常不含 usr/bin）。
 function Resolve-Sqlite3 {
     $c = Get-Command sqlite3.exe -ErrorAction SilentlyContinue
     if ($c) { return $c.Source }
     foreach ($p in @("$env:ProgramFiles\SQLite\sqlite3.exe",
                      "${env:ProgramFiles(x86)}\SQLite\sqlite3.exe",
-                     "$env:LOCALAPPDATA\Programs\SQLite\sqlite3.exe")) {
+                     "$env:LOCALAPPDATA\Programs\SQLite\sqlite3.exe",
+                     "$env:ProgramFiles\Git\usr\bin\sqlite3.exe",
+                     "${env:ProgramFiles(x86)}\Git\usr\bin\sqlite3.exe",
+                     "$env:LOCALAPPDATA\Programs\Git\usr\bin\sqlite3.exe")) {
         if ($p -and (Test-Path -LiteralPath $p)) { return $p }
     }
     return $null
@@ -277,7 +305,8 @@ function Resolve-Sqlite3 {
 # ── 状态目录卫生（MoA P0-3，2026-11-04 实证：3 天堆 12 个日志、10-25 旧脚本副本、──
 # ── 10-26 vacuum-at-logon 遗留、10-27 done 哨兵——只增不删就是新的泄漏面）────────
 # 规则：时间戳日志年龄 >30 天强制删（数量门仍在 Invoke-RepoScript 既有轮转）；
-# vacuum-boot.log / error.log 追加式长文件 >256KB 滚动成时间戳名进轮转；
+# vacuum-boot.log / error.log 追加式长文件 >256KB 滚动成时间戳名，**不进** KeepLogs 数量轮转
+# （否则证据很快被普通日志挤掉），只由本函数 30 天年龄门回收；
 # 遗留物幂等清理；reclaim-intent 消费副本 >30 天删；总量 >200MB 告警（心跳侧独立复查）。
 function Invoke-StateDirHygiene {
     if (-not (Test-Path -LiteralPath $LogDir)) { return }
@@ -356,7 +385,14 @@ function Invoke-OrphanReap {
     )
     $reportOnlySigs = @('pm2')                          # pm2 daemon：只报告（P1 再条件化）
 
-    $all = @(Get-CimInstance Win32_Process)
+    try {
+        $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    } catch {
+        # WMI/CIM 在加固主机上可能不可用；孤儿收割是 best-effort 附加项，不能让已成功的
+        # 清理/DB 维护在 trap 中变失败，更不能阻断后续自愈装配。
+        Write-Warning "[REAP] WMI 进程枚举不可用（$($_.Exception.GetType().Name)），本次跳过收割"
+        return 0
+    }
     $live = New-Object 'System.Collections.Generic.HashSet[uint32]'
     foreach ($p in $all) { [void]$live.Add([uint32]$p.ProcessId) }
     $cut = (Get-Date).AddHours(-1 * $ReapMinAgeHours)
@@ -367,6 +403,9 @@ function Invoke-OrphanReap {
         $cl = [string]$p.CommandLine
         if ($cl -match 'chrome|msedge') { continue }                     # deny：浏览器绝不碰
         if ($live.Contains([uint32]$p.ParentProcessId)) { continue }    # 父活=非孤儿（活跃会话/用户自启）
+        # 加固主机/WMI 异常可能不给 CreationDate；null 参与日期比较不会命中年龄门，
+        # 后续 TotalDays 直接抛异常并让整轮维护 trap。缺时间戳只复验保护，不进入收割。
+        if ($null -eq $p.CreationDate) { $protected++; continue }
         if ($p.CreationDate -ge $cut) { continue }                       # 留 24h 观察窗
         $considered++
         $isPm2 = $false
@@ -425,86 +464,142 @@ function Invoke-OrphanReap {
     return 0
 }
 
-# 开机通道注册（MoA P0-2/P1-6）：SYSTEM AtStartup 任务。注册需管理员——日常用户态尝试失败
-# 属预期（保持登录通道兜底，不算故障）；-Register（管理员流程）时无 flag 也注册（boot 通道
-# 常备，死锁 flag 一出现即可在下次开机自愈）。显式设置电池/补跑参数（schtasks 默认值会静默
-# 跳过电池供电场景）。EFS 库 SYSTEM 读不了——注册前检测，让位登录通道。
-function Ensure-BootTask {
-    param([switch]$EvenWithoutFlag)
-
-    if (-not $EvenWithoutFlag) {
-        if (-not (Test-Path -LiteralPath $FlagFile)) { return }
-        if (Test-Path -LiteralPath $BootstrapDisabled) { return }
-    }
+# 安全废止 SYSTEM 开机通道（2026-12-10）：历史实现把 SYSTEM AtStartup 指向用户可写的
+# scripts/vacuum-boot.ps1，且脚本内 sqlite3 回落到 PATH 查找——普通用户改仓库脚本或
+# 劫持 PATH 即可让 SYSTEM 执行任意代码，是明确的本地提权面。安全模型无法靠“只读参数”
+# 弥补（SYSTEM 必须读取用户 home 的 DB/flag），因此彻底不再创建/更新该任务。
+# 保留此函数仅做遗留清理：有管理员权限时删除既有 kilo-vacuum-boot；非提权只提示。
+# 不做 ProgramData 复制 + ACL 的复杂方案（脚本/DB 仍需跨用户边界，收益不抵复杂度）。
+function Remove-LegacyBootTask {
     $existing = Get-ScheduledTask -TaskName $BootTaskName -ErrorAction SilentlyContinue
-    if ($existing) { Write-Host "[BOOT] 开机通道已注册（$BootTaskName）"; return }
-    $sqlite = Resolve-Sqlite3
-    if (-not $sqlite -or -not (Test-Path -LiteralPath $VacuumBootScript)) { return }
+    if (-not $existing) { return }
+    $isAdmin = $false
     try {
-        $dbPath = Join-Path $HOME '.local\share\kilo\kilo.db'
-        if ((Test-Path -LiteralPath $dbPath) -and ((Get-Item -LiteralPath $dbPath).Attributes -band [IO.FileAttributes]::Encrypted)) {
-            Write-Host '[BOOT] db 被 EFS 加密：跳过开机通道注册（SYSTEM 读不了 EFS；登录通道照常）'
-            return
-        }
-    } catch { }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" -SqlitePath "{1}" -Trigger boot' -f $VacuumBootScript, $sqlite) `
-        -WorkingDirectory $RepoDir
-    $trigger = New-ScheduledTaskTrigger -AtStartup
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    # 显式 AllowStartIfOnBatteries（schtasks/计划任务默认 DisallowStartIfOnBatteries=true 会
-    # 静默跳过电池场景，MoA 审计点）；StartWhenAvailable 补跑错过的触发；15min 硬时限防挂死。
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { $isAdmin = $false }
+    if (-not $isAdmin) {
+        Write-Host "[BOOT] 发现遗留 SYSTEM 开机任务 $BootTaskName（已废止：SYSTEM 执行用户可写脚本构成提权面）；提权后重跑 -Register 或 -Unregister 清理"
+        return
+    }
     try {
-        Register-ScheduledTask -TaskName $BootTaskName -Action $action -Trigger $trigger -Principal $principal `
-            -Settings $settings -Description 'Kilo 引导死锁自愈（开机未登录窗口离线 VACUUM；无 flag 时秒退兜底）' -Force | Out-Null
-        Write-Host "[BOOT] 开机通道已注册：$BootTaskName（SYSTEM，AtStartup）"
+        Unregister-ScheduledTask -TaskName $BootTaskName -Confirm:$false -ErrorAction Stop | Out-Null
+        Write-Host "[BOOT] 已清理遗留 SYSTEM 开机任务：$BootTaskName（自愈改由用户态登录 lnk 承担）"
     } catch {
-        Write-Host "[BOOT] 开机通道注册失败（未提权属预期，$($_.Exception.GetType().Name)）——登录通道兜底"
+        Write-Warning "[BOOT] 遗留 SYSTEM 开机任务清理失败（$($_.Exception.GetType().Name)）：$($_.Exception.Message)"
     }
 }
 
-# 引导死锁自愈：flag 存在 → 装登录快捷方式；flag 已解决 → 清掉遗留快捷方式（幂等自清洁）。
-# 装配前校验目标脚本与 sqlite3 真实存在（回读校验），避免「装了但静默失败」的假自愈。
+# 自愈安装证据：隐藏控制台里的 Write-Warning 不能被心跳读取，必须把阻断原因落到
+# vacuum-boot.log（心跳已有解析）与 startup-path.txt（ roaming/重定向 Startup 的真实路径）。
+function Add-BootstrapEvidence {
+    param([string]$Text)
+    try { $Text | Out-File -LiteralPath (Join-Path $LogDir 'vacuum-boot.log') -Append -Encoding utf8 -ErrorAction Stop } catch { }
+}
+function Save-StartupPathEvidence {
+    try { $StartupDir | Set-Content -LiteralPath (Join-Path $LogDir 'startup-path.txt') -Encoding utf8 -ErrorAction Stop } catch { }
+}
+
+# 引导死锁自愈：flag 存在 → 装用户态登录快捷方式；flag 已解决 → 保留 lnk 作兜底。
+# 装配前校验目标脚本/sqlite3 真实存在（回读校验），避免「装了但静默失败」的假自愈。
+# 每次入口先清理遗留 SYSTEM 开机任务（安全废止，见 Remove-LegacyBootTask）。
 function Ensure-VacuumBootstrap {
-    if (-not (Test-Path -LiteralPath $FlagFile)) {
-        # MoA 裁决修正：引导已解决后【保留】lnk 作永久兜底（boot 任务被组策略禁用/损坏时的
-        # 唯一非提权退路）；vacuum-boot.ps1 无 flag 秒退（<2s），常备开销可忽略。
-        if (Test-Path -LiteralPath $BootstrapLnk) { Write-Host '[BOOT] 引导已解决；自愈快捷方式保留作兜底（无 flag 时秒退）' }
-        return
-    }
+    Remove-LegacyBootTask
+    Save-StartupPathEvidence
+    # opt-out 优先于 flag 状态：哨兵存在即移除已有自动通道（无论当前是否有死锁 flag）。
     if (Test-Path -LiteralPath $BootstrapDisabled) {
-        Write-Warning "[BOOT] 自愈被用户禁用（$BootstrapDisabled 存在）——引导死锁需人工 -VacuumNow 处理"
+        if (Test-Path -LiteralPath $BootstrapLnk) {
+            Remove-Item -LiteralPath $BootstrapLnk -Force -ErrorAction SilentlyContinue
+            Write-Warning "[BOOT] 自愈被用户禁用（$BootstrapDisabled 存在）——已移除登录自愈快捷方式（自动通道停止；-VacuumNow 手动仍可用，日志会说明 manual 豁免）"
+        } else {
+            Write-Warning "[BOOT] 自愈被用户禁用（$BootstrapDisabled 存在）——自动自愈不再安装；-VacuumNow 手动仍可用"
+        }
         return
     }
-    # 机会升格：boot 通道（需管理员；未提权失败属预期，登录通道兜底，双通道并存）
-    Ensure-BootTask
-    if (Test-Path -LiteralPath $BootstrapLnk) { Write-Host '[BOOT] 登录自愈快捷方式已就绪（下次登录无写者时自动离线 VACUUM）'; return }
+    if (-not (Test-Path -LiteralPath $FlagFile)) {
+        # 引导已解决后【保留】lnk 作永久兜底（用户态、无提权面）；vacuum-boot.ps1 无 flag
+        # 秒退（<2s），常备开销可忽略。健康态早退分支也必须升级老 lnk 的窗口样式——
+        # 旧版只在 flag 存在分支修，健康机上的旧快捷方式会一直以 Normal 窗口闪现。
+        if (Test-Path -LiteralPath $BootstrapLnk) {
+            try {
+                $shHealthy = New-Object -ComObject WScript.Shell
+                $lnkHealthy = $shHealthy.CreateShortcut($BootstrapLnk)
+                if ($lnkHealthy.WindowStyle -ne 7) { $lnkHealthy.WindowStyle = 7; $lnkHealthy.Save() }
+            } catch { }
+            Write-Host '[BOOT] 引导已解决；自愈快捷方式保留作兜底（无 flag 时秒退）'
+        }
+        return
+    }
+    # 快捷方式「存在」不等于「可用」（2026-12-10 查漏）：仓库目录改名/迁移后 lnk 仍在但目标
+    # 脚本已不存在，旧逻辑照报就绪，自愈永远不执行。回读 -File 目标（及注入的 sqlite 路径），
+    # 失效则删除并重建。
+    if (Test-Path -LiteralPath $BootstrapLnk) {
+        $lnkValid = $false
+        $lnkTarget = ''
+        try {
+            $shCheck = New-Object -ComObject WScript.Shell
+            $checkLnk = $shCheck.CreateShortcut($BootstrapLnk)
+            $mTarget = [regex]::Match([string]$checkLnk.Arguments, '-File\s+"([^"]+)"')
+            if ($mTarget.Success) {
+                $lnkTarget = $mTarget.Groups[1].Value
+                $lnkValid = Test-Path -LiteralPath $lnkTarget
+                $mSqlite = [regex]::Match([string]$checkLnk.Arguments, '-SqlitePath\s+"([^"]+)"')
+                if ($lnkValid -and $mSqlite.Success -and -not (Test-Path -LiteralPath $mSqlite.Groups[1].Value)) {
+                    $lnkValid = $false
+                    $lnkTarget = "$lnkTarget；sqlite3=$($mSqlite.Groups[1].Value)"
+                }
+            }
+        } catch { $lnkValid = $false }
+        if ($lnkValid) {
+            # 老版本已安装的有效快捷方式也要升级到最小化启动，不能只修新建项。
+            if ($checkLnk.WindowStyle -ne 7) {
+                try { $checkLnk.WindowStyle = 7; $checkLnk.Save() }
+                catch {
+                    Write-Warning "[BOOT] 旧快捷方式窗口样式升级失败（不影响本轮维护）：$($_.Exception.Message)"
+                    Add-BootstrapEvidence "NOTE_BOOTSTRAP_SHORTCUT_STYLE 旧快捷方式窗口样式升级失败（不影响自愈功能）: $($_.Exception.Message)"
+                }
+            }
+            Write-Host '[BOOT] 登录自愈快捷方式已就绪（下次登录无写者时自动离线 VACUUM）'
+            return
+        }
+        Write-Warning "[BOOT] 登录自愈快捷方式目标失效（$lnkTarget），重建：$BootstrapLnk"
+        Remove-Item -LiteralPath $BootstrapLnk -Force -ErrorAction SilentlyContinue
+    }
     if (-not (Test-Path -LiteralPath $VacuumBootScript)) {
         Write-Warning "[BOOT] 缺 $VacuumBootScript —— 无法自动安装自愈（仓库不完整？）"
+        Add-BootstrapEvidence "ABORT_BOOTSTRAP_SCRIPT vacuum-boot.ps1 不存在，无法安装登录自愈"
         return
     }
     $sqlite = Resolve-Sqlite3
     if (-not $sqlite) {
-        Write-Warning '[BOOT] 找不到 sqlite3.exe —— 无法自动安装自愈；安装 sqlite3 后下次维护自动补装（详见 -Status）'
+        Write-Warning '[BOOT] 找不到 sqlite3.exe（PATH / 标准安装路径 / Git usr/bin 均未命中）——无法自动安装自愈；安装 sqlite3 或加入 PATH 后，下次维护自动补装（详见 -Status）'
+        Add-BootstrapEvidence 'ABORT sqlite3 not found（自动安装登录自愈阶段；PATH / 标准安装路径 / Git usr/bin 均未命中）'
         return
     }
-    $ps = (Get-Command powershell.exe).Source
-    $args = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -SqlitePath "{1}"' -f $VacuumBootScript, $sqlite
-    $shell = New-Object -ComObject WScript.Shell
-    $lnk = $shell.CreateShortcut($BootstrapLnk)
-    $lnk.TargetPath = $ps
-    $lnk.Arguments = $args
-    $lnk.WorkingDirectory = $RepoDir
-    $lnk.Description = 'Kilo 引导死锁自愈（登录时无 kilo 写者则离线 VACUUM 转 auto_vacuum=2；常备兜底，无 flag 秒退）'
-    $lnk.Save()
-    $check = $shell.CreateShortcut($BootstrapLnk)
-    if (-not (Test-Path -LiteralPath $BootstrapLnk) -or $check.Arguments -notmatch [regex]::Escape($VacuumBootScript)) {
-        Write-Warning "[BOOT] 自愈快捷方式校验失败（Arguments=$($check.Arguments)）"
-        return
+    try {
+        $ps = (Get-Command powershell.exe).Source
+        $args = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -SqlitePath "{1}"' -f $VacuumBootScript, $sqlite
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = $shell.CreateShortcut($BootstrapLnk)
+        $lnk.TargetPath = $ps
+        $lnk.Arguments = $args
+        # -WindowStyle Hidden 只在 PowerShell 接管后生效；快捷方式先最小化，消除登录时的控制台闪现。
+        $lnk.WindowStyle = 7
+        $lnk.WorkingDirectory = $RepoDir
+        $lnk.Description = 'Kilo 引导死锁自愈（登录时无 kilo 写者则离线 VACUUM 转 auto_vacuum=2；常备兜底，无 flag 秒退）'
+        $lnk.Save()
+        $check = $shell.CreateShortcut($BootstrapLnk)
+        if (-not (Test-Path -LiteralPath $BootstrapLnk) -or $check.Arguments -notmatch [regex]::Escape($VacuumBootScript)) {
+            throw "自愈快捷方式回读校验失败（Arguments=$($check.Arguments)）"
+        }
+        Write-Host "[BOOT] 已自动安装登录自愈：$BootstrapLnk（下次登录无写者时离线 VACUUM，无需人工）"
+    } catch {
+        # 清理/DB 已成功时，Startup 权限或 WScript.Shell 被拦截不能把整轮维护改成失败；
+        # 但必须留下机器可读证据，不能继续承诺「下次一定自动补装」。
+        Write-Warning "[BOOT] 自愈快捷方式安装失败（$($_.Exception.GetType().Name)：$($_.Exception.Message)）；本轮维护结果不变"
+        Add-BootstrapEvidence "ABORT_BOOTSTRAP_SHORTCUT $($_.Exception.GetType().Name): $($_.Exception.Message)"
     }
-    Write-Host "[BOOT] 已自动安装登录自愈：$BootstrapLnk（下次登录无写者时离线 VACUUM，无需人工）"
 }
 
 function Get-MaintenanceTask {
@@ -548,6 +643,9 @@ function Install-StartupShortcut {
     $lnk = $shell.CreateShortcut($StartupLnk)
     $lnk.TargetPath = $ps
     $lnk.Arguments = $args
+    # 快捷方式窗口样式必须先于 PowerShell 生效：7=Minimized，随后脚本参数再切 Hidden。
+    # 旧值 1=Normal 会在登录时先弹出普通控制台，DB 越大、维护越久越明显。
+    $lnk.WindowStyle = 7
     $lnk.WorkingDirectory = $RepoDir
     $lnk.Description = 'Kilo 维护（登录时补做：临时文件清理 + kilo.db 瘦身）'
     $lnk.Save()
@@ -556,6 +654,17 @@ function Install-StartupShortcut {
     $check = $shell.CreateShortcut($StartupLnk)
     if (-not (Test-Path $StartupLnk) -or $check.Arguments -notmatch [regex]::Escape($SelfPath)) {
         throw "FAIL: 自启快捷方式校验失败（Arguments=$($check.Arguments)）"
+    }
+    # 安装成功即恢复完整自启语义：清除 -UninstallStartup 写入的 opt-out 哨兵，
+    # 否则 Ensure-VacuumBootstrap 会继续移除登录自愈 lnk。
+    Save-StartupPathEvidence
+    if (Test-Path -LiteralPath $BootstrapDisabled) {
+        Remove-Item -LiteralPath $BootstrapDisabled -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $BootstrapDisabled) {
+            Write-Warning "[STARTUP] 自启已安装，但 vacuum-bootstrap.disabled 清除失败（VACUUM 自动自愈仍禁用，请检查文件权限）"
+        } else {
+            Write-Host '[STARTUP] 已清除 vacuum-bootstrap.disabled 哨兵：VACUUM 登录自愈恢复自动通道'
+        }
     }
     Write-Host "[STARTUP] 已安装登录自启：$StartupLnk"
     Write-Host "[STARTUP] 目标脚本：$SelfPath"
@@ -606,7 +715,14 @@ if ($Status) {
     Write-Host "[AUTO] DB 瘦身：VACUUM 按阈值自动（空闲占比 ≥25% 且无写者才执行，无需人工；详见 -DbStatus）"
     # 引导死锁自愈状态（2026-11-04 全自动闭环）
     if (Test-Path -LiteralPath $FlagFile) {
-        $since = (Select-String -LiteralPath $FlagFile -Pattern '^unresolvedSince=(.+)$' | Select-Object -Last 1).Matches.Groups[1].Value
+        # null-safe（2026-12-10）：flag 可能由旧版/手工创建而缺 unresolvedSince。原链式
+        # `.Matches.Groups[1].Value` 在无匹配时对 $null 继续索引，严格模式下直接崩掉 -Status。
+        $since = $null
+        $sinceMatch = Select-String -LiteralPath $FlagFile -Pattern '^unresolvedSince=(.+)$' -ErrorAction SilentlyContinue |
+            Select-Object -Last 1
+        if ($sinceMatch -and $sinceMatch.Matches.Count -gt 0 -and $sinceMatch.Matches[0].Groups.Count -gt 1) {
+            $since = $sinceMatch.Matches[0].Groups[1].Value
+        }
         $bootState = '未安装（下次维护 RunOnce 自动补装）'
         if (Test-Path -LiteralPath $BootstrapDisabled) { $bootState = '被用户禁用（vacuum-bootstrap.disabled）' }
         elseif (Test-Path -LiteralPath $BootstrapLnk) {
@@ -618,25 +734,25 @@ if ($Status) {
             } catch { $bootState = "已安装·校验异常（$($_.Exception.Message)）" }
         }
         elseif (-not (Test-Path -LiteralPath $VacuumBootScript)) { $bootState = "无法安装（缺 $VacuumBootScript）" }
-        elseif (-not (Resolve-Sqlite3)) { $bootState = '无法安装（找不到 sqlite3.exe，安装后下次维护自动补装）' }
+        elseif (-not (Resolve-Sqlite3)) { $bootState = '无法安装（PATH / 标准安装路径 / Git usr/bin 均未找到 sqlite3.exe，安装后下次维护自动补装）' }
         Write-Host ("[BOOT] 引导死锁 flag：存在（{0} 起）  登录自愈：{1}" -f $(if ($since) { $since } else { '?' }), $bootState)
     } else {
         Write-Host '[BOOT] 引导死锁 flag：无（库健康或自愈已完成）'
     }
-    # 开机通道状态（MoA P0-2 双通道可见性：boot 任务 + 登录 lnk 兜底）
+    # 遗留 SYSTEM 开机任务可见性（2026-12-10 起已废止，不再创建；只提示清理）
     $bt = Get-ScheduledTask -TaskName $BootTaskName -ErrorAction SilentlyContinue
     if ($bt) {
         $bi = $bt | Get-ScheduledTaskInfo
-        Write-Host ("[BOOT] 开机通道：{0}  状态={1}  上次={2}  结果={3}" -f $BootTaskName, $bt.State, $bi.LastRunTime, $bi.LastTaskResult)
+        Write-Host ("[BOOT] 开机通道：遗留 SYSTEM 任务 {0} 仍存在（已废止：SYSTEM 执行用户可写脚本有提权风险；提权后 -Register/-Unregister 清理）状态={1} 上次={2} 结果={3}" -f $BootTaskName, $bt.State, $bi.LastRunTime, $bi.LastTaskResult)
     } else {
-        Write-Host "[BOOT] 开机通道：未注册（可选升级；登录 lnk 兜底已常备，日常无需操作）"
+        Write-Host '[BOOT] 开机通道：已废止（不再创建 SYSTEM 任务；用户态登录 lnk 兜底）'
     }
     # 最近一次孤儿收割记录（无记录=无孤儿，健康态不落盘）
     $lastReap = @(Get-ChildItem -LiteralPath $LogDir -File -Filter '*-reap.log' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1)
     if ($lastReap.Count) {
         Write-Host "[REAP] 最近收割（$($lastReap[0].Name)）："
-        Get-Content -LiteralPath $lastReap[0].FullName -Encoding UTF8 | Select-Object -Last 3 | ForEach-Object { Write-Host "       $_" }
+        Get-Content -LiteralPath $lastReap[0].FullName -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 3 | ForEach-Object { Write-Host "       $_" }
     } else {
         Write-Host '[REAP] 孤儿收割：尚无记录（健康；-ListOrphans 可只读干跑）'
     }
@@ -654,7 +770,7 @@ if ($Status) {
     $errLog = Join-Path $LogDir 'error.log'
     if (Test-Path $errLog) {
         Write-Host "[ERR ] $errLog（最近 3 条）："
-        Get-Content -LiteralPath $errLog -Encoding UTF8 | Select-Object -Last 3 | ForEach-Object { Write-Host "       $_" }
+        Get-Content -LiteralPath $errLog -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 3 | ForEach-Object { Write-Host "       $_" }
     }
     exit 0
 }
@@ -662,6 +778,11 @@ if ($Status) {
 if ($UninstallStartup) {
     if (Test-Path $StartupLnk) { Remove-Item -LiteralPath $StartupLnk -Force; Write-Host "[STARTUP] 已移除 $StartupLnk" }
     else { Write-Host "[STARTUP] 未安装（跳过）" }
+    if (Test-Path $BootstrapLnk) { Remove-Item -LiteralPath $BootstrapLnk -Force; Write-Host "[STARTUP] 已移除 $BootstrapLnk" }
+    # 防止每日计划任务/下次维护重新安装 VACUUM 登录项；手动 -VacuumNow 仍可显式使用。
+    $null = New-Item -ItemType Directory -Force -Path $LogDir
+    "disabled by -UninstallStartup $(Get-Date -Format 'o')" | Set-Content -LiteralPath $BootstrapDisabled -Encoding utf8
+    Write-Host '[STARTUP] VACUUM 自愈已禁用（哨兵已写入；删除哨兵可恢复）'
     exit 0
 }
 
@@ -675,7 +796,7 @@ if ($Unregister) {
         if (Get-MaintenanceTask $t) { Unregister-ScheduledTask -TaskName $t -Confirm:$false; Write-Host "[TASK] 已删除 $t" }
         else { Write-Host "[TASK] 未注册 $t（跳过）" }
     }
-    # 开机通道一并移除（SYSTEM 任务删除需管理员；失败不阻断其余清理）
+    # 遗留开机通道一并移除（SYSTEM 任务删除需管理员；失败不阻断其余清理）
     try {
         if (Get-ScheduledTask -TaskName $BootTaskName -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskName $BootTaskName -Confirm:$false
@@ -692,10 +813,10 @@ if ($Register) {
     $node = Resolve-Node
     $self = $SelfPath
     $actionClean = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" -CleanupOnly' -f $self) `
+        -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -CleanupOnly' -f $self) `
         -WorkingDirectory $RepoDir
     $actionFull = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" -RunOnce' -f $self) `
+        -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -RunOnce' -f $self) `
         -WorkingDirectory $RepoDir
 
     # 只在用户会话内运行（无需存储密码）；未登录/关机时 StartWhenAvailable 决定补跑
@@ -711,8 +832,10 @@ if ($Register) {
     $tWeekly = @((New-ScheduledTaskTrigger -AtLogOn), (New-ScheduledTaskTrigger -Daily -At '12:45'))
 
     try {
-        Register-ScheduledTask -TaskName $TaskDaily -Action $actionClean -Trigger $tDaily -Principal $principal -Settings $settings -Description $TaskDesc -Force | Out-Null
-        Register-ScheduledTask -TaskName $TaskWeekly -Action $actionFull -Trigger $tWeekly -Principal $principal -Settings $settings -Description $TaskDesc -Force | Out-Null
+        # -ErrorAction Stop：非提权时 Access denied 属**非终止**错误，此前会继续打印「已注册」
+        # （2026-12-01 实测：三条 Register 全被拒，输出却声称注册成功，-Status 仍是未注册）。
+        Register-ScheduledTask -TaskName $TaskDaily -Action $actionClean -Trigger $tDaily -Principal $principal -Settings $settings -Description $TaskDesc -Force -ErrorAction Stop | Out-Null
+        Register-ScheduledTask -TaskName $TaskWeekly -Action $actionFull -Trigger $tWeekly -Principal $principal -Settings $settings -Description $TaskDesc -Force -ErrorAction Stop | Out-Null
     }
     catch {
         # 常见失败：非管理员（Access denied / 0x80070005）。放宽 catch —— 只捕 RuntimeException
@@ -721,9 +844,29 @@ if ($Register) {
         Write-Warning "[TASK] 免管理员替代方案：以管理员身份重开 PowerShell 后重跑本命令，或改用 -InstallStartup（登录自启 + 到期判断）。"
         exit 2
     }
-    # 开机自愈通道（MoA P0-2）：管理员流程里无 flag 也注册——boot 任务常备，死锁 flag
-    # 一出现即可在下次开机（未登录窗口）自愈；EFS 库自动让位登录通道。
-    Ensure-BootTask -EvenWithoutFlag
+    # 安全废止（2026-12-10）：不再创建/更新 SYSTEM AtStartup 任务（SYSTEM 执行用户可写
+    # 仓库脚本 = 提权面）。管理员流程只负责清理历史遗留 kilo-vacuum-boot。
+    Remove-LegacyBootTask
+    # 回读校验（2026-12-01）：注册调用可能「成功返回但任务不存在」（权限策略/服务异常）。
+    # 只有 Get-ScheduledTask 能读回两条任务才打印成功——杜绝假成功误导用户以为已恢复定时通道。
+    $missingTasks = @($TaskDaily, $TaskWeekly) | Where-Object {
+        -not (Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue)
+    }
+    if (@($missingTasks).Count -gt 0) {
+        Write-Warning "[TASK] 注册后回读校验失败：$($missingTasks -join '、') 不存在（非管理员/任务计划服务异常）"
+        Write-Warning "[TASK] 免管理员替代方案：-InstallStartup（登录自启 + 到期判断）；提权后可重跑 -Register。"
+        exit 2
+    }
+    # 注册成功（回读确认两条任务都在）即恢复完整自启语义：清除 -UninstallStartup
+    # 写入的 opt-out 哨兵，否则 Ensure-VacuumBootstrap 会继续移除登录自愈 lnk。
+    if (Test-Path -LiteralPath $BootstrapDisabled) {
+        Remove-Item -LiteralPath $BootstrapDisabled -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $BootstrapDisabled) {
+            Write-Warning "[TASK] 任务已注册，但 vacuum-bootstrap.disabled 清除失败（VACUUM 自动自愈仍禁用，请检查文件权限）"
+        } else {
+            Write-Host '[TASK] 已清除 vacuum-bootstrap.disabled 哨兵：VACUUM 登录自愈恢复自动通道'
+        }
+    }
     Write-Host "[TASK] 已注册：$TaskDaily（登录时 + 每日 12:30 清理）、$TaskWeekly（登录时 + 每日 12:45 清理 + DB 瘦身）"
     Write-Host "[TASK] 触发器=登录时 + 每日 12:30/12:45；StartWhenAvailable 补跑；state.json 到期判断保持幂等"
     Write-Host "[TASK] bash: $bash  node: $node"
@@ -740,7 +883,13 @@ if ($VacuumNow) {
     $vacuumScript = $VacuumBootScript
     if (-not (Test-Path -LiteralPath $vacuumScript)) { $vacuumScript = Join-Path $LogDir 'vacuum-boot.ps1' }
     if (-not (Test-Path -LiteralPath $vacuumScript)) { throw "FAIL: 缺少离线 VACUUM 脚本 $vacuumScript" }
-    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $vacuumScript -SqlitePath (Resolve-Sqlite3) -Trigger manual
+    $vacuumArgs = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $vacuumScript)
+    $sqlite = Resolve-Sqlite3
+    # 找不到 sqlite3 时省略可选参数，让 vacuum-boot 自己落 ABORT 日志；直接传 $null 会在
+    # PowerShell 参数绑定阶段失败，心跳反而拿不到机器可读证据。
+    if ($sqlite) { $vacuumArgs += @('-SqlitePath', $sqlite) }
+    $vacuumArgs += @('-Trigger', 'manual')
+    & powershell.exe @vacuumArgs
     exit $LASTEXITCODE
 }
 

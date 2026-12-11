@@ -68,7 +68,7 @@ import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { singleSessionInfoOf } from "../lib/session-model";
+import { singleSessionInfoOf, latestModelIdOf, normalizeModelPin } from "../lib/session-model";
 // runDualReview 走 hook 内动态 import——模块级爆炸半径隔离（非注册表原因：
 // vE2 只迭代各插件文件自身的导出，import 链不参与注册，静态 import 不会"污染"什么）。
 // 真实价值：静态 import 会把 dual-review 及其依赖链（lib/hx-client）的模块求值提前到
@@ -108,6 +108,14 @@ function singleModelOf(options) {
   const value = id.trim();
   if (!value) return "";
   return value.startsWith("openllamas/") ? value.slice("openllamas/".length) : value;
+}
+
+function strictSinglePin() {
+  try {
+    const dir = process.env.KILO_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "kilo");
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, "kilo.json"), "utf8").replace(/^﻿/, ""));
+    return singleModelOf(cfg.provider?.openllamas?.options ?? cfg.provider?.hx?.options);
+  } catch { return ""; }
 }
 
 // ⑥ 部署≠生效检测（2026-09-24 查漏补缺）：Kilo 不热加载插件——install.ps1 下发新版后，
@@ -208,6 +216,22 @@ function cmdText(c) {
   return typeof c === "string" ? c : String(c?.cmd ?? "");
 }
 
+// Kilo 本地 session API 可能因 DB 锁/宿主阻塞一直不 resolve。所有交付与出口路径统一限制
+// 等待时间；超时竞速会清 timer，迟到的 Promise 仍由 race 挂接 rejection，避免未处理拒绝。
+async function withSessionTimeout(promise, ms = 5000, label = "session") {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    // 保持 timer 存活直到 race 结算：若 Promise 无底层句柄且 timer unref，Node 会以
+    // unsettled top-level await 提前退出，5s 超时反而永远等不到。
+    timer = setTimeout(() => reject(new Error(`${label} timeout(${ms}ms)`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // 退出码三段契约防御：output 显式字段 → metadata → 结果文本解析。
 // 文本解析只认**独占一行的退出码声明**（多行模式行首锚定）——测试日志中的
 // `Expected exit code: 0` 这类描述性文本不会被误采；成功时常无此行 → undefined=未知。
@@ -291,7 +315,7 @@ function exitMasked(cmd) {
 }
 
 // 层 2 判定（结果实证版）：
-//   hasRanVerify —— 旧口径「跑过」：存在任何验证命令（无论 exit/时序/遮蔽），降级兜底用
+//   hasRanVerify —— 旧口径「跑过」：当前代码版本存在未遮蔽验证命令；真实 exit 未知时降级兜底用
 //   hasVerified  —— 新口径「跑赢」：存在任一验证命令满足 exit===0、无遮蔽形态、发生在
 //                   末次代码编辑之后（editV 为命令执行时的代码编辑计数）。exit 未知
 //                   （钩子契约落空）不算跑赢，由 hasRanVerify 降级放行（fail-open 不误杀）
@@ -311,9 +335,13 @@ function verifyScan(s) {
 // 会沿 fail-open 分支直接交付。只有 exit 未知（钩子契约落空）且未遮蔽的验证才算降级可放行。
 function hasRanVerify(s) {
   const cmds = s.commands ?? [];
+  const curV = s.codeEditV ?? 0;
   for (let i = cmds.length - 1; i >= 0; i--) {
     const c = cmds[i];
     if (!VERIFY_CMD_RE.test(cmdText(c))) continue;
+    // 降级放行同样必须绑定当前代码版本：旧测试/旧失败不能给后续编辑背书。
+    // 生产记录均由 rememberCommand 写入数值 editV；旧字符串/缺版本只作历史证据，不作豁免。
+    if (typeof c !== "object" || c.editV !== curV) continue;
     // 查漏补缺二轮（2026-10-16）：遮蔽判定不问记录形态/exit——`npm test || true` 的
     // 遮蔽文本本身就意味着 exit 恒 0 不可信；exit 未知（契约落空）或旧字符串形态
     // 不能让遮蔽借「未知」通道重新变成降级放行依据（原实现只挡「对象+exit 已知+遮蔽」）
@@ -401,8 +429,28 @@ function markerCommandHit(re, c) {
   return re.test(cmdText(c));
 }
 
+// 逃生标记只豁免登记时的代码版本；后续代码编辑必须重新验证/登记。
+// 会话桶由 rememberCommand 写入 editV，不跨会话持久化。无版本旧形态仅在 codeEditV=0
+// 的兼容测试中保留语义；一旦已有代码编辑，缺失/旧版本标记一律不作生产豁免。
+function hasCurrentMarker(s, re) {
+  const curV = s?.codeEditV ?? 0;
+  return (s?.commands ?? []).some((c) => {
+    if (!markerCommandHit(re, c)) return false;
+    if (typeof c !== "object" || c.editV === undefined) return curV === 0;
+    return c.editV === curV;
+  });
+}
+
 function hasSkipMarker(s) {
-  return (s.commands ?? []).some((c) => markerCommandHit(VERIFY_SKIP_RE, c));
+  return hasCurrentMarker(s, VERIFY_SKIP_RE);
+}
+
+// 代码已有改动时，出口是否仍缺验证结论。显式 skip 是当前版本的合法豁免；
+// 已知当前失败、完全未跑、遮蔽命令和旧版本记录都需要出口提醒；仅 exit 未知的
+// 当前版本记录沿用既有 hasRanVerify 降级，不因宿主契约缺退出码反复打扰。
+function verificationDue(s) {
+  if ((s?.codeEditV ?? 0) <= 0 || hasVerified(s) || hasSkipMarker(s)) return false;
+  return !!verifyFailureOf(s) || !hasRanVerify(s);
 }
 
 // ── diff→test 关联断言（2026-09-25 多模型审查采纳项 + 两轮层 3 审查修复）──
@@ -672,10 +720,31 @@ async function persistLineSafe(line) {
   }
 }
 
+// 用更新的人工/单模型裁决取代旧自动审查：缓存与在途指针一起失效，并递增世代，
+// 让迟到的后台 PASS/FAIL 在结算前被丢弃，不能清除新的 pending 阻断。
+function invalidateReviewWork(s) {
+  s.reviewGen = (s.reviewGen ?? 0) + 1;
+  s.reviewInFlight = null;
+  s.reviewCache = null;
+}
+
 // 连续审查失败（不可解析/执行异常）达到上限后的收口：不再静默放行。
 // 置 reviewPending 让 before 钩子阻断交付，直到用户显式 review-accepted 或人工补审；
 // dualReviewed 仍置位，避免同一素材继续自动重烧。
 async function requireUnreviewedAcceptance(s, fb, bv, why = "审查连续失败，未能获得可解析裁决") {
+  // 单模型不可路由等分支会由 FAIL pending 转为 unreviewed pending。覆盖前先持久化旧的
+  // 具体必修项，避免通用“未审”文案抹掉真正需要跟进的 X/Y 残余。
+  const previousFix = s.reviewPending?.kind !== "unreviewed"
+    ? String(s.reviewPending?.fixSection ?? "").trim()
+    : "";
+  if (previousFix) {
+    const persisted = await persistResidualSafe(previousFix);
+    recordDegradation(
+      s,
+      `未审收口覆盖前轮 FAIL，原必须修复项已保留${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`,
+      previousFix,
+    );
+  }
   const fixSection =
     `${why}；本次改动未经审查。\n` +
     "请人工复核本次 diff，或执行 echo \"review-accepted: <原因>\" 显式接受未审风险后重试交付。";
@@ -715,7 +784,14 @@ function reviewFeedback(TAG_, output, text) {
   else console.error(TAG_, text.replace(/^\n/, "").slice(0, 300));
 }
 
-async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV) {
+function reviewStale(s, expectedGen) {
+  if (expectedGen === null || expectedGen === undefined || (s.reviewGen ?? 0) === expectedGen) return false;
+  console.error(TAG, "过期审查结算作废（await 期间世代已变化）");
+  return true;
+}
+
+async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV, expectedGen = null) {
+  if (reviewStale(s, expectedGen)) return;
   const v = parseReviewVerdict(verdict);
   const fb = (t) => reviewFeedback(TAG, output, t);
   const bv = typeof bindCodeEditV === "number" ? bindCodeEditV : (s.codeEditV ?? 0);
@@ -728,7 +804,8 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
     // 随放行丢失前先沉淀（轮次上限放行路径同构，只是触发者不同）
     if (s.reviewRounds > 0 && s.reviewPending?.fixSection) {
       const persisted = await persistResidualSafe(s.reviewPending.fixSection);
-      recordDegradation(s, `审查第 ${s.reviewRounds + 1} 轮上游失败，前轮残余未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, s.reviewPending.fixSection);
+      if (reviewStale(s, expectedGen)) return;
+      recordDegradation(s, `审查第 ${s.reviewRounds + 1} 轮结论不可判或失败，前轮残余未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, s.reviewPending.fixSection);
     }
     s.reviewPending = null; // 无条件清（空 fixSection 防御性清理，防 before 钩子按旧裁决误拦）
     s.dualReviewed = true;
@@ -739,9 +816,16 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
     s.reviewFailedCount = (s.reviewFailedCount ?? 0) + 1;
     s.reviewLastOutcome = "fail"; // 终审必修①：终态显式标记（reviewEntryDue 消费），与 failedAt 同点写
     const blocked = s.reviewFailedCount >= MAX_REVIEW_FAILURES;
-    if (blocked) await requireUnreviewedAcceptance(s, fb, bv);
-    recordDegradation(s, "审查上游失败（未获可解析裁决）", (v.verdictLine || "裁决不可解析").slice(0, 120));
-    if (!blocked) fb(`\n${TAG} ⚠️ 审查结果无法解析（上游失败），本次按未审查交付，请人工留意。`);
+    if (blocked && !reviewStale(s, expectedGen)) await requireUnreviewedAcceptance(s, fb, bv);
+    if (reviewStale(s, expectedGen)) return;
+    // 不可判的具体成因分开记账：连续不可判达上限后人工须看到是「模型没下结论」还是「输出了半截」
+    const why = v.undecided
+      ? "裁决段未作出明确结论（既无「通过」也无「不通过」）"
+      : v.missingFixSection
+        ? "审查输出缺少「必须修复项」段（无法确认无残余）"
+        : "审查上游失败（未获可解析裁决）";
+    recordDegradation(s, `审查结论不可判：${why}`, (v.verdictLine || "裁决不可解析").slice(0, 120));
+    if (!blocked) fb(`\n${TAG} ⚠️ 审查结论不可判（${why}），本次按未审查交付，请人工留意。`);
   } else if (v.fail) {
     s.reviewRounds += 1;
     if (s.reviewRounds >= MAX_REVIEW_ROUNDS) {
@@ -753,6 +837,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
       s.reviewPending = null;
       // ⑤ 残余项沉淀进项目记忆 Open Questions（fail-open，关闭即忘 → 持久可见）
       const persisted = await persistResidualSafe(v.fixSection);
+      if (reviewStale(s, expectedGen)) return;
       recordDegradation(s, `审查 ${s.reviewRounds} 轮未过按上限放行${persisted ? "（残余项已沉淀项目记忆 Open Questions）" : "（残余项沉淀失败，人工须记录）"}`, v.fixSection);
       // F 修复：轮次上限放行也是「有未闭环残余的放行」——记失败版本，新编辑后可再试；
       // 连续 MAX_REVIEW_FAILURES 次 → 达上限放行 + unreviewed 留痕持久可见
@@ -763,6 +848,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
       if (s.reviewFailedCount >= MAX_REVIEW_FAILURES) {
         const marker = unreviewedMarkerLine();
         const marked = await persistLineSafe(marker);
+        if (reviewStale(s, expectedGen)) return;
         recordDegradation(s, "审查重试连续失败，已达上限放行（残余项留痕）", `${reviewFailPrefix(s)}unreviewed 留痕${marked ? "已沉淀项目记忆 Open Questions" : "沉淀失败（人工须记录）"}`);
         if (!marked) fb(`\n${TAG} 📌 ${marker}`);
       }
@@ -785,6 +871,9 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
     s.dualReviewed = true;
     s.dualReviewedAtCodeEditV = bv; // C1 修复：通过裁决绑定审查启动时版本，审查期间新编辑后重审
     s.reviewPending = null;
+    // 轮次按「连续失败链」计数：通过即闭环，后续交付重新从第 1 轮起算——
+    // 不重置会让「历史上失败过 1 轮 + 本轮失败」直接撞 MAX_REVIEW_ROUNDS 上限放行。
+    s.reviewRounds = 0;
     // F 修复：重审通过 → 失败计数清零（闭环完成，后续复杂交付重新起算）
     s.reviewFailedAtCodeEditV = 0;
     s.reviewFailedAtRound = 0;
@@ -796,13 +885,15 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
   }
 }
 
-async function settleReviewError(s, e, output, bindCodeEditV) {
+async function settleReviewError(s, e, output, bindCodeEditV, expectedGen = null) {
+  if (reviewStale(s, expectedGen)) return;
   const fb = (t) => reviewFeedback(TAG, output, t);
   const bv = typeof bindCodeEditV === "number" ? bindCodeEditV : (s.codeEditV ?? 0);
   console.error(TAG, "auto dual review failed:", e?.message ?? e);
   // ⑧：runDualReview 抛错且前轮有未确认修复的残余项 → 不能随 throw 丢失
   if (s.reviewPending?.fixSection) {
     const persisted = await persistResidualSafe(s.reviewPending.fixSection);
+    if (reviewStale(s, expectedGen)) return;
     recordDegradation(s, `审查执行异常，前轮残余必须修复项未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, s.reviewPending.fixSection);
     s.reviewPending = null; // 已沉淀持久层，会话内状态清掉防二次入账
   } else {
@@ -820,7 +911,8 @@ async function settleReviewError(s, e, output, bindCodeEditV) {
   s.reviewLastOutcome = "fail"; // 终审必修①：执行异常终态与 inconclusive 同口径（两字段同点原子共写）
   if (s.reviewFailedCount >= MAX_REVIEW_FAILURES) {
     // 连续执行异常同样停止静默放行：阻断到显式接受或人工补审。
-    await requireUnreviewedAcceptance(s, fb, bv);
+    if (!reviewStale(s, expectedGen)) await requireUnreviewedAcceptance(s, fb, bv);
+    if (reviewStale(s, expectedGen)) return;
   }
 }
 
@@ -882,7 +974,7 @@ const MAX_REVIEW_FAILURES = 2; // inconclusive/执行异常连续失败上限：
 const REVIEW_ACCEPT_RE = /(?:^|[;|&])\s*echo\b[^\n]*review-accepted\s*:/i;
 
 function hasAcceptMarker(s) {
-  return (s.commands ?? []).some((c) => markerCommandHit(REVIEW_ACCEPT_RE, c));
+  return hasCurrentMarker(s, REVIEW_ACCEPT_RE);
 }
 
 // F 修复（2026-09-26 层 3 fail-open 永久免审闭环缺口）：
@@ -1036,6 +1128,8 @@ function driftCheckDue(s) {
 
 // 从裁决文本解析结论。fail = 裁决「不通过」或「必须修复项」段非空；
 // inconclusive = 文本里没有「## 裁决」段（上游失败/一路阵亡等），不阻断（fail-open）。
+// 2026-12-11 查漏补缺：裁决段存在却既无「通过」也无「不通过」（且非选项回显）＝模型没给出
+// 结论；或缺「## 必须修复项」段＝无法确认无残余——两者都不得静默判 PASS 并写通过缓存。
 function parseReviewVerdict(text) {
   const t = String(text ?? "");
   // 段落提取：以「## 」标题定位，截到下一个「## 」或 <details> 为止（正则刻意不含换行转义）
@@ -1047,19 +1141,42 @@ function parseReviewVerdict(text) {
     return (end < 0 ? rest : rest.slice(0, end)).trim();
   };
   const verdictSection = sectionAfter("## 裁决");
-  const fixSection = sectionAfter("## 必须修复项") ?? "";
+  const fixSectionRaw = sectionAfter("## 必须修复项");
+  const fixSection = fixSectionRaw ?? "";
   // 「必须修复项」段剥掉「无/none」与列表符号后仍有实质内容 → 有必须修复项；
   // 先剥行首列表符号再剥「无/none」——「- 无」这类列表形态的空段不得误判为有修复项。
   const stripped = fixSection
     .replace(/^[-*•\s]+/, "")
+    // 「无（本次无必修）」这类带括号说明的空段：括号内容属理由，不构成修复项
+    .replace(/^(无|none)\s*[（(][^）)]*[）)]?/i, "")
     .replace(/^(无|none)[.。]?/i, "")
     .replace(/[-*•\s]+/g, "");
   const mustFixEmpty = stripped.length === 0;
-  // 模型把选项原样回显（含「三选一」提示）时裁决段不可信，只按「必须修复项」段判定
-  const echoOptions = /三选一/.test(verdictSection ?? "");
+  // 只剥离真正同时含正/反选项的模板行；明确「不通过（三选一）」仍是有效否决。
+  // 多行回显在剥离标题后若仍同时含正/反选项，同样按未裁决；只信首个非空行。
+  const failRe = /(?:不|未|无法|不能|不予|不可)通过|未获通过|通过(?:条件)?(?:不成立|不满足|未满足)|驳回|否决/;
+  const passRe = /^(?:(?:结论|判定|结果)\s*[:：]\s*)?(?:有条件\s*)?通过(?:\s|[。.;；，,（(]|$)/;
+  const rawLines = (verdictSection ?? "").split(/\r?\n/);
+  const echoOptions = rawLines.some((line) => /三选一/.test(line));
+  const failGlobalRe = new RegExp(failRe.source, "g");
+  const hasPassChoice = (line) => /通过/.test(line.replace(failGlobalRe, ""));
+  const residualLines = rawLines.filter((line) => {
+    if (/^\s*三选一\s*[:：]?\s*$/.test(line)) return false;
+    return !(/三选一/.test(line) && failRe.test(line) && hasPassChoice(line));
+  });
+  const firstLine = residualLines.map((x) => x.trim()).find(Boolean) ?? "";
+  const echoOnly = echoOptions && residualLines.some((line) => failRe.test(line)) && residualLines.some(hasPassChoice);
+  const saysFail = !echoOnly && failRe.test(firstLine);
+  const saysPass = !echoOnly && !saysFail && passRe.test(firstLine);
+  // 裁决段存在但未给出明确通过/失败（包括纯模板回显）＝不可判，绝不能默认 PASS。
+  const undecided = verdictSection !== null && !saysPass && !saysFail;
+  // 协议固定段序要求「必须修复项」段；缺段无法区分「无残余」与「模型省略」→ 按不可判处理
+  const missingFixSection = fixSectionRaw === null;
   return {
-    fail: (!echoOptions && /不通过/.test(verdictSection ?? "")) || !mustFixEmpty,
-    inconclusive: verdictSection === null,
+    fail: saysFail || !mustFixEmpty,
+    inconclusive: mustFixEmpty && (verdictSection === null || undecided || (!saysFail && missingFixSection)),
+    undecided,
+    missingFixSection,
     verdictLine: (verdictSection ?? "").slice(0, 100),
     fixSection: fixSection.slice(0, 600),
   };
@@ -1096,7 +1213,7 @@ function shouldRestartAfterConsume(s, inflightKey, subjectKey, r) {
   }
 }
 
-// 必修②（2026-10-16 二轮审查裁决）：在途审查硬死线看门狗——bgPromise 理论上可能永不结算
+// 必修②（2026-10-16 二轮审查裁决）：在途审查硬死线看门狗——reviewPromise 理论上可能永不结算
 // （上游挂死超出内部超时/settle 自身异常路径外的空隙），指针永久非空会让后续所有交付动作
 // 780s 等待超时后跳过 → 审查全量停摆且无自愈。超硬死线：强制清指针 + 递增 gen（晚到结算
 // 被世代校验作废）+ 账本留痕，恢复重启资格（代价是病理场景下有界双烧，优于永久停摆）。
@@ -1120,6 +1237,37 @@ function reapStaleInflight(s) {
     return true;
   } catch {
     return false;
+  }
+}
+
+// 同一审查的 before/after/启动入口共享一个 780s 绝对截止，不各自重算一段完整等待。
+const REVIEW_WAIT_MS = 780000;
+function reviewWaitRemainingMs(ref, now = Date.now()) {
+  const started = Number(ref?.startedAt);
+  const explicit = Number(ref?.deadlineAt);
+  const fallback = Number.isFinite(started) && started > 0 ? started + REVIEW_WAIT_MS : now;
+  const deadline = Number.isFinite(explicit) && explicit > 0 ? explicit : fallback;
+  return Math.max(0, Math.min(REVIEW_WAIT_MS, deadline - now));
+}
+
+// 永不 reject：结果对象同时覆盖正常裁决、执行异常与共享墙钟超时；到底层 promise 只等待一次。
+async function waitForReview(ref) {
+  const left = reviewWaitRemainingMs(ref);
+  let timer = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(ref?.promise).then(
+        (r) => ({ settled: true, result: r ?? null }),
+        (e) => ({ settled: true, result: { ok: false, e } }),
+      ),
+      new Promise((resolve) => {
+        // 不 unref：CLI/离线宿主若只剩这一个等待句柄，unref 会让进程以 unsettled await 退出，
+        // 把“超时未决”误变成进程提前结束；正常裁决会 clearTimeout，不增加常驻句柄。
+        timer = setTimeout(() => resolve({ settled: false, result: null }), left);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1660,6 +1808,35 @@ function manualReviewOutcome(output) {
 // [...s.edited] 以 s=undefined 求值 → "failed to load plugin"(s.edited) →
 // 钩子数组污染 → "plugin config hook failed"(N.config) → provider 全挂（模型选择器空）。
 // 绝不得恢复 export；测试经文件末尾 _export 命名空间访问。
+// 用 diff 段头的仓库相对路径判定覆盖，不能用 basename 包含匹配：同名 index.ts/util.ts
+// 出现在另一文件的 diff 中，不代表本文件已进入审查素材。
+function repoRelativePath(root, file) {
+  return path.relative(root, path.resolve(root, file)).replace(/\\/g, "/");
+}
+
+function diffSectionsOf(diffText) {
+  const out = new Map();
+  let current = null;
+  const flush = () => {
+    if (!current) return;
+    const text = current.lines.join("\n");
+    out.set(current.oldPath, text);
+    out.set(current.newPath, text);
+    current = null;
+  };
+  for (const line of String(diffText ?? "").split(/\r?\n/)) {
+    const m = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+    if (m) {
+      flush();
+      current = { oldPath: m[1], newPath: m[2], lines: [line] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  flush();
+  return out;
+}
+
 async function reviewSubject(root, s, editedList, userAsks = []) {
   const parts = [`本次会话编辑了以下文件：\n${editedList}`];
   // 层0 需求真源锚点（2026-10-13 需求覆盖专项 P1a）：先给用户原始请求、再给验收清单——
@@ -1698,6 +1875,16 @@ async function reviewSubject(root, s, editedList, userAsks = []) {
   if (s?.planReviewed) {
     parts.push("（注：本会话写码前已做过图纸审查（planReviewed），交付审查请重点核对实现与已审方案的一致性）");
   }
+  // 二轮复审带上前一轮必须修复项（2026-12-11 查漏补缺）：旧行为二轮素材与首轮同构，
+  // 审查者无从判断「上轮必修项是否真修好」，措辞/注释级应付可蒙混通过。
+  // kind=unreviewed 是「未审查即交付」的阻断标记而非上轮裁决，不注入。
+  const prevFix = String(s?.reviewPending?.fixSection ?? "").trim();
+  if ((s?.reviewRounds ?? 0) > 0 && prevFix && s.reviewPending?.kind !== "unreviewed") {
+    parts.push(
+      `上一轮审查的必须修复项（本轮请逐条核验是否已实质修复——已修复/未修复/部分修复 + 依据；` +
+        `仅措辞/注释级改动、未触及问题实质的按未修复处理）：\n${prevFix}`
+    );
+  }
   // pathspec 数量设上限：edited 可达 MAX_EDITED(500)，全列进命令行会超 Windows 32767 字符上限
   // 导致 git 进程启动失败（ENAMETOOLONG）。审查素材本就截断到 24000 字符，前 100 个代码文件的
   // diff 已足够覆盖视野，其余靠文件名清单可见。超出 100 个的情况 = 超大改动，单轮审查也看不完。
@@ -1723,11 +1910,11 @@ async function reviewSubject(root, s, editedList, userAsks = []) {
       // git diff HEAD -- <path...> 只输出给定路径的改动；路径不存在/已删除 git 静默跳过
       const { out } = await runCmd(
         "git",
-        ["diff", "HEAD", "--unified=3", "--no-color", "--", ...editedCodeFiles],
+        ["-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff", "HEAD", "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--unified=3", "--no-color", "--", ...editedCodeFiles],
         10_000,
         root,
       );
-      diffText = String(out ?? "");
+      diffText = String(out ?? "").replace(/\r\n/g, "\n");
     } catch { /* 非 git 环境：走降级 */ }
   }
   const diffIncluded = diffText.trim().length > 50;
@@ -1736,48 +1923,75 @@ async function reviewSubject(root, s, editedList, userAsks = []) {
     const clippedDiff = diffText.length > MAX_REVIEW_DIFF;
     parts.push(`对应 git diff${clippedDiff ? `（超 ${MAX_REVIEW_DIFF} 字符已截断——截断处之后的改动未入本素材，复核请本地 git diff HEAD -- <文件> 对照）` : ""}：\n${shownDiff}`);
   }
-  const unseen = editedCodeFiles.filter((f) => !diffText.includes(path.basename(f))).slice(0, 8);
-  const unseenShown = new Set();
-  const unseenTruncated = [];
+  const diffSections = diffSectionsOf(diffText);
+  const relByFile = new Map(editedCodeFiles.map((f) => [f, repoRelativePath(root, f)]));
+  const unseen = editedCodeFiles.filter((f) => !diffSections.has(relByFile.get(f))).slice(0, 8);
+  const unseenSections = new Map();
+  const unseenTruncated = new Set();
   for (const f of unseen) {
     try {
       const content = fs.readFileSync(f, "utf8");
       if (content.trim()) {
-        parts.push(`### ${f}（完整内容——未出现在 diff 中，新文件）\n${content.slice(0, 4000)}`);
-        unseenShown.add(f);
-        if (content.length > 4000) unseenTruncated.push(f);
+        const section = `### ${f}（完整内容——未出现在 diff 中，新文件）\n${content.slice(0, 4000)}`;
+        parts.push(section);
+        unseenSections.set(f, section);
+        if (content.length > 4000) unseenTruncated.add(f);
       }
     } catch { /* 文件已移走则跳过 */ }
-  }
-  // 盲区清单（dr-2026-11-23.1 多模型视角互补，图纸必修②配套）：改动未（完整）入素材的
-  // 文件显式列出——审查者对缺席文件的相关结论只能标「不可判定」，不得因素材缺席推定覆盖。
-  // 插在 parts[1]（文件清单之后、需求锚点/diff 之前）：24K 总截断砍尾部，清单在头部必存活。
-  // 无盲区时不插入任何内容（默认输出与旧版逐字节一致）。
-  const blind = [];
-  for (const f of editedCodeFiles) {
-    if (unseenShown.has(f)) {
-      if (unseenTruncated.includes(f)) blind.push(`${f}（新文件全文超 4000 字符已截断）`);
-      continue;
-    }
-    if (!shownDiff.includes(path.basename(f))) blind.push(`${f}（未入 diff 素材：截断处之后或非 git 环境）`);
-  }
-  for (const f of allCodeFiles.slice(100, 130)) blind.push(`${f}（超出 100 文件 diff 上限）`);
-  if (blind.length > 0) {
-    const clipLine = (x) => (Array.from(x).length > 160 ? Array.from(x).slice(0, 160).join("") + "…" : x);
-    const shown = blind.slice(0, 30).map((x) => `- ${clipLine(x)}`);
-    const more = blind.length > 30 ? `\n（另有 ${blind.length - 30} 个未入素材文件未列出）` : "";
-    parts.splice(1, 0, `以下代码文件的改动未（完整）进入审查素材（盲区清单——相关结论请标「不可判定」，不得因素材缺席推定覆盖）：\n${shown.join("\n")}${more}`);
   }
   if (!diffIncluded && unseen.length === 0) {
     parts.push(`会话内执行过的命令（已脱敏）：\n${s.commands.slice(-30).map(cmdText).join("\n") || "（无）"}`);
   }
-  // 与 dual-review AGG_SUBJECT_LIMIT 保持一致（24K）：此处只做总预算兜底，不再二次砍到 8K。
-  // 超预算时留显式标注（标记计入 24K，避免 dual-review 再截一次把标记砍掉）。
-  const text = parts.join("\n\n");
+
+  // 先形成正文，再按**最终正文中真实存活的完整段**计算盲区。diff 头或新文件标题出现
+  // 不等于内容已覆盖：20K diff 截断和 24K 总截断都可能只留下半段。
+  const rawText = parts.join("\n\n");
   const MAX_REVIEW_SUBJECT = 24000;
-  if (text.length <= MAX_REVIEW_SUBJECT) return text;
-  const marker = `\n（截断：审查素材超 ${MAX_REVIEW_SUBJECT} 字符）`;
-  return text.slice(0, MAX_REVIEW_SUBJECT - marker.length) + marker;
+  const MAX_BLIND_SECTION = 3000;
+  const bodyLimit = MAX_REVIEW_SUBJECT - MAX_BLIND_SECTION;
+  const clipBody = (text, limit) => {
+    if (text.length <= limit) return text;
+    const marker = limit === MAX_REVIEW_SUBJECT
+      ? `\n（截断：审查素材超 ${MAX_REVIEW_SUBJECT} 字符）`
+      : `\n（截断：审查素材正文超 ${limit} 字符；未完整入素材的文件见盲区清单）`;
+    return text.slice(0, limit - marker.length) + marker;
+  };
+  const body = clipBody(rawText, bodyLimit);
+  const blind = [];
+  for (const f of editedCodeFiles) {
+    const diffSection = diffSections.get(relByFile.get(f));
+    if (diffSection) {
+      if (!body.includes(diffSection)) blind.push(`${f}（diff 未完整入素材：20K/24K 截断）`);
+      continue;
+    }
+    const newSection = unseenSections.get(f);
+    if (newSection && !body.includes(newSection)) {
+      blind.push(`${f}（新文件段未完整进入 24K 总素材）`);
+    } else if (newSection && unseenTruncated.has(f)) {
+      blind.push(`${f}（新文件全文超 4000 字符已截断）`);
+    } else if (!newSection) {
+      blind.push(`${f}（未入 diff/新文件素材：截断处之后、空文件或非 git 环境）`);
+    }
+  }
+  // 100 个 pathspec 之外的文件全部明确记账；不能再 slice(100,130) 让 130+ 文件消失。
+  for (const f of allCodeFiles.slice(100)) blind.push(`${f}（超出 100 文件 diff 上限）`);
+
+  if (blind.length === 0) return clipBody(rawText, MAX_REVIEW_SUBJECT);
+  const clipLine = (x) => (Array.from(x).length > 160 ? Array.from(x).slice(0, 160).join("") + "…" : x);
+  const header = "以下代码文件的改动未（完整）进入审查素材（盲区清单——相关结论请标「不可判定」，不得因素材缺席推定覆盖）：";
+  const lines = [];
+  let used = header.length;
+  for (const f of blind) {
+    const line = `- ${clipLine(f)}`;
+    if (used + line.length + 1 > MAX_BLIND_SECTION - 180) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  const hiddenCount = blind.length - lines.length;
+  const more = hiddenCount > 0 ? `\n（另有 ${hiddenCount} 个未完整入素材文件未列出）` : "";
+  const blindText = `${header}\n${lines.join("\n")}${more}`;
+  // 盲区固定预留 3K，插入头部后总长仍 ≤24K；不会因插入盲区再次把尾部文件挤出去。
+  return `${parts[0]}\n\n${blindText}${body.slice(parts[0].length)}`;
 }
 
 // ── 回合出口门禁（2026-10-03 收口审计专项）────────────────────
@@ -1849,14 +2063,14 @@ function extractUserAsks(list) {
   for (const m of arr) {
     if (String(m?.info?.role ?? "") !== "user") continue;
     const mid = String(m?.info?.id ?? m?.info?.messageID ?? m?.messageID ?? "");
-    if (mid.startsWith("msg_quality_gate_")) continue; // 插件注入（结构标记，非文本猜测）
+    if (mid.startsWith("msg_quality_gate_") || mid.startsWith("msg_maintenance_heartbeat_")) continue; // 插件注入（结构标记，非文本猜测）
     const parts = Array.isArray(m?.parts) ? m.parts : [];
     const text = parts
       .filter((p) => p?.type === "text" && typeof p.text === "string")
       .map((p) => p.text)
       .join(" ");
     const t = String(text).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ").replace(/\s+/g, " ").trim();
-    if (!t || t.startsWith("[quality-gate ")) continue;
+    if (!t || t.startsWith("[quality-gate ") || t.startsWith("[maintenance-heartbeat]")) continue;
     // 去重必须基于完整归一化原话；先展示截断再去重会把仅尾部不同的修订请求合并。
     if (seen.has(t)) continue;
     seen.add(t);
@@ -1973,11 +2187,13 @@ function exitNudgeFingerprint(todos, children) {
 // 是「小任务随手做完但漏一项」的最大入口。独立 cap（noListNudged，1 次/会话），
 // 不占 hasOwn/kids 的指纹/封顶矩阵（互不烧额度）；豁免链（no-work/child/aborted/askingUser）
 // 照常生效——顺序上置于 cap/cooldown 之后、与 child-unsettled 同级的末端分派。
-function exitGateVerdict(s, { now, hasWork, isChild, aborted, errored, askingUser, undone, children, fingerprint, noList }) {
+function exitGateVerdict(s, { now, hasWork, isChild, aborted, errored, askingUser, undone, children, fingerprint, noList, verificationNeeded }) {
   const hasOwn = !!undone && undone.length > 0;
   const hasKids = Array.isArray(children) && children.length > 0;
+  // 验证提醒按 codeEditV 独立一次，不占 todo/子任务共享额度；新代码版本重新获得一次。
+  const needsVerification = !!verificationNeeded && s.verifyNudgeV !== (s.codeEditV ?? 0);
   const p2 = !!noList && !s.noListNudged && !hasOwn && !hasKids;
-  if (!hasOwn && !hasKids && !p2) return { act: false, reason: "all-settled" };
+  if (!hasOwn && !hasKids && !p2 && !needsVerification) return { act: false, reason: "all-settled" };
   if (hasOwn || hasKids) {
     if (s.exitNudgeFp !== fingerprint) {
       s.exitNudges = 0;
@@ -1994,7 +2210,11 @@ function exitGateVerdict(s, { now, hasWork, isChild, aborted, errored, askingUse
   if (isChild) return { act: false, reason: "child-session" };
   if (aborted) return { act: false, reason: "user-aborted" };
   if (askingUser) return { act: false, reason: "awaiting-user" };
-  if (!hasOwn) return hasKids ? { act: true, reason: "child-unsettled" } : { act: true, reason: "no-checklist" };
+  if (!hasOwn) {
+    if (hasKids) return { act: true, reason: "child-unsettled" };
+    if (needsVerification) return { act: true, reason: "verification-missing" };
+    return { act: true, reason: "no-checklist" };
+  }
   return { act: true, reason: errored ? "auto-resume-error" : "todos-pending" };
 }
 
@@ -2011,6 +2231,15 @@ function exitNudgeText(undone, n, reason, total, children, now = Date.now(), ask
     const cp = Array.from(String(a)); // 码点安全截断：UTF-16 slice 会把代理对（emoji）切碎
     return `  - ${cp.length > 160 ? cp.slice(0, 160).join("") + "…" : cp.join("")}`;
   });
+  if (reason === "verification-missing") {
+    return (
+      `[quality-gate 层2出口] 本会话有代码改动，但当前代码版本尚无已通过的验证，且没有当前版本的 verify-skipped 登记。\n` +
+      `不建 todo 或把 todo 全部 cancelled 都不豁免验证。请补立/更新验收清单，并补跑末次代码编辑后的测试/构建/静态检查，取得真实 exit 0；` +
+      `若已有失败或遮蔽命令（如 || true），先修复或去掉遮蔽后重跑。确无法验证时，在当前代码版本重新执行 ` +
+      `echo "verify-skipped: <原因>" 显式登记，并在交付说明引用原因。\n` +
+      `（本提醒每个代码版本仅一次；这是出口续跑提醒，不替代既有 todowrite 硬门禁。）`
+    );
+  }
   if (reason === "no-checklist") {
     return (
       `[quality-gate 层0兜底] 本回合有文件改动/委派执行痕迹，但从未建立验收清单——遗漏最常见的入口就是「没立清单直接干」。\n` +
@@ -2084,7 +2313,10 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
       // 层0 兜底触发条件（P2，2026-10-13）：从未立清单（own 为空）+ 有文件改动/委派痕迹
       // + 未注入过。纯调研/问答会话（只跑命令未改文件、未委派）不触发——低风险口径改完即交付。
       const noList = own.length === 0 && ((s.edited?.size ?? 0) > 0 || (s.delegated?.length ?? 0) > 0) && !s.noListNudged;
-      if (!undone && kids.length === 0 && !noList) return; // 自身落定且无未上报子聚合项（含无清单且从未被登记）
+      // 不建清单/全 cancelled 也不能绕过层2：验证缺口按 codeEditV 独立提醒一次。
+      const verificationNeeded = verificationDue(s);
+      const verificationPending = verificationNeeded && s.verifyNudgeV !== (s.codeEditV ?? 0);
+      if (!undone && kids.length === 0 && !noList && !verificationPending) return; // 自身落定且当前版本无需补验
       const hasWork = (s.edited?.size ?? 0) > 0 || (s.commands?.length ?? 0) > 0 || (s.delegated?.length ?? 0) > 0;
       // 本地预检早退（按建议优化②）：已知父会话（parentIDCache === ""，首次检查时定案缓存）
       // 的判定矩阵前段（cap/冷却/no-work；all-settled 已在上方早退）纯本地可定案——命中即
@@ -2092,7 +2324,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
       // awaiting-user）在矩阵中均位于这些检查之后，不会改变本地结论；子会话（cache 非空）
       // 与未知会话照走完整路径（aborted 判定必须取远端）。
       if (s.parentIDCache === "") {
-        const vLocal = exitGateVerdict(s, { now: Date.now(), hasWork, isChild: false, aborted: false, errored: false, askingUser: false, undone, children: kids, fingerprint: exitNudgeFingerprint(own, kids), noList });
+        const vLocal = exitGateVerdict(s, { now: Date.now(), hasWork, isChild: false, aborted: false, errored: false, askingUser: false, undone, children: kids, fingerprint: exitNudgeFingerprint(own, kids), noList, verificationNeeded: verificationPending });
         if (!vLocal.act) {
           if (vLocal.reason === "nudge-cap") recordExitCap(s, undone, kids);
           return;
@@ -2103,7 +2335,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
       let askingUser = false;
       let asks = [];
       try {
-        const res = await client.session.messages({ path: { id: sid } });
+        const res = await withSessionTimeout(client.session.messages({ path: { id: sid } }), 5000, "session.messages");
         const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
         const lastAssistant = list.slice().reverse().find((m) => m?.info?.role === "assistant");
         if (!lastAssistant) return; // 无 assistant 回复可依据：不注入
@@ -2125,7 +2357,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
       let isChild = false;
       let parentID = "";
       try {
-        const sg = await client.session.get({ path: { id: sid } });
+        const sg = await withSessionTimeout(client.session.get({ path: { id: sid } }), 5000, "session.get");
         parentID = String(sg?.data?.parentID ?? "");
         isChild = !!parentID;
         s.parentIDCache = parentID; // 定案缓存：parentID 会话生命周期内不变，供本地预检早退
@@ -2149,7 +2381,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
       }
       // 本地预检以实际输入即可定案的路径不变（isChild 已在上方提前返回，此处恒 false 为纵深防御）
       const fingerprint = exitNudgeFingerprint(own, kids);
-      const v = exitGateVerdict(s, { now: Date.now(), hasWork, isChild: false, aborted, errored, askingUser, undone, children: kids, fingerprint, noList });
+      const v = exitGateVerdict(s, { now: Date.now(), hasWork, isChild: false, aborted, errored, askingUser, undone, children: kids, fingerprint, noList, verificationNeeded: verificationPending });
       if (!v.act) {
         if (v.reason === "nudge-cap") recordExitCap(s, undone, kids);
         return;
@@ -2160,9 +2392,9 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
       // 不受此早退影响。
       const pendingNow = pendingChildrenOf(s);
       const kidsSend = kids.filter((k) => pendingNow.some((n) => n.id === k.id));
-      if (!undone && kidsSend.length === 0 && v.reason !== "no-checklist") return;
+      if (!undone && kidsSend.length === 0 && v.reason !== "no-checklist" && v.reason !== "verification-missing") return;
       const promptText = exitNudgeText(undone, (s.exitNudges ?? 0) + 1, v.reason, own.length, kidsSend, Date.now(), asks);
-      // 发送成功才计数：失败不烧上限额度（审查 r1#8）
+      // 发送成功才记账：失败不烧上限额度/版本提醒（审查 r1#8）
       await client.session.promptAsync({
         path: { id: sid },
         body: {
@@ -2170,8 +2402,14 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
           messageID: `msg_quality_gate_exit_${sid}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         },
       });
-      s.exitNudges = (s.exitNudges ?? 0) + 1;
-      s.exitNudgeAt = Date.now();
+      if (v.reason === "verification-missing") {
+        s.verifyNudgeV = s.codeEditV ?? 0;
+        s.verifyNudgeAt = Date.now();
+        if (noList) s.noListNudged = true; // 验证文案已要求补清单，避免同一 idle 再发第二条
+      } else {
+        s.exitNudges = (s.exitNudges ?? 0) + 1;
+        s.exitNudgeAt = Date.now();
+      }
       if (v.reason === "no-checklist") s.noListNudged = true; // 层0 兜底独立 cap：1 次/会话，烧过不再来
       // v2：仅标记本次注入文本实际覆盖（前 5 条）的子聚合项 reported——审查修复：
       // 标记范围大于送达范围会让未列出的子项被静默抑制（指纹变化 → 后续事件补报）；
@@ -2180,7 +2418,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         const e = s.childUnsettled instanceof Map ? s.childUnsettled.get(k.id) : null;
         if (e) e.reported = true;
       }
-      console.error(`${TAG} 出口门禁注入(${v.reason}) session=${sid} nudge=${s.exitNudges}/${MAX_EXIT_NUDGES}`);
+      console.error(`${TAG} 出口门禁注入(${v.reason}) session=${sid} ${v.reason === "verification-missing" ? `codeEditV=${s.verifyNudgeV}` : `nudge=${s.exitNudges}/${MAX_EXIT_NUDGES}`}`);
     } catch (e) {
       console.error(TAG, "exit gate check failed:", e?.message ?? e); // fail-open
     }
@@ -2212,24 +2450,13 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         // ——审查若内部挂死，before 钩子不被一个永不结算的 promise 永久拦住；超时 fail-open 放行 + 账本留痕。
         // 必修②接入：等待前先收割超硬死线的在途（挂死指针不托住后续所有交付动作）
         if (complexEarly && (reapStaleInflight(s), s.reviewInFlight)) {
-          let settled = false;
-          try {
-            await Promise.race([
-              s.reviewInFlight.promise.then(() => { settled = true; }),
-              new Promise((res) => {
-                const t = setTimeout(res, 780000);
-                if (typeof t?.unref === "function") t.unref();
-              }),
-            ]);
-          } catch { settled = true; }
-          // 查漏补缺二轮（2026-10-16）：超时**不清指针**，与交付节点同口径——清了指针，
-          // 同一 todowrite 的 after 钩子会看不到在途而启动新一轮，旧审查仍在跑 → 双烧
-          // （gen 校验只能作废旧结算，作废不了已付出的执行）。指针保留后 after 的
-          // inflightSkip 继续防双烧；晚到的裁决照常结算（gen 未变）不丢失。
+          const ref = s.reviewInFlight;
+          const { settled } = await waitForReview(ref);
+          // 超时不清指针：after 若仍在消费同一审查，不得再启动一轮造成双烧。
           if (settled) {
-            s.reviewInFlight = null;
+            if (s.reviewInFlight === ref) s.reviewInFlight = null;
           } else {
-            recordDegradation(s, "层 3 在途审查等待超时（before 780s），按未审查交付放行", "指针保留防双烧：下次交付动作继续等待在途裁决落地；建议人工核对 diff");
+            recordDegradation(s, "层 3 在途审查等待达到共享截止（before）", "本轮按未审处理；保留指针防双烧，建议人工核对 diff");
           }
         }
         if (complexEarly && s.reviewPending && !hasAcceptMarker(s) && reviewPendingBlocks(s)) {
@@ -2340,11 +2567,15 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             if (outcome === "fail" && (s.codeEditV ?? 0) > 0) {
               s.dualReviewed = false;
               s.dualReviewedAtCodeEditV = -1;
+              // 人工 FAIL 是对同一 diff 的更新裁决：旧自动 PASS 与在途审查必须同时撤销，
+              // 否则下一次交付只回显旧 PASS，或迟到的后台结算清除新的失败状态。
+              invalidateReviewWork(s);
             }
             recordDegradation(s, `手动 dual_review 未计入补审（${outcome}）`, "reviewPending/失败计数保持原状，交付门禁继续生效");
             return;
           }
           if ((s.codeEditV ?? 0) > 0) {
+            invalidateReviewWork(s); // 人工 PASS 同样取代旧在途审查，防迟到 FAIL 反向覆盖
             s.dualReviewed = true;
             s.dualReviewedAtCodeEditV = s.codeEditV;
             s.reviewPending = null;
@@ -2463,25 +2694,33 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
               // 层0 需求真源（P1a，2026-10-13）：审查素材并入用户原始请求。拉取失败 fail-open 退回纯清单锚点。
               // 2026-10-16 补 5s 超时（原无界 HTTP 阻塞可挂在交付节点，kimi-k3 审查 catch）。
               let userAsks = [];
-              const agentHintSingle = String(input?.agent ?? "").toLowerCase() === "single";
-              let singleInfo = { isSingle: agentHintSingle, pin: "", providerID: "", routable: false, blocked: false };
+              // 会话执行模型（原「作者模型」口径，2026-12-11 终审）：只认运行时最近一条
+              // user/assistant 消息的 modelID（与 dual-review.sessionModelOf 同一函数），
+              // 取不到留空 → 审查标注不落、不回退配置；仅用于标注，不参与路由。
+              let mainModel = "";
+              const configPin = strictSinglePin();
+              const agentHintSingle = String(input?.agent ?? "").toLowerCase() === "single" || !!configPin;
+              let singleInfo = { isSingle: agentHintSingle, pin: configPin, providerID: configPin ? "openllamas" : "", routable: !!configPin, blocked: false };
+              const unknownSingle = () => {
+                // 会话类型不可判定时不能冒险把 diff 发至多模型；严格配置钉扎可继续同源审查，
+                // 其余按未审交付要求显式接受/人工复核。
+                singleInfo = { isSingle: true, pin: configPin, providerID: configPin ? "openllamas" : "", routable: !!configPin, blocked: !configPin, unknown: true };
+              };
               try {
                 if (client && typeof client.session?.messages === "function" && input?.sessionID) {
-                  const timer = new Promise((_, rej) => {
-                    const t = setTimeout(() => rej(new Error("session.messages timeout(5s)")), 5000);
-                    if (typeof t?.unref === "function") t.unref();
-                  });
-                  const res = await Promise.race([
+                  const res = await withSessionTimeout(
                     client.session.messages({ path: { id: String(input.sessionID) } }),
-                    timer,
-                  ]);
+                    5000,
+                    "session.messages",
+                  );
                   userAsks = extractUserAsks(res);
+                  mainModel = latestModelIdOf(res);
                   const info = singleSessionInfoOf(res);
-                  singleInfo = { ...info, isSingle: info.isSingle || agentHintSingle };
+                  singleInfo = { ...info, pin: info.pin || configPin, isSingle: info.isSingle || agentHintSingle };
                   if (singleInfo.isSingle && !singleInfo.pin && !singleInfo.providerID &&
                     typeof client.session?.get === "function") {
                     try {
-                      const sg = await client.session.get({ path: { id: String(input.sessionID) } });
+                      const sg = await withSessionTimeout(client.session.get({ path: { id: String(input.sessionID) } }), 5000, "session.get");
                       // 消息已判定 single：session.get 缺 agent 字段也按 single 解析，
                       // 否则其中的模型字段会丢（pin 空 → 被误判不可路由）。
                       const sgData = sg?.data ?? sg ?? {};
@@ -2494,29 +2733,33 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 } else if (client && typeof client.session?.get === "function" && input?.sessionID) {
                   // 消息接口不可用：用 session.get 的 agent/model 兜底判定 single，避免混模型。
                   try {
-                    const sg = await client.session.get({ path: { id: String(input.sessionID) } });
+                    const sg = await withSessionTimeout(client.session.get({ path: { id: String(input.sessionID) } }), 5000, "session.get");
                     // 与 dual-review 同口径：agent 提示已知 single 时，session.get 缺 agent
                     // 字段也强制按 single 解析，防模型字段丢失被误判不可路由。
                     const sgData = sg?.data ?? sg ?? {};
                     const info = singleSessionInfoOf([{ info: agentHintSingle ? { ...sgData, agent: "single" } : sgData }]);
-                    if (info.isSingle || agentHintSingle) singleInfo = { ...info, isSingle: true };
-                  } catch { /* 按普通会话处理（fail-open） */ }
+                    if (info.isSingle || agentHintSingle) singleInfo = { ...info, pin: info.pin || configPin, isSingle: true };
+                  } catch { unknownSingle(); }
                 }
               } catch {
                 /* fail-open：退回纯清单锚点；但 single 判定不能丢——消息接口失败时用
                    session.get 的 agent/model 兜底，避免把单模型会话误当普通会话混用其他模型。 */
                 try {
                   if (client && typeof client.session?.get === "function" && input?.sessionID) {
-                    const sg = await client.session.get({ path: { id: String(input.sessionID) } });
+                    const sg = await withSessionTimeout(client.session.get({ path: { id: String(input.sessionID) } }), 5000, "session.get");
                     const sgData = sg?.data ?? sg ?? {};
                     const info = singleSessionInfoOf([{ info: agentHintSingle ? { ...sgData, agent: "single" } : sgData }]);
-                    if (info.isSingle || agentHintSingle) singleInfo = { ...info, isSingle: true };
+                    if (info.isSingle || agentHintSingle) singleInfo = { ...info, pin: info.pin || configPin, isSingle: true };
                   }
-                } catch { /* 两者都不可得：按普通会话处理（fail-open） */ }
+                } catch { unknownSingle(); }
+              }
+              if (!client || !input?.sessionID ||
+                (typeof client.session?.messages !== "function" && typeof client.session?.get !== "function")) {
+                unknownSingle();
               }
               const subj = await reviewSubject(projectRoot, s, editedList, userAsks);
               subjectTookMs = Date.now() - subjectT0;
-              return { subject: subj, singleInfo };
+              return { subject: subj, singleInfo, mainModel };
             })();
           }
           // C 修复：完成过半的漂移自检（一次性）——对照验收清单自查方向，
@@ -2614,10 +2857,9 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
           // 宁可重烧一次审查也不冒陈旧裁决风险。
           // 2026-10-16：complex/dualReviewedFresh/reviewEntry 已上移并行预取段（与本处口径一致）；
           // 素材（messages→reviewSubject）已在前面随慢操作组并行预取，这里只取结果。
-          // 层 3 异步化（2026-10-16 交付延迟专项）：首启不再同步 await runDualReview
-          // （原实现让交付节点黑盒阻塞 2~4min、最坏 9.5min）——改为后台执行 + 即时放行
-          // 「审查进行中」；闭环由 before 钩子保证（下次交付动作先等在途裁决落地再校验）。
-          // 裁决结算逻辑抽出为模块级 settleReviewOutcome/settleReviewError 共用。
+          // 层 3 有界交付闭环（2026-12-11 终审简化）：审查执行后在当前完成节点等待并直接回显，
+          // 不再依赖「下一次交付动作」才能看到 PASS。等待使用 startedAt+780s 的共享绝对截止；
+          // 超时作废世代并要求人工复核/显式接受，晚到结果不得覆盖新状态。无 idle 投递状态机。
           if (reviewEntry && !s.reviewStarting) {
             // dual_review 必修项②（2026-10-16）：首启在 await subjectP 预取期间无「审查已启动」
             // 标记，同会话并发交付动作可复入本块双烧审查/互相覆盖指针——reviewStarting 互斥
@@ -2635,6 +2877,10 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             const singleInfo = prefetched && typeof prefetched === "object" && prefetched.singleInfo
               ? prefetched.singleInfo
               : { isSingle: false, pin: "", providerID: "", routable: false, blocked: false };
+            // 会话执行模型（2026-12-11 终审）：取不到为空串 → 不标注；single 路径把钉扎模型
+            // 同时作为 main_model 传入（全席即该模型，标注不缺席）。
+            const mainModel = prefetched && typeof prefetched === "object" ? String(prefetched.mainModel ?? "") : "";
+    const mainNormalized = normalizeModelPin(mainModel);
             // ⑦ 补口：git 失败降级为会话证据池——审查视野缩水必须可见
             if (subject.includes("会话内执行过的命令")) {
               recordDegradation(s, "审查素材降级（git diff 不可得）", "退化为会话证据池，审查视野受限——建议人工核对 diff");
@@ -2651,11 +2897,14 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             const subjectKey = createHash("sha1").update(`${reviewerFp}\n${subject}`).digest("hex");
             const singleUnroutable = !!singleInfo.isSingle && !singleInfo.pin;
             if (singleUnroutable) {
+              // 切换模型供应商后，旧模型在途审查对新状态已经无效；先作废世代与指针，
+              // 再写 unreviewed pending，防迟到 PASS 清掉阻断。
+              invalidateReviewWork(s);
               await requireUnreviewedAcceptance(
                 s,
                 (t) => appendToResult(output, t),
                 startAttemptV,
-                "单模型选定模型无法经 openllamas 网关路由",
+                singleInfo.unknown ? "会话模型隔离状态不可判定（本地 session API 不可用）" : "单模型选定模型无法经 openllamas 网关路由",
               );
             } else {
             // 单模型可路由或普通会话：照常消费/启动审查（下方保持原有缩进以减少 diff）。
@@ -2668,23 +2917,15 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             reapStaleInflight(s); // 必修②接入：消费前先收割超硬死线的在途
             if (s.reviewInFlight) {
               const ref = s.reviewInFlight;
-              let settled = false;
-              try {
-                await Promise.race([
-                  ref.promise.then(() => { settled = true; }),
-              new Promise((res) => {
-                const t = setTimeout(res, 780000);
-                if (typeof t?.unref === "function") t.unref();
-              }),
-            ]);
-              } catch { settled = true; }
+              const waited = await waitForReview(ref);
+              const settled = waited.settled;
               if (!settled) {
                 inflightSkip = true;
-                recordDegradation(s, "层 3 在途审查等待超时（交付节点 780s）", "本轮不重复启动防双烧；下次交付动作继续等待");
+                recordDegradation(s, "层 3 在途审查等待达到共享截止（交付节点）", "本轮不重复启动防双烧；审查尚未完成，需人工核对或显式接受");
               } else {
-                s.reviewInFlight = null;
+                if (s.reviewInFlight === ref) s.reviewInFlight = null;
                 inflightKey = ref.key;
-                inflightRes = await ref.promise.catch(() => null); // 永不 reject（双兜底），防御性 catch
+                inflightRes = waited.result;
                 const r = inflightRes;
                 if (ref.key === subjectKey && r?.ok) {
                   appendToResult(output, `\n${TAG} 层 3 双向审查（异步完成）\n${r.v}`);
@@ -2726,10 +2967,24 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 // startedV：捕获审查启动时 codeEditV，settle 的版本豁免绑定此值（G2 头注）。
                 const startedV = s.codeEditV ?? 0;
                 const gen = (s.reviewGen = (s.reviewGen ?? 0) + 1);
-                const bgPromise = (async () => {
+                const reviewPromise = (async () => {
                   let r;
                   try {
-                    r = { ok: true, v: await runner.runDualReview(subject, singleInfo.pin ? { single_model: singleInfo.pin } : null) };
+                    r = {
+                      ok: true,
+                      v: await runner.runDualReview(
+                        subject,
+                        singleInfo.pin
+                          // 只有运行时模型与钉扎模型一致时才标注「同模」；不一致/取不到不猜。
+                          ? {
+                            single_model: singleInfo.pin,
+                            ...(mainNormalized && mainNormalized === normalizeModelPin(singleInfo.pin)
+                              ? { main_model: singleInfo.pin }
+                              : {}),
+                          }
+                          : (mainModel ? { main_model: mainModel } : null),
+                      ),
+                    };
                   } catch (e2) {
                     r = { ok: false, e: e2 };
                   }
@@ -2742,19 +2997,55 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                   // 单线程 JS 下「校验→结算」间唯一让渡点是 settle 内 await（persist 系），与
                   // 收割/新轮的竞态写入只产生收敛态（新轮结算随后覆写），无双烧路径。
                   try {
-                    if (r.ok) await settleReviewOutcome(s, r.v, subjectKey, null, startedV);
-                    else await settleReviewError(s, r.e, null, startedV);
+                    if (r.ok) await settleReviewOutcome(s, r.v, subjectKey, null, startedV, gen);
+                    else await settleReviewError(s, r.e, null, startedV, gen);
                   } catch (e3) {
                     recordDegradation(s, "审查结算异常（降级账本仍已入账）", String(e3?.message ?? e3).slice(0, 120));
                   }
                   return r;
-                })().catch((e4) => ({ ok: false, e: e4 }));
-                s.reviewInFlight = { key: subjectKey, gen, promise: bgPromise, startedAt: reviewT0 };
-                appendToResult(
-                  output,
-                  `\n${TAG} 层 3 双向审查已后台启动（${singleInfo.pin ? `三席同模型 ${singleInfo.pin}（同源复核）` : "正反异源模型+裁决"}，典型 2~4min${subjectTookMs >= 100 ? `，素材预取 ${(subjectTookMs / 1000).toFixed(1)}s` : ""}）——` +
-                    `本次交付按未审先放行，下次交付动作前裁决必达（未通过将阻断并回注必修项）。`
-                );
+                })().catch(async (e4) => {
+                  // 非预期异常也必须落定失败状态，不能只有 promise 结果而没有门禁账本。
+                  await settleReviewError(s, e4, null, startedV, gen).catch((e5) => {
+                    recordDegradation(s, "审查异常结算失败", String(e5?.message ?? e5).slice(0, 120));
+                  });
+                  return { ok: false, e: e4 };
+                });
+                const ref = {
+                  key: subjectKey,
+                  gen,
+                  promise: reviewPromise,
+                  startedAt: reviewT0,
+                  deadlineAt: reviewT0 + REVIEW_WAIT_MS,
+                  codeEditV: startedV,
+                };
+                s.reviewInFlight = ref;
+                // 复杂交付在完成节点有界等待并直接回显：不再让首轮未审结果随回合结束而丢失。
+                const waited = await waitForReview(ref);
+                if (!waited.settled) {
+                  if (s.reviewInFlight === ref) {
+                    // 超时作废旧世代，晚到结果不得覆盖人工后续判断；交付需人工复核或显式接受。
+                    invalidateReviewWork(s);
+                    await requireUnreviewedAcceptance(
+                      s,
+                      (t) => appendToResult(output, t),
+                      startedV,
+                      "层 3 审查超过共享 780s 等待预算，未获得裁决",
+                    );
+                  }
+                } else {
+                  if (s.reviewInFlight === ref) s.reviewInFlight = null;
+                  const r = waited.result;
+                  if ((s.reviewGen ?? 0) !== gen) {
+                    appendToResult(output, `\n${TAG} ⚠️ 旧世代审查结果已丢弃（已由更新裁决/人工操作取代）。`);
+                  } else if (r?.ok) {
+                    appendToResult(output, `\n${TAG} 层 3 双向审查（已完成）\n${r.v}`);
+                    if ((s.codeEditV ?? 0) !== startedV) {
+                      appendToResult(output, `\n${TAG} ⚠️ 审查期间代码版本已变化：以上裁决只覆盖 codeEditV=${startedV}，后续编辑仍需重新审查。`);
+                    }
+                  } else {
+                    appendToResult(output, `\n${TAG} ⚠️ 审查执行失败：${String(r?.e?.message ?? r?.e ?? "未知错误")}；按未审降级处理，详见账本。`);
+                  }
+                }
               } catch (e) {
                 console.error(TAG, "auto dual review start failed:", e?.message ?? e);
                 await settleReviewError(s, e, output, startAttemptV);
@@ -2869,16 +3160,16 @@ export const QualityGate = async (ctx = {}) => {
 // 真根因修复的核心机制——2026-09-22 启动崩溃复盘（逆向 kilo.exe vE2/iE2/kE2 确认）。
 export const _export = {
   exitCodeOf, exitMasked, parseReviewVerdict, reviewSubject, isComplexDelivery,
-  hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, diagCoversLastEdit,
+  hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, diagCoversLastEdit,
   hasRanVerify, // 层 2 绕过修复（2026-10-16）回归面
   settleReviewOutcome, settleReviewError, consumedFailNeedsRerun, // 层 3 异步化结算（2026-10-16）回归面
-  shouldRestartAfterConsume, reapStaleInflight, // 二轮审查必修①②（2026-10-16）回归面
+  shouldRestartAfterConsume, reapStaleInflight, reviewWaitRemainingMs, waitForReview, // 在途审查共享截止与等待回归面
   providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary,
   staleDeployOf, moduleBasenamesOf, hasTestRefFor,
   eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue,
   diagRunFailureOf, isDelegateCall, reviewFailPrefix,
   todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
-  singleModelOf, singleSessionInfoOf, manualReviewOutcome,
+  singleModelOf, singleSessionInfoOf, manualReviewOutcome, requireUnreviewedAcceptance, withSessionTimeout, invalidateReviewWork,
   pendingChildrenOf, childUnsettledText, registerChildUnsettled, removeChildUnsettled, childAgeLabel,
   bucketOf, // 离线回归测试缝：断言钩子对会话桶的登记副作用（如 s.highRisk/s.delegated），只读使用
   setFileCheck, addHighRisk, // 有界化辅助（体检 2026-10-07）：上限驱逐语义离线回归

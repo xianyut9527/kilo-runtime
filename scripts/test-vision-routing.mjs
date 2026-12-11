@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // 视觉路由回归（2026-11-14 视觉修复）：不联网，只读仓库模板 kilo.json.tmpl 断言结构与实证事实。
-// 背景：实弹探测（红色 PNG data URI → /chat/completions，probe-models.mjs --vision）确认 8 模型里
-// glm-5.3 网关纯文本（首探带图 400 code 1210；同日复探 200 但自述「无法看到图片」——200 ≠ 能看图），
-// 其余 7 个 VISION-OK；Kilo 对未声明 modalities 的自定义模型按 text-only 处理并剥图
+// 背景：实弹探测（红色 PNG data URI → /chat/completions，probe-models.mjs --vision）：glm-5.3/glm-5.4
+// 为网关纯文本（200 ≠ 能看图，须核应答内容）；minimax-m4 VISION-OK 并通过真实文本 OCR。
+// Kilo 对未声明 modalities 的自定义模型按 text-only 处理并剥图
 //（kilocode#10102）。本测试把「盲模型不得进收图岗位」固化为永久断言。
 // 用法：node scripts/test-vision-routing.mjs
 import fs from "node:fs";
@@ -40,9 +40,16 @@ const inputs = (id) => (entry(id)?.modalities?.input) ?? [];
 const canSee = (id) => inputs(id).includes("image");
 const hasAttachment = (id) => entry(id)?.attachment === true;
 
-// ── 实证事实（2026-11-14 实弹；换型时按新探测更新本组）──
+// ── 实证事实（换型时按新探测更新本组）──
 t("qwen4-max 声明图像输入（实弹 VISION-OK）", () => canSee("qwen4-max"));
 t("qwen4-max attachment:true（UI 附件可用）", () => hasAttachment("qwen4-max"));
+t("minimax-m4 声明图像输入（VISION-OK + 真实 OCR KILO-7391）", () => canSee("minimax-m4"));
+t("minimax-m4 attachment:true（图文正席可用）", () => hasAttachment("minimax-m4"));
+t("glm-5.4 显式 text-only（实弹红色图误答粉色，不作为视觉席）", () => {
+  const i = inputs("glm-5.4");
+  return i.length === 1 && i[0] === "text";
+});
+t("glm-5.4 attachment:false（text-only 不得挂图）", () => entry("glm-5.4")?.attachment === false);
 t("glm-5.3 显式 text-only（实弹带图 400 / 复探 200 自述失明）", () => {
   const i = inputs("glm-5.3");
   return i.length === 1 && i[0] === "text";
@@ -63,6 +70,10 @@ t("所有 agent 路由模型具备图像输入（无盲岗位）",
   () => Object.values(cfg.agent ?? {}).every((a) => !a.model || canSee(norm(a.model))));
 t("verify 复核位视觉可用（视觉复核不失明）",
   () => canSee(norm(cfg.agent?.verify?.model)));
+t("boundary 启用时视觉可用且不与主执行模型同模（避免视觉盲席与作者自审）", () => {
+  const boundary = norm(opts.dual_review?.boundary);
+  return !boundary || (canSee(boundary) && boundary !== norm(cfg.model));
+});
 t("所有路由引用的模型均在注册表（防悬空引用）", () => {
   const ids = new Set();
   for (const a of Object.values(cfg.agent ?? {})) if (a.model) ids.add(norm(a.model));
@@ -74,9 +85,23 @@ t("所有路由引用的模型均在注册表（防悬空引用）", () => {
     if (opts.dual_review?.[k]) ids.add(opts.dual_review[k]);
     for (const m of opts.dual_review?.[`${k}_fallbacks`] ?? []) ids.add(m);
   }
+  if (opts.dual_review?.boundary) ids.add(opts.dual_review.boundary);
+  for (const m of opts.dual_review?.boundary_fallbacks ?? []) ids.add(m);
   return [...ids].every((id) => regIds.includes(id));
 });
-t("引用模型合计 ≤5（tmpl ≤5 约束，注册表条目不计入）", () => {
+t("带图审查的盲席：视觉 fallback ≥1 且不含主执行模型（首选恒被跳过，禁止作者自审）", () => {
+  const mainId = norm(cfg.model);
+  for (const k of ["positive", "negative", "aggregator", "boundary"]) {
+    const p = norm(opts.dual_review?.[k]);
+    if (!p || canSee(p)) continue;
+    const raw = (opts.dual_review?.[`${k}_fallbacks`] ?? []).map(norm);
+    if (raw.includes(mainId)) return false;
+    const vision = [...new Set(raw.filter(canSee))];
+    if (vision.length < 1) return false;
+  }
+  return true;
+});
+t("引用模型合计 ≤6（tmpl ≤6 约束，注册表条目不计入）", () => {
   const ids = new Set();
   for (const a of Object.values(cfg.agent ?? {})) if (a.model) ids.add(norm(a.model));
   for (const m of opts.failover?.chain?.models ?? []) ids.add(m);
@@ -87,8 +112,10 @@ t("引用模型合计 ≤5（tmpl ≤5 约束，注册表条目不计入）", ()
     if (opts.dual_review?.[k]) ids.add(opts.dual_review[k]);
     for (const m of opts.dual_review?.[`${k}_fallbacks`] ?? []) ids.add(m);
   }
+  if (opts.dual_review?.boundary) ids.add(opts.dual_review.boundary);
+  for (const m of opts.dual_review?.boundary_fallbacks ?? []) ids.add(m);
   console.log(`  引用集合(${ids.size}): ${[...ids].join(", ")}`);
-  return ids.size <= 5;
+  return ids.size <= 6;
 });
 
 console.log(`\n[test-vision-routing] ${pass} passed, ${fail} failed`);

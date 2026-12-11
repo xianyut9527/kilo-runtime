@@ -3,6 +3,18 @@
 // 背景：维护已全自动（计划任务 + 登录自启 + VACUUM 门槛 + 引导死锁自愈快捷方式），但链路
 // 停摆时用户无从得知。本插件在维护异常时把告警注入对话，平时零输出。
 //
+// v4 修复（2026-12-10 查漏补缺，全部有离线回归钉死）：
+//   ⑤ 一天多次维护（登录自启 + 每日任务）时 stats.prev 只隔几小时，旧「相邻 prev 且
+//      days≥1」判定让日增/空闲页收敛告警永不触发；改为读 db-stats-history.jsonl 找
+//      ≥24h 前基线，无历史时回退旧 prev 口径（兼容存量数据）。
+//   ⑥ todowrite 注入通道契约修正：宿主是 `(input, output)`，结果挂在第二个参数的
+//      output.output（与 quality-gate 一致）；旧版只读 input.output → 生产恒不注入。
+//   ⑦ db-maintain.sh 失败状态（lastResult=failed）进入告警；POSIX 不再把「任务跑了但
+//      失败」当健康。
+//   ⑧ 引导死锁自愈按 vacuum-boot.log 区分「阻断」（sqlite3 缺失/磁盘不足/EFS）与
+//      「排队重试」（有写者/互斥）——阻断时不再声称重启即可自愈。
+//   ⑨ error.log 证据链覆盖轮转副本/唯一名错误文件（轮转后心跳信号不消失）。
+//
 // v3 修复（第四轮查漏补缺，全部有离线回归钉死）：
 //   ① P0 死链：event 误用 ev.name/ev.sessionID，而 Kilo 实际分发 {type, properties} →
 //      session.created 恒不触发、缓存恒空，插件整体静默失效；改为 type/properties（旧形态兜底）。
@@ -29,7 +41,8 @@
 //        （{issuedAt, rounds:40} 声明式白名单意图；db-maintain.sh 消费时夹 20..40、
 //        24h 新鲜度、单次消费 rename——意图绝不携带路径/命令，伪造最坏效果=多耗 IO）
 //      - prev/cur freeBytes 均 ≥2GB 且间隔 ≥1 天（连续两轮）：增量回收不收敛 → 告警
-//      - stats 新鲜且 autoVacuum≠2 但无 flag：死锁在但 flag 丢失（写失败/旧版脚本）→ 告警
+//      - stats 新鲜且 autoVacuum≠2 但无 flag：仅当确实需要引导（writers>0，或空闲占比达
+//        默认阈值 25%）时告警——writers=0 且低占比的健康库不再误报（2026-12-10）
 //   5. 维护状态目录体量 > 200MB → 告警（日志只增不删=新的泄漏面，MoA P0-3 证据）
 //   注意：明确不按 DB 文件尺寸告警（回归钉死：大库 + 维护健康 = 不告）。
 //
@@ -44,9 +57,11 @@ const STALE_ERROR_HOURS = 48;
 const BOOTSTRAP_STALE_DAYS = 3; // flag 未解决超 3 天（多次登录都没等到空窗）→ 升级
 const GROW_WARN_BYTES_PER_DAY = 2 * 1024 ** 3; // 日增 >2GB 超出增量回收上限
 const FREE_STALL_BYTES = 2 * 1024 ** 3; // 空闲页 ≥2GB 连续多轮不收敛
+const VACUUM_MIN_PCT_DEFAULT = 25; // 与 db-maintain.sh VACUUM_MIN_PCT 默认值同口径
 const STATS_FRESH_MS = 7 * 86400 * 1000;
 const RECLAIM_BOOST_ROUNDS = 40; // reclaim-intent 的 ivac 趟数（db-maintain 消费时硬夹 20..40）
 const STATE_DIR_MAX_BYTES = 200 * 1024 * 1024; // 状态目录体量证据上限（轮转/卫生失效）
+const MEMORY_DIR_WARN_BYTES = 512 * 1024 * 1024; // 记忆无损归档只告警不删除，防长期无界膨胀无感
 const WARN_TTL_MS = 30 * 60 * 1000;        // 同会话同类告警 30 分钟内不重复注入
 const WARN_RECHECK_MS = 5 * 60 * 1000;     // 重估间隔（健康也负缓存：工具调用不每次都扫盘）
 const WARN_CACHE_KEEP_MS = 24 * 3600 * 1000; // 会话条目 24h 无活动即回收（常驻进程防无界增长）
@@ -62,10 +77,16 @@ export interface MaintPaths {
   bootstrapLnk: string;   // 登录自愈快捷方式（win32 Startup）
   disabledSentinel: string; // vacuum-bootstrap.disabled（用户 opt-out）
   statsFile: string;      // db-stats.txt（db-maintain.sh 每轮写的 key=value 快照）
+  statsHistoryFile: string; // db-stats-history.jsonl（每轮追加的持久快照，用于找 ≥24h 基线）
   intentFile: string;     // reclaim-intent.json（心跳写、db-maintain.sh 单次消费）
+  vacuumBootLog: string;  // vacuum-boot.log（离线 VACUUM 结果/阻断证据）
+  memoryDir: string;      // 原生项目记忆根（只读体量巡检，绝不删除）
 }
 
-const num = (v: string | undefined): number => (v !== undefined && /^\d+$/.test(v) ? Number(v) : Number.NaN);
+const DAY_MS = 86400000;
+// db-maintain.sh 写整数；这里容忍小数形态（离线夹具/旧版脚本可能产生 "12.9GB 换算后的
+// 13851269529.6" 这类值），否则 prev 基线会被误判为 NaN 而静默跳过收敛判定。
+const num = (v: string | undefined): number => (v !== undefined && /^\d+(?:\.\d+)?$/.test(v) ? Number(v) : Number.NaN);
 
 // db-stats.txt 解析（key=value → map；供速率/收敛判定与意图下发复用）
 function readStatsFile(statsFile: string): Record<string, string> | null {
@@ -79,28 +100,174 @@ function readStatsFile(statsFile: string): Record<string, string> | null {
   } catch { return null; }
 }
 
+// 持久快照历史（db-maintain.sh 每轮追加一行 JSON）：解析失败的行静默跳过。
+export interface StatsHistoryEntry { atMs: number; dbBytes: number; freeBytes: number; }
+
+function parseStatsHistory(text: string | null): StatsHistoryEntry[] {
+  const out: StatsHistoryEntry[] = [];
+  if (!text) return out;
+  for (const line of text.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s) continue;
+    try {
+      const o = JSON.parse(s) as Record<string, unknown>;
+      const atMs = Date.parse(String(o.at ?? ""));
+      const dbBytes = typeof o.dbBytes === "number" ? o.dbBytes : Number.NaN;
+      const freeBytes = typeof o.freeBytes === "number" ? o.freeBytes : Number.NaN;
+      if (!Number.isNaN(atMs) && !Number.isNaN(dbBytes)) out.push({ atMs, dbBytes, freeBytes });
+    } catch { /* 跳过损坏行 */ }
+  }
+  return out;
+}
+
+function readStatsHistory(statsHistoryFile: string): StatsHistoryEntry[] {
+  try { return parseStatsHistory(fs.readFileSync(statsHistoryFile, "utf8")); } catch { return []; }
+}
+
+// 日增长基线：优先持久历史里「至少 24h 前」的最近一条；无历史（旧数据/首次运行）时
+// 回退到 stats.prev，但仍要求间隔 ≥1 天（保持旧口径，避免同日双跑算出不可比的速率）。
+export interface GrowthBaseline { atMs: number; dbBytes: number; freeBytes: number; source: "history" | "prev"; }
+
+function pickGrowthBaseline(
+  stats: Record<string, string>, history: StatsHistoryEntry[],
+): GrowthBaseline | null {
+  const at = Date.parse(stats.updatedAt ?? "");
+  if (Number.isNaN(at)) return null;
+  let best: StatsHistoryEntry | null = null;
+  for (const e of history) {
+    // 基线必须早于当前快照至少 24h，且不过期（复用 stats 新鲜度窗口，避免用远古均值）
+    if (e.atMs <= at - DAY_MS && at - e.atMs <= STATS_FRESH_MS) {
+      if (!best || e.atMs > best.atMs) best = e;
+    }
+  }
+  if (best) return { ...best, source: "history" };
+  const prevAt = Date.parse(stats.prevUpdatedAt ?? "");
+  const prevBytes = num(stats.prevBytes);
+  if (!Number.isNaN(prevAt) && !Number.isNaN(prevBytes) && at - prevAt >= DAY_MS) {
+    return { atMs: prevAt, dbBytes: prevBytes, freeBytes: num(stats.prevFreeBytes), source: "prev" };
+  }
+  return null;
+}
+
+// 日增字节数（按基线跨度归一化；跨度 <1 天视为不可判定）
+function growthPerDay(stats: Record<string, string>, baseline: GrowthBaseline | null): number | null {
+  if (!baseline) return null;
+  const at = Date.parse(stats.updatedAt ?? "");
+  const cur = num(stats.dbBytes);
+  if (Number.isNaN(at) || Number.isNaN(cur)) return null;
+  const days = (at - baseline.atMs) / DAY_MS;
+  if (days < 1) return null;
+  return (cur - baseline.dbBytes) / days;
+}
+
 // 意图判定（纯函数）：stats 新鲜且日增超回收上限 → 提升增量回收趟数；否则 null（不写文件）
-function computeReclaimIntent(stats: Record<string, string> | null, nowMs: number): { rounds: number } | null {
+function computeReclaimIntent(
+  stats: Record<string, string> | null, nowMs: number, history: StatsHistoryEntry[] = [],
+): { rounds: number } | null {
   if (!stats) return null;
   const at = Date.parse(stats.updatedAt ?? "");
   if (Number.isNaN(at) || nowMs - at > STATS_FRESH_MS) return null;
-  const curBytes = num(stats.dbBytes), prevBytes = num(stats.prevBytes);
-  const prevAt = Date.parse(stats.prevUpdatedAt ?? "");
-  const days = (at - prevAt) / 86400000;
-  if (Number.isNaN(curBytes) || Number.isNaN(prevBytes) || days < 1) return null;
-  const perDay = (curBytes - prevBytes) / days;
-  if (perDay > GROW_WARN_BYTES_PER_DAY) return { rounds: RECLAIM_BOOST_ROUNDS };
+  const perDay = growthPerDay(stats, pickGrowthBaseline(stats, history));
+  if (perDay !== null && perDay > GROW_WARN_BYTES_PER_DAY) return { rounds: RECLAIM_BOOST_ROUNDS };
   return null;
+}
+
+// vacuum-boot.log 结果判读（最后一条有结论的记录）：区分「阻断」（修好环境才可能自愈）
+// 与「排队重试」（有写者/互斥，下次登录/重启再试）——阻断时不能声称「重启即可修复」。
+export type VacuumOutcomeKind = "none" | "queued" | "blocked" | "failed" | "done";
+export interface VacuumOutcome { kind: VacuumOutcomeKind; detail: string; }
+
+function readVacuumBootOutcome(logFile: string): VacuumOutcome {
+  let text = "";
+  try { text = fs.readFileSync(logFile, "utf8"); } catch { text = ""; }
+  if (!text) {
+    // 主日志被 256KB 卫生门轮转后（*-rotated-vacuum-boot.log），证据不能随之消失：
+    // 回退到目录内最新的轮转副本（Move-Item 保留原 mtime，最新副本即最后一批记录）。
+    try {
+      const dir = path.dirname(logFile);
+      const base = path.basename(logFile);
+      const newest = fs.readdirSync(dir)
+        .filter((n) => n !== base && /(^|-)vacuum-boot\.log$/i.test(n))
+        .map((n) => { try { return { n, m: fs.statSync(path.join(dir, n)).mtimeMs }; } catch { return null; } })
+        .filter((x): x is { n: string; m: number } => x !== null)
+        .sort((a, b) => b.m - a.m)[0];
+      if (newest) text = fs.readFileSync(path.join(dir, newest.n), "utf8");
+    } catch { /* 无轮转副本 = 无证据 */ }
+  }
+  if (!text) return { kind: "none", detail: "" };
+  const lines = text.split(/\r?\n/).filter(Boolean).slice(-200);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    // 最近一次运行「无 flag 秒退」是健康结论：继续向前找会把更早的 mutex/sqlite
+    // 异常当成当前证据（flag 刚创建、下一次登录前尤其容易误报）。
+    if (/SKIP no flag/.test(line)) return { kind: "none", detail: "" };
+    if (/SKIP maintenance lock busy/.test(line)) return { kind: "queued", detail: "" };
+    if (/ABORT sqlite3 not found/.test(line)) return { kind: "blocked", detail: "sqlite3 缺失" };
+    if (/ABORT db not found/.test(line)) return { kind: "blocked", detail: "kilo.db 不存在" };
+    if (/ABORT maintenance lock error/.test(line)) return { kind: "blocked", detail: "维护 run.lock 异常（目录/权限/磁盘错误，并非另一实例在跑）" };
+    // EFS 只阻断遗留 SYSTEM 开机通道；登录 lnk 在用户上下文能读自己的 EFS 文件，仍属可自愈排队
+    if (/ABORT_EFS/.test(line)) return { kind: "queued", detail: "EFS（遗留开机通道跳过，登录通道处理）" };
+    if (/ABORT 无法读取盘符剩余空间/.test(line)) return { kind: "blocked", detail: "无法读取磁盘剩余空间（盘符/权限异常）" };
+    if (/SKIP_SPACE/.test(line)) return { kind: "blocked", detail: "磁盘剩余空间不足（VACUUM 需约 2.5×DB 大小）" };
+    if (/FAIL_START/.test(line)) return { kind: "failed", detail: "sqlite3 启动失败" };
+    if (/FAILED_FLAG_REMOVE/.test(line)) return { kind: "blocked", detail: "auto_vacuum=2 已转换，但 vacuum-needed.flag 删除失败（权限/占用）" };
+    if (/ABORT_BOOTSTRAP_SHORTCUT/.test(line)) return { kind: "blocked", detail: "登录自愈快捷方式安装失败（Startup 权限或 WScript.Shell 异常）" };
+    if (/ABORT_BOOTSTRAP_SCRIPT/.test(line)) return { kind: "blocked", detail: "vacuum-boot.ps1 缺失，无法安装登录自愈" };
+    if (/SKIP mutex unavailable/.test(line)) return { kind: "blocked", detail: "VACUUM 互斥体创建/等待异常（权限或命名空间问题，并非另一实例持锁）" };
+    if (/FAIL_TIMEOUT|FAILED rc=/.test(line)) return { kind: "failed", detail: "上次离线 VACUUM 失败或超时" };
+    if (/SKIP mutex busy|SKIP kilo writers/.test(line)) return { kind: "queued", detail: "" };
+    if (/DONE vacuum boot|DONE flag removed/.test(line)) return { kind: "done", detail: "" };
+  }
+  return { kind: "none", detail: "" };
+}
+
+// error.log 证据扫描：含轮转副本（*-rotated-error.log）与并发兜底唯一名（*-error.log）。
+// 主 error.log 超过 256KB 被轮转后，旧版只 statSync(error.log) 会看到「文件不存在」→
+// 近期真实错误从心跳消失。这里取目录内所有 *error.log 中最近的非空 mtime（48h 内）。
+function newestErrorEvidenceMs(errorLog: string, nowMs: number): number | null {
+  const dir = path.dirname(errorLog);
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir); } catch { names = []; }
+  let best: number | null = null;
+  for (const name of names) {
+    if (!/(^|-)error\.log$/i.test(name)) continue;
+    try {
+      const st = fs.statSync(path.join(dir, name));
+      if (st.size <= 0) continue;
+      if (nowMs - st.mtimeMs > STALE_ERROR_HOURS * 3600 * 1000) continue;
+      if (best === null || st.mtimeMs > best) best = st.mtimeMs;
+    } catch { }
+  }
+  return best;
+}
+
+// 只读目录体量巡检：不跟随 symlink，单文件异常跳过；仅用于告警，绝不删除记忆。
+function directoryBytes(root: string): number {
+  let total = 0;
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      try {
+        if (entry.isDirectory()) walk(file);
+        else if (entry.isFile()) total += fs.statSync(file).size;
+      } catch { /* 单项不可读不影响其它证据 */ }
+    }
+  };
+  walk(root);
+  return total;
 }
 
 function computeMaintReasons(
   p: MaintPaths, nowMs: number, isWin32: boolean,
-  opts?: { stateDirMaxBytes?: number },
+  opts?: { stateDirMaxBytes?: number; memoryDirWarnBytes?: number },
 ): string[] {
   const reasons: string[] = [];
   try {
     // stats 提前读：POSIX 的活性证据与后面的速率/收敛判定共用同一次磁盘读。
     const stats = readStatsFile(p.statsFile);
+    const statsHistory = readStatsHistory(p.statsHistoryFile);
     // ── 维护活性主证据（按平台分流，2026-11-05 第五轮修）──
     // win32：state.json 由 kilo-maintenance.ps1（登录自启 + 每日计划任务）写，是最直接的活性证据。
     // POSIX：state.json 没有任何写入者（kilo-maintenance.ps1 不能跑），拿它当证据会**恒报
@@ -140,19 +307,17 @@ function computeMaintReasons(
     // 时间都晚于 error.log mtime（state.json 仅在 rc=0 后写入），说明该错误已被后续成功维护覆盖；
     // 取 min 而非 max：任一侧未成功（如 cleanup 失败但 db 成功）仍保留告警，防漏报。
     // state 缺失/时间戳非法时 resolvedMs=NaN → 不抑制，维持原有 48h 告警。
-    try {
-      const st = fs.statSync(p.errorLog);
-      if (st.size > 0 && nowMs - st.mtimeMs < STALE_ERROR_HOURS * 3600 * 1000) {
-        // 未来时间戳（时钟回拨/格式异常）绝不能当覆盖证据——否则会永久静默真实新错。
-        // 允许 5 分钟时钟抖动（NTP 校正），超出即按「无有效证据」处理。
-        const known = (t: number) => !Number.isNaN(t) && t <= nowMs + 5 * 60 * 1000;
-        const resolvedMs = (known(lastCleanupMs) && known(lastDbMs))
-          ? Math.min(lastCleanupMs, lastDbMs) : NaN;
-        if (!(resolvedMs > st.mtimeMs)) {
-          reasons.push(`error.log ${STALE_ERROR_HOURS}h 内有报错（看 $HOME/.local/state/kilo/maintenance/error.log 尾部）`);
-        }
+    const errEvidenceMs = newestErrorEvidenceMs(p.errorLog, nowMs);
+    if (errEvidenceMs !== null) {
+      // 未来时间戳（时钟回拨/格式异常）绝不能当覆盖证据——否则会永久静默真实新错。
+      // 允许 5 分钟时钟抖动（NTP 校正），超出即按「无有效证据」处理。
+      const known = (t: number) => !Number.isNaN(t) && t <= nowMs + 5 * 60 * 1000;
+      const resolvedMs = (known(lastCleanupMs) && known(lastDbMs))
+        ? Math.min(lastCleanupMs, lastDbMs) : NaN;
+      if (!(resolvedMs > errEvidenceMs)) {
+        reasons.push(`error.log ${STALE_ERROR_HOURS}h 内有报错（含轮转副本；看 $HOME/.local/state/kilo/maintenance/error.log 尾部）`);
       }
-    } catch { /* 无 error.log = 没失败，健康 */ }
+    }
 
     // ── 引导死锁 flag 闭环状态 ──
     let flagContent: string | null = null;
@@ -164,15 +329,26 @@ function computeMaintReasons(
         reasons.push("auto_vacuum≠2 引导死锁（vacuum-needed.flag）：POSIX 无登录自愈，需手动关闭 Kilo 后跑 db-maintain.sh 离线 VACUUM");
       } else if (disabled) {
         reasons.push("引导死锁但自愈被禁用（vacuum-bootstrap.disabled）——需手动 -VacuumNow 或删哨兵恢复自愈");
-      } else if (!lnkExists) {
-        reasons.push("引导死锁但登录自愈快捷方式缺失——下次登录/每日维护会自动补装");
       } else {
-        const since = (/^unresolvedSince=(.+)$/m.exec(flagContent) || [""])[1].trim();
-        const t = Date.parse(since);
-        if (!Number.isNaN(t) && nowMs - t > BOOTSTRAP_STALE_DAYS * 86400 * 1000) {
-          reasons.push(`自愈排队 ${Math.floor((nowMs - t) / 86400000)} 天仍未完成——重启电脑即可自动修复（重启≠关机：Fast Startup 下关机不触发自愈）`);
+        // vacuum-boot.log 是唯一区分「环境阻断」与「排队重试」的机器可读证据：
+        // sqlite3 缺失/磁盘不足/EFS 时重启多少次都不会自愈，不能说「重启即可修复」。
+        const outcome = readVacuumBootOutcome(p.vacuumBootLog);
+        const sinceRaw = (/^unresolvedSince=(.+)$/m.exec(flagContent) || [])[1];
+        const sinceMs = sinceRaw ? Date.parse(sinceRaw.trim()) : Number.NaN;
+        const stale = !Number.isNaN(sinceMs) && nowMs - sinceMs > BOOTSTRAP_STALE_DAYS * 86400 * 1000;
+        if (!lnkExists) {
+          reasons.push("引导死锁但登录自愈快捷方式缺失——下次登录/每日维护会自动补装");
         }
-        // ≤3 天：自愈已排队且会自己重试，静默
+        if (outcome.kind === "blocked") {
+          reasons.push(`引导死锁自愈被阻断：${outcome.detail}——需先修复该环境问题；修复后下次登录自动重试（不是重启能解决的）`);
+        } else if (outcome.kind === "failed") {
+          reasons.push(`引导死锁自愈上次执行失败/超时：${outcome.detail}（vacuum-boot.log）——下次登录自动重试，连续失败请查看该日志`);
+        } else if (stale && !lnkExists) {
+          reasons.push(`自愈补装已 ${Math.floor((nowMs - sinceMs) / 86400000)} 天仍未完成（快捷方式仍缺失）——检查 vacuum-boot.log 的 sqlite3/Startup 权限证据，不能只等下次登录`);
+        } else if (stale) {
+          reasons.push(`自愈排队 ${Math.floor((nowMs - sinceMs) / 86400000)} 天仍未完成——重启电脑即可自动修复（重启≠关机：Fast Startup 下关机不触发自愈）`);
+        }
+        // ≤3 天且已有 lnk：自愈已排队且会自己重试，静默
       }
     }
 
@@ -181,25 +357,42 @@ function computeMaintReasons(
         const at = Date.parse(stats.updatedAt ?? "");
         const fresh = !Number.isNaN(at) && nowMs - at <= STATS_FRESH_MS;
         if (fresh) {
-          const curBytes = num(stats.dbBytes), prevBytes = num(stats.prevBytes);
-          const prevAt = Date.parse(stats.prevUpdatedAt ?? "");
-          const days = (at - prevAt) / 86400000; // ms → 天
-        if (!Number.isNaN(curBytes) && !Number.isNaN(prevBytes) && days >= 1) {
-          const perDay = (curBytes - prevBytes) / days;
-          if (perDay > GROW_WARN_BYTES_PER_DAY) {
-            reasons.push(`DB 日增 ${(perDay / 1024 ** 3).toFixed(1)}GB 超回收上限 2GB/天——已下发 reclaim-intent 提升增量回收趟数；持续偏高请减小 --days 保留期`);
+          // 基线优先取持久历史中 ≥24h 前的最近快照（v4）：一天多次维护时相邻 prev 只隔
+          // 数小时，旧 days>=1 门槛会让告警永不触发；无历史时 pickGrowthBaseline 回退旧口径。
+          const baseline = pickGrowthBaseline(stats, statsHistory);
+          const perDay = growthPerDay(stats, baseline);
+          if (perDay !== null && perDay > GROW_WARN_BYTES_PER_DAY) {
+            reasons.push(`DB 日增 ${(perDay / 1024 ** 3).toFixed(1)}GB 超回收上限 2GB/天——需要 reclaim-intent 提升增量回收趟数（维护时校验 24h 新鲜度）；持续偏高请减小 --days 保留期`);
+          }
+          const curFree = num(stats.freeBytes);
+          // null 表示该轮 PRAGMA 失败，不能拿它当空闲页基线；增长基线与空闲页基线分开选，
+          // 否则最新 null 会掩盖更早「连续 ≥2GB 未收敛」的有效证据。
+          const freeBaseline = pickGrowthBaseline(stats, statsHistory.filter((e) => Number.isFinite(e.freeBytes)));
+          const baseFree = freeBaseline ? freeBaseline.freeBytes : Number.NaN;
+          if (!Number.isNaN(curFree) && !Number.isNaN(baseFree) && curFree >= FREE_STALL_BYTES && baseFree >= FREE_STALL_BYTES) {
+            reasons.push(`空闲页连续多轮 ≥2GB 未收敛——维护会自动重试增量回收；连续 3 天不收敛再查看 -DbStatus`);
+          }
+          // 失败状态（v4）：db-maintain.sh 失败时仍会刷新 updatedAt（活性证据），但
+          // lastResult=failed 让 POSIX 心跳不再把「跑了但失败」当健康。
+          if (String(stats.lastResult ?? "").toLowerCase() === "failed") {
+            const streak = num(stats.failStreak);
+            const failedAt = Date.parse(stats.failedAt ?? "");
+            const when = Number.isNaN(failedAt) ? "" : `（最近 ${new Date(failedAt).toISOString().slice(0, 16).replace("T", " ")} UTC）`;
+            reasons.push(`最近一次 db-maintain.sh 执行失败${streak > 0 ? `（连续 ${streak} 次）` : ""}${when}——本次维护未成功完成；查看维护日志定位（若为 integrity 校验失败，库可能已损坏），修复后重跑`);
+          }
+          // 仅在实际需要引导时告警（2026-12-10 防误报）：auto_vacuum≠2 本身不是病——
+          // writers=0 且空闲占比未达阈值时，库处于健康的“暂不需要转换”状态，旧版会误报。
+          const av = num(stats.autoVacuum);
+          const writersActive = num(stats.writers) > 0;
+          const freePct = num(stats.freePct);
+          const conversionDue = !Number.isNaN(freePct) && freePct >= VACUUM_MIN_PCT_DEFAULT;
+          if (!Number.isNaN(av) && av !== 2 && flagContent === null && (writersActive || conversionDue)) {
+            const why = writersActive
+              ? `有 ${num(stats.writers)} 个 kilo 写者`
+              : `空闲页占比 ${freePct}% ≥ ${VACUUM_MIN_PCT_DEFAULT}%`;
+            reasons.push(`stats 显示 auto_vacuum≠2 且仍需引导（${why}），但引导 flag 不在（db-maintain.sh 版本旧或 flag 写失败）——下次维护会自动写 flag/完成转换，无需手动`);
           }
         }
-        const curFree = num(stats.freeBytes), prevFree = num(stats.prevFreeBytes);
-        // days>=1：stats 只内嵌「上一轮」快照，日维护节拍下 prev 间隔恒 ≈1 天（≥2 永不满足）
-        if (!Number.isNaN(curFree) && !Number.isNaN(prevFree) && curFree >= FREE_STALL_BYTES && prevFree >= FREE_STALL_BYTES && days >= 1) {
-          reasons.push(`空闲页连续多轮 ≥2GB 未收敛——维护会自动重试增量回收；连续 3 天不收敛再查看 -DbStatus`);
-        }
-        const av = num(stats.autoVacuum);
-        if (!Number.isNaN(av) && av !== 2 && flagContent === null) {
-          reasons.push("stats 显示 auto_vacuum≠2 但引导 flag 不在（db-maintain.sh 版本旧或 flag 写失败）——下次维护会自动修正，无需手动");
-        }
-      }
     }
 
     // ── 状态目录体量（MoA P0-3）：日志只增不删=新的泄漏面；正常 <10MB，超限=轮转/卫生失效 ──
@@ -214,6 +407,12 @@ function computeMaintReasons(
         reasons.push(`维护状态目录 ${(total / 1024 ** 2).toFixed(0)}MB 超上限（日志轮转/卫生失效？——kilo-maintenance.ps1 -Status 查看）`);
       }
     } catch { /* 目录不存在=零体量，健康 */ }
+    // ── 无损记忆归档体量：只报告不回收（用户要求不丢记忆），防止长期增长失去可见性 ──
+    const memoryBytes = directoryBytes(p.memoryDir);
+    const memoryMax = opts?.memoryDirWarnBytes ?? MEMORY_DIR_WARN_BYTES;
+    if (memoryBytes > memoryMax) {
+      reasons.push(`项目记忆目录 ${(memoryBytes / 1024 ** 2).toFixed(0)}MB 超 ${Math.floor(memoryMax / 1024 ** 2)}MB——无损归档持续增长；不自动删除，请检查归档体量与检索性能`);
+    }
   } catch {
     return []; // never-throw：心跳自身故障一律静默
   }
@@ -223,15 +422,25 @@ function computeMaintReasons(
 // 按机器环境解析真实路径（db-maintain.sh / kilo-maintenance.ps1 共用的同一口径）
 function maintPathsFor(homedir: string): MaintPaths {
   const dir = path.join(homedir, ".local", "state", "kilo", "maintenance");
+  // kilo-maintenance.ps1 用 [Environment]::GetFolderPath('Startup') 安装并回写真实路径。
+  // roaming/重定向环境下不能再从 homedir 机械拼 AppData/Roaming，否则永远误报缺链。
+  let bootstrapLnk = path.join(homedir, "AppData", "Roaming", "Microsoft", "Windows",
+    "Start Menu", "Programs", "Startup", "kilo-vacuum-bootstrap.lnk");
+  try {
+    const startup = fs.readFileSync(path.join(dir, "startup-path.txt"), "utf8").trim();
+    if (startup && path.isAbsolute(startup)) bootstrapLnk = path.join(startup, "kilo-vacuum-bootstrap.lnk");
+  } catch { /* 旧安装/无证据时使用兼容默认路径 */ }
   return {
     stateFile: path.join(dir, "state.json"),
     errorLog: path.join(dir, "error.log"),
     flagFile: path.join(dir, "vacuum-needed.flag"),
-    bootstrapLnk: path.join(homedir, "AppData", "Roaming", "Microsoft", "Windows",
-      "Start Menu", "Programs", "Startup", "kilo-vacuum-bootstrap.lnk"),
+    bootstrapLnk,
     disabledSentinel: path.join(dir, "vacuum-bootstrap.disabled"),
     statsFile: path.join(dir, "db-stats.txt"),
+    statsHistoryFile: path.join(dir, "db-stats-history.jsonl"),
     intentFile: path.join(dir, "reclaim-intent.json"),
+    vacuumBootLog: path.join(dir, "vacuum-boot.log"),
+    memoryDir: path.join(homedir, ".local", "share", "kilo", "memory"),
   };
 }
 
@@ -268,12 +477,16 @@ function refreshWarning(cache: WarnCache, sid: string, now: number, recompute: (
   const prev = cache.get(sid);
   if (prev && now < prev.recheckAt) { prev.seen = now; return; }
   const text = recompute(); // 已恢复健康 → text=null，陈旧告警随之丢弃
+  // 文案变化 = 故障集合变化（旧故障修复/出现新故障）。若沿用旧 notifyAfter/delivered，
+  // 新故障会在旧告警的 30min TTL 内被静默（idle 兜底尤其明显）。变化时重置节流与投递
+  // 标记，让新故障立即可见；文案不变仍按 TTL 抑制重复提醒。
+  const changed = text !== (prev?.text ?? null);
   cache.set(sid, {
     text,
     recheckAt: now + WARN_RECHECK_MS,
-    notifyAfter: prev?.notifyAfter ?? 0,
+    notifyAfter: changed ? 0 : (prev?.notifyAfter ?? 0),
     seen: now,
-    delivered: prev?.delivered ?? false,
+    delivered: changed ? false : (prev?.delivered ?? false),
   });
   gcWarnCache(cache, now); // 插入后再收一次：容量上限即时成立，不留「等到下次 refresh 才淘汰」窗口
 }
@@ -295,29 +508,43 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
   const isWin32 = os.platform() === "win32";
   // idle 兜底通道（同 quality-gate 出口门禁的 client.session.promptAsync）；无 client 时该通道
   // 静默关闭（fail-open），todowrite 通道不受影响。
-  const client = (ctx as { client?: { session?: { promptAsync?: unknown } } })?.client;
+  const client = (ctx as { client?: { session?: { promptAsync?: unknown; get?: unknown } } })?.client;
 
   const currentWarning = (now: number): string | null => {
     try {
       const reasons = computeMaintReasons(maintPathsFor(os.homedir()), now, isWin32);
       if (reasons.length === 0) return null;
-      return `${TAG} ⚠️ 维护链路需要关注：${reasons.join("；")}。详情：scripts/kilo-maintenance.ps1 -Status`;
+      return `${TAG} ⚠️ 维护链路需要关注：${reasons.join("；")}。详情：${isWin32 ? "scripts/kilo-maintenance.ps1 -Status" : "scripts/db-maintain.sh --status"}`;
     } catch { return null; }
   };
 
   // 意图下发（MoA P0-4）：证据=「日增超回收上限」。声明式白名单 {issuedAt, rounds}，原子
   // tmp+rename；已有未消费意图不覆盖（db-maintain.sh 单次消费，防多会话并发重写）。
   // 绝不携带路径/命令；消费侧硬夹 20..40 + 24h 新鲜度——伪造文件最坏效果=多耗 IO。
-  const maybeWriteReclaimIntent = () => {
+  // v4：growth 判定改用持久历史基线（与 computeMaintReasons 同口径）。
+  const maybeWriteReclaimIntent = (now: number) => {
     try {
       const p = maintPathsFor(os.homedir());
-      const intent = computeReclaimIntent(readStatsFile(p.statsFile), Date.now());
+      const intent = computeReclaimIntent(
+        readStatsFile(p.statsFile), now, readStatsHistory(p.statsHistoryFile));
       if (!intent) return;
-      try { fs.accessSync(p.intentFile); return; } catch { /* 不存在则写下发 */ }
+      try {
+        const old = JSON.parse(fs.readFileSync(p.intentFile, "utf8"));
+        const issued = Date.parse(String(old?.issuedAt ?? ""));
+        if (Number.isFinite(issued) && now - issued <= 86400000 && now - issued >= 0) return;
+      } catch { /* 缺失/过期/损坏则刷新 */ }
       const tmp = `${p.intentFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ issuedAt: new Date().toISOString(), rounds: intent.rounds }) + "\n");
+      fs.writeFileSync(tmp, JSON.stringify({ issuedAt: new Date(now).toISOString(), rounds: intent.rounds }) + "\n");
       fs.renameSync(tmp, p.intentFile);
     } catch { /* never-throw */ }
+  };
+
+  // 所有重估路径统一入口（v4，查漏 #12）：告警文案声称「已下发 reclaim-intent」，
+  // 旧版只在 session.created 真正写文件——tool/idle 路径先出现增长告警时是空头承诺。
+  // 现在任何一次重估都先尝试下发意图；失败静默（never-throw）。
+  const evaluate = (now: number): string | null => {
+    maybeWriteReclaimIntent(now);
+    return currentWarning(now);
   };
 
   // 事件形态（2026-11-05 v3 修的 P0 死链）：Kilo 分发的是 `{ event: { id, type, properties } }`，
@@ -341,18 +568,37 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
         const ev = parseEvent(input);
         if (!ev) return;
         if (ev.type === "session.created") {
-          maybeWriteReclaimIntent();
-          refreshWarning(cache, ev.sid, Date.now(), () => currentWarning(Date.now()));
+          refreshWarning(cache, ev.sid, Date.now(), () => evaluate(Date.now()));
           return;
         }
         if (ev.type === "session.idle") {
-          // 兜底通道：从不用 todowrite 的会话（纯问答/闲聊）也要能看到首条告警。
-          // 已投递过的会话不在 idle 重复打扰（后续重复提醒由 todowrite 通道按 TTL 承担）。
-          if (cache.get(ev.sid)?.delivered) return;
+          // 维护告警只进主会话；task 子会话收到合成 user 消息会额外起模型回合并污染结果。
+          const getSession = client?.session?.get;
+          if (typeof getSession === "function") {
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            try {
+              const timeout = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("session.get timeout(5s)")), 5000);
+              });
+              const sg = await Promise.race([
+                (getSession as (a: unknown) => Promise<unknown>).call(client.session, { path: { id: ev.sid } }),
+                timeout,
+              ]);
+              const parentID = String((sg as { data?: { parentID?: string }; parentID?: string })?.data?.parentID
+                ?? (sg as { parentID?: string })?.parentID ?? "");
+              if (parentID) return;
+            } catch { return; /* 无法排除子会话时不注入 */ }
+            finally { if (timer) clearTimeout(timer); }
+          }
+          // 兜底通道：从不用 todowrite 的会话（纯问答/闲聊）也要能看到告警。
+          // 必须先 refresh 再判断 delivered：文案变化（新故障）会在 refresh 里重置投递标记；
+          // 旧顺序“delivered 就先 return”会让新故障在旧告警 TTL 内永远看不到。
           const promptAsync = client?.session?.promptAsync;
           // 无注入通道就直接返回，绝不 consume——否则告警被标记成已投递却没人看到（吞告警）。
           if (typeof promptAsync !== "function") return;
-          refreshWarning(cache, ev.sid, Date.now(), () => currentWarning(Date.now()));
+          refreshWarning(cache, ev.sid, Date.now(), () => evaluate(Date.now()));
+          const entry = cache.get(ev.sid);
+          if (!entry?.text || entry.delivered) return;
           const text = consumeWarning(cache, ev.sid, Date.now());
           if (!text) return;
           try {
@@ -371,21 +617,28 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
         }
       } catch { /* never-throw */ }
     },
-    "tool.execute.after": async (input: {
-      tool?: string; sessionID?: string; output?: { output?: string };
-    }) => {
+    // 宿主契约（与 quality-gate 一致）：tool.execute.after(input, output)，结果文本挂在
+    // 第二个参数的 output.output；旧版只读 input.output.output → 生产环境恒不注入（死通道）。
+    // 仍兼容单参数旧调用形态（测试/旧宿主），避免一次升级把注入通道完全关死。
+    "tool.execute.after": async (
+      input: { tool?: string; sessionID?: string; output?: { output?: string } },
+      output?: { output?: string },
+    ) => {
       try {
         if (!input?.sessionID) return;
         const sid = String(input.sessionID);
         // 每次工具调用都刷新（负缓存保证 5 分钟内零 IO）：创建之后才出现的故障也能被发现，
         // 且缓存文案永远新鲜。注意 refresh 不消费——只有真正注入时才 consume。
-        refreshWarning(cache, sid, Date.now(), () => currentWarning(Date.now()));
+        refreshWarning(cache, sid, Date.now(), () => evaluate(Date.now()));
         if (input.tool !== "todowrite") return;
-        const out = input.output?.output;
-        if (typeof out !== "string") return; // 无可注入载体：不消费，留给下一次
+        const carrier = (output && typeof output === "object" && typeof output.output === "string")
+          ? output
+          : (input.output && typeof input.output === "object" && typeof input.output.output === "string"
+            ? input.output : null);
+        if (!carrier) return; // 无可注入载体：不消费，留给下一次
         const text = consumeWarning(cache, sid, Date.now());
         if (!text) return;
-        input.output.output = `${out}\n\n${text}`;
+        carrier.output = `${carrier.output}\n\n${text}`;
       } catch { /* never-throw */ }
     },
   };
@@ -394,9 +647,11 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
 // ── 测试出口（命名空间对象无 server 属性，加载器会跳过；仅供 scripts/test-maintenance-heartbeat.mjs）──
 export const _export = {
   computeMaintReasons, maintPathsFor, readStatsFile, computeReclaimIntent,
+  parseStatsHistory, readStatsHistory, pickGrowthBaseline, growthPerDay,
+  readVacuumBootOutcome, newestErrorEvidenceMs,
   gcWarnCache, refreshWarning, consumeWarning,
   STALE_DAYS, STALE_ERROR_HOURS, BOOTSTRAP_STALE_DAYS,
-  GROW_WARN_BYTES_PER_DAY, FREE_STALL_BYTES, STATS_FRESH_MS,
-  RECLAIM_BOOST_ROUNDS, STATE_DIR_MAX_BYTES,
+  GROW_WARN_BYTES_PER_DAY, FREE_STALL_BYTES, VACUUM_MIN_PCT_DEFAULT, STATS_FRESH_MS,
+  RECLAIM_BOOST_ROUNDS, STATE_DIR_MAX_BYTES, MEMORY_DIR_WARN_BYTES,
   WARN_TTL_MS, WARN_RECHECK_MS, WARN_CACHE_KEEP_MS, WARN_CACHE_MAX,
 };

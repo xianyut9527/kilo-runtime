@@ -147,11 +147,14 @@ if (!fs.existsSync(DATA_DIR)) {
 // 递归收集目标树内普通文件(lstat:绝不跟随 symlink,防 reparse point 逃逸)。
 function walk(dir, out) {
   let names;
-  try { names = fs.readdirSync(dir); } catch { out.unreadable++; return; }
+  // Kilo/杀软可能在 readdir 与 lstat 之间删除文件：ENOENT 是已经消失，不是权限失败。
+  try { names = fs.readdirSync(dir); }
+  catch (e) { if (e?.code !== "ENOENT") out.unreadable++; return; }
   for (const name of names) {
     const p = path.join(dir, name);
     let st;
-    try { st = fs.lstatSync(p); } catch { out.unreadable++; continue; }
+    try { st = fs.lstatSync(p); }
+    catch (e) { if (e?.code !== "ENOENT") out.unreadable++; continue; }
     if (st.isDirectory()) walk(p, out);
     else if (st.isFile()) out.files.push({ p, mtimeMs: st.mtimeMs, size: st.size });
     else out.links++; // symlink/socket 等特殊文件一律跳过
@@ -176,6 +179,7 @@ function bigfileWatch() {
   if (BIGFILE_BYTES === 0) { console.log("[KEEP] tool-output 看门狗禁用(--bigfile-bytes 0)"); return; }
   if (!fs.existsSync(dir)) { console.log("[OK] tool-output 不存在(跳过)"); return; }
   const tr = tree(dir);
+  if (tr.unreadable > 0) { readErrors += tr.unreadable; console.error(`[WARN] tool-output 内有 ${tr.unreadable} 个条目不可读（按部分失败上报）`); }
   const idleMs = BIGFILE_IDLE_MIN * 60_000;
   const big = tr.files.filter((f) => f.size > BIGFILE_BYTES && (Date.now() - f.mtimeMs) > idleMs);
   console.log(`== tool-output 看门狗(阈值 ${MB(BIGFILE_BYTES)},闲置宽限 ${BIGFILE_IDLE_MIN}min):` +
@@ -206,7 +210,7 @@ function bigfileWatch() {
 // ── 删除阶段(递归目标内超期文件;随后自底向上清空目录)──────
 const CUTOFF = Date.now() - DAYS * 86400_000;
 const DRY = MODE !== "run";
-let plannedBytes = 0, deleted = 0, deletedBytes = 0, deleteFailed = 0;
+let plannedBytes = 0, deleted = 0, deletedBytes = 0, deleteFailed = 0, readErrors = 0;
 let bigfileDeleted = 0, bigfileBytes = 0;
 const MAX_LOG_BYTES = 32 * 1024 * 1024; // 单日志文件上限（超过即截尾）
 const LOG_KEEP_BYTES = 8 * 1024 * 1024; // 截断后保留尾部
@@ -262,6 +266,7 @@ function pruneDirs(t) {
   const root = path.join(DATA_DIR, t.rel);
   if (!fs.existsSync(root)) { console.log(`[OK] ${t.rel} 不存在(跳过)`); return; }
   const rtr = tree(root);
+  if (rtr.unreadable > 0) { readErrors += rtr.unreadable; console.error(`[WARN] ${t.rel}/ 内有 ${rtr.unreadable} 个条目不可读（按部分失败上报）`); }
   console.log(`== ${t.rel}/ 目录级: 共 ${rtr.files.length} 文件 / ${MB(bytesOf(rtr))} ==`);
   let names;
   try { names = fs.readdirSync(root); } catch { console.log(`[OK] ${t.rel} 不可读(跳过)`); return; }
@@ -298,6 +303,7 @@ function pruneTarget(t) {
   const targetDays = Number.isInteger(t.days) && t.days >= 1 ? t.days : DAYS;
   const cutoff = Date.now() - targetDays * 86400_000;
   const tr = tree(dir);
+  if (tr.unreadable > 0) { readErrors += tr.unreadable; console.error(`[WARN] ${t.rel} 内有 ${tr.unreadable} 个条目不可读（按部分失败上报）`); }
   const stale = tr.files.filter((f) => f.mtimeMs < cutoff);
   const fresh = tr.files.length - stale.length;
   const staleBytes = stale.reduce((a, f) => a + f.size, 0);
@@ -409,5 +415,7 @@ for (const r of REPORT_ONLY) {
 console.log("");
 if (DRY) console.log(`== 预览:可删除 ${KB(plannedBytes)} ==(加 --run 实际执行)`);
 else console.log(`== 完成:删除 ${deleted} 项,释放约 ${KB(deletedBytes)}${deleteFailed ? `,失败 ${deleteFailed} 项` : ""} ==`);
-if (JSON_OUT) console.log(JSON.stringify({ mode: MODE, days: DAYS, plannedBytes, deleted, deletedBytes, deleteFailed, bigfileDeleted, bigfileBytes }));
-process.exit(deleteFailed > 0 ? 2 : 0);
+if (JSON_OUT) console.log(JSON.stringify({ mode: MODE, days: DAYS, plannedBytes, deleted, deletedBytes, deleteFailed, readErrors, bigfileDeleted, bigfileBytes }));
+// 退出码契约与脚本头一致：1=存在不可读子树（可能完全未扫描，不能与 partial 混淆）；
+// 2=仅有个别删除失败；0=正常。readErrors 优先，防止 exit 2 把未扫描的膨胀面记成健康。
+process.exit(readErrors > 0 ? 1 : (deleteFailed > 0 ? 2 : 0));

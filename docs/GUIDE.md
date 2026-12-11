@@ -146,7 +146,7 @@ Key 只存在运行时数据目录，不进入 git。修改 Key 不需要重新 
 | 要改什么 | 字段 |
 |---------|------|
 | 默认主模型 | 顶部 `model` |
-| 轻任务 / 子代理缺省模型 | `small_model` / `subagent_model` |
+| 轻任务 / 子代理 / 记忆自动保存模型 | `small_model` / `subagent_model` / `memory_model` |
 | 规划、执行、复核等角色 | `agent.<name>.model`，推理档位用 `variant` |
 | 网关地址 | `provider.openllamas.options.baseURL` |
 | 故障切换后备列表 | `provider.openllamas.options.failover.chain.models` |

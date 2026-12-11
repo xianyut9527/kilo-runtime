@@ -1,40 +1,38 @@
 // 视觉文本识别探针（只读，不回显 key；仓库工具，非下发资产）
 // 用法：node scripts/probe-vision-text.mjs [--model] [model[@effort]] [more...]
-//   无模型参数时默认测 qwen4-max。零依赖程序化生成 800x220 白底黑字 "KILO-7391"
+//   无模型参数时默认测 kimi-k3.1-pro（2026-12-08 verify 席位）。零依赖程序化生成 800x220 白底黑字 "KILO-7391"
 //   （5x7 点阵字模放大），要求模型「只回复图中代码」——判 VISION-TEXT-OK /
 //   PARTIAL（看见了但 OCR 错 ≤1 位）/ FAIL（无代码或自述看不见）与 latency。
 // 与 scripts/probe-models.mjs --vision（16x16 纯色）互补：颜色探针只能证明「能看到图」，
 // 本探针要求真实 OCR 文本，能区分「200 但看不清/不读图」的渠道（2026-11-14 glm-5.3 类
 // 200≠能看图的前科）。PNG 编码方式与 probe-models 的 solidPng 同源（node:zlib + CRC32），
 // 但不修改该脚本。
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import zlib from "node:zlib";
+import { loadProbeConfig } from "./lib/probe-config.mjs";
 
-const cfgPath = path.join(os.homedir(), ".config", "kilo", "kilo.json");
-const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, ""));
-const prov = cfg.provider && (cfg.provider.openllamas || cfg.provider.hx);
-if (!prov) {
-  console.log("NO_PROVIDER, provider keys:", Object.keys(cfg.provider || {}));
-  process.exit(1);
+const argv = process.argv.slice(2);
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log("用法: node scripts/probe-vision-text.mjs [--model <id[@effort]>] [model[@effort] ...]");
+  process.exit(0);
 }
-const opts = prov.options || {};
-const baseURL = String(prov.baseURL || opts.baseURL || "").replace(/\/+$/, "");
-const dataDirs = [
-  process.env.XDG_DATA_HOME && path.join(process.env.XDG_DATA_HOME, "kilo"),
-  path.join(os.homedir(), ".local", "share", "kilo"),
-  path.join(os.homedir(), ".config", "kilo"),
-].filter(Boolean);
-let key = "";
-for (const d of dataDirs) {
-  const p = path.join(d, "auth.json");
-  if (!fs.existsSync(p)) continue;
-  try {
-    const auth = JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, ""));
-    key = (auth && ((auth.openllamas && auth.openllamas.key) || (auth.hx && auth.hx.key))) || "";
-    if (key) break;
-  } catch { /* 下一个候选 */ }
+const specs = [];
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === "--model") {
+    const value = argv[i + 1];
+    if (!value || value.startsWith("--")) { console.error("--model 缺参数"); process.exit(2); }
+    specs.push(value); i++; continue;
+  }
+  if (a.startsWith("--model=")) { specs.push(a.slice("--model=".length)); continue; }
+  if (a.startsWith("--")) { console.error(`未知选项：${a}`); process.exit(2); }
+  specs.push(a);
+}
+
+const { prov, opts, baseURL, key } = loadProbeConfig();
+
+if (!prov) {
+  console.log("NO_PROVIDER\uFF1A\u8BF7\u68C0\u67E5 KILO_CONFIG_DIR/XDG_CONFIG_HOME \u4E0B\u7684 kilo.json");
+  process.exit(1);
 }
 console.log("baseURL:", baseURL, "| keyFound:", Boolean(key));
 if (!baseURL || !key) process.exit(1);
@@ -111,19 +109,8 @@ const png = textPanelPng(CODE);
 const dataUri = "data:image/png;base64," + png.toString("base64");
 console.log(`=== VISION TEXT PROBE (${png.length} bytes PNG, expect ${CODE}) ===`);
 
-// ── 参数：--model 可选，位置参数同样接受；无参默认 qwen4-max ──
-const argv = process.argv.slice(2);
-const specs = [];
-for (let i = 0; i < argv.length; i++) {
-  const a = argv[i];
-  if (a === "--model") {
-    if (argv[i + 1]) specs.push(argv[++i]);
-    continue;
-  }
-  if (a.startsWith("--model=")) { specs.push(a.slice("--model=".length)); continue; }
-  if (!a.startsWith("--")) specs.push(a);
-}
-if (specs.length === 0) specs.push("qwen4-max");
+// ── 参数已在配置读取前解析并校验；无参默认 kimi-k3.1-pro ──
+if (specs.length === 0) specs.push("kimi-k3.1-pro");
 
 for (const spec of specs) {
   const at = spec.indexOf("@");
@@ -144,16 +131,15 @@ for (const spec of specs) {
   if (effort) body.reasoning_effort = effort;
   const label = effort ? `${model}@${effort}` : model;
   const t0 = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error("probe-timeout-45s")), 45000);
   try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(new Error("probe-timeout-45s")), 45000);
     const r = await fetch(baseURL + "/chat/completions", {
       method: "POST",
       headers: H,
       body: JSON.stringify(body),
       signal: ctl.signal,
     });
-    clearTimeout(timer);
     const ms = Date.now() - t0;
     if (r.ok) {
       const j = await r.json().catch(() => ({}));
@@ -173,5 +159,7 @@ for (const spec of specs) {
     }
   } catch (e) {
     console.log(`ERR  ${label}  ${Date.now() - t0}ms  ${String((e && e.message) || e).slice(0, 140)}`);
+  } finally {
+    clearTimeout(timer);
   }
 }

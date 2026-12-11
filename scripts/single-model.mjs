@@ -136,6 +136,9 @@ function acquireLock(action, force) {
         // 不支持硬链接（FAT/exFAT 等）：退化为排他复制，同样不会覆盖既有锁。
         fs.copyFileSync(tmp, LOCK_PATH, fs.constants.COPYFILE_EXCL);
       }
+      // 成功路径 best-effort 清理临时文件：link/copy 完成后 tmp 已无用，
+      // 遗留会在 DATA_DIR 累积 lock.tmp-*（锁本身由 releaseLock 删除）。
+      try { fs.unlinkSync(tmp); } catch { /* 清理失败不影响已持有的锁 */ }
       return token;
     } catch (e) {
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
@@ -246,6 +249,9 @@ function applySingleModelConfig(base, { model, variant } = {}) {
   if (selectedVariant && !Object.prototype.hasOwnProperty.call(variants, selectedVariant)) {
     throw new Error(`模型 ${bare} 不存在 variant：${selectedVariant}`);
   }
+  if (!Object.prototype.hasOwnProperty.call(variants, "low")) {
+    throw new Error(`模型 ${bare} 缺少自动压缩所需 variant：low`);
+  }
 
   const full = `${PROVIDER_ID}/${bare}`;
   cfg.model = full;
@@ -309,6 +315,9 @@ function applySingleModelConfig(base, { model, variant } = {}) {
   if (selectedVariant) cfg.agent.single.variant = selectedVariant;
   else delete cfg.agent.single.variant;
   delete cfg.agent.single.hidden;
+  // 压缩是摘要任务：即使执行/审查选择 max，也固定 low，避免严格档无 failover/reasoningGate
+  // 时推理吃满摘要预算。模型仍保持唯一选定模型。
+  cfg.agent.compaction = { ...(cfg.agent.compaction ?? {}), model: full, variant: "low" };
 
   const options = provider.options && typeof provider.options === "object" ? provider.options : {};
   const failover = options.failover && typeof options.failover === "object" ? options.failover : {};
@@ -339,13 +348,19 @@ function applySingleModelConfig(base, { model, variant } = {}) {
       positive_fallbacks: [],
       negative_fallbacks: [],
       aggregator_fallbacks: [],
+      // 严格档固定三席调用：运行层在 single 钉扎下本就会禁用 boundary 席，配置层必须同步清空，
+      // 否则注册表收敛后 boundary/boundary_fallbacks 仍指向已移除模型（悬空引用），
+      // 且 reviewerFingerprint 会带上 phantom boundary 段。
+      boundary: "",
+      boundary_fallbacks: [],
     },
   };
 
   const targetCopy = structuredClone(target);
-  targetCopy.variants = selectedVariant
-    ? { [selectedVariant]: structuredClone(variants[selectedVariant]) }
-    : {};
+  targetCopy.variants = {
+    ...(selectedVariant ? { [selectedVariant]: structuredClone(variants[selectedVariant]) } : {}),
+    low: structuredClone(variants.low),
+  };
   provider.models = { [bare]: targetCopy };
 
   validatePinnedConfig(cfg, { model: bare, variant: selectedVariant });
@@ -387,7 +402,8 @@ function validatePinnedConfig(cfg, { model, variant } = {}) {
   for (const [name, agent] of Object.entries(cfg?.agent && typeof cfg.agent === "object" ? cfg.agent : {})) {
     if (!agent || typeof agent !== "object") continue;
     same(agent.model, full, `agent.${name}.model`);
-    if (variant) same(agent.variant, variant, `agent.${name}.variant`);
+    if (name === "compaction") same(agent.variant, "low", "agent.compaction.variant（自动压缩固定低档位）");
+    else if (variant) same(agent.variant, variant, `agent.${name}.variant`);
     else if (Object.prototype.hasOwnProperty.call(agent, "variant")) fail(`agent.${name}.variant 应删除`);
     if (name !== "single") {
       same(agent.mode, "subagent", `agent.${name}.mode`);
@@ -422,14 +438,23 @@ function validatePinnedConfig(cfg, { model, variant } = {}) {
     const list = options?.dual_review?.[key];
     if (!Array.isArray(list) || list.length !== 0) fail(`provider.options.dual_review.${key} 必须为空`);
   }
+  // 严格档边界席必须关闭（运行层 pin 时本就禁用，保持 3 次调用口径）：
+  // 非空 boundary 会在模型注册表收敛后成为悬空引用，并让审查缓存指纹带上 phantom boundary 段。
+  const boundary = options?.dual_review?.boundary;
+  if (boundary !== undefined && boundary !== "") {
+    fail("provider.options.dual_review.boundary 必须清空（严格档禁用边界席）");
+  }
+  const boundaryFallbacks = options?.dual_review?.boundary_fallbacks;
+  if (!Array.isArray(boundaryFallbacks) || boundaryFallbacks.length !== 0) {
+    fail("provider.options.dual_review.boundary_fallbacks 必须为空");
+  }
 
   const modelKeys = Object.keys(provider?.models && typeof provider.models === "object" ? provider.models : {});
   if (modelKeys.length !== 1 || modelKeys[0] !== bare) fail(`provider.models 必须仅保留 ${bare}`);
-  const targetVariants = Object.keys(provider?.models?.[bare]?.variants ?? {});
-  if (variant) {
-    if (targetVariants.length !== 1 || targetVariants[0] !== variant) fail(`模型 variants 必须仅保留 ${variant}`);
-  } else if (targetVariants.length !== 0) {
-    fail("未指定 variant 时模型 variants 必须清空");
+  const targetVariants = Object.keys(provider?.models?.[bare]?.variants ?? {}).sort();
+  const expectedVariants = [...new Set([...(variant ? [variant] : []), "low"])].sort();
+  if (JSON.stringify(targetVariants) !== JSON.stringify(expectedVariants)) {
+    fail(`模型 variants 必须保留 ${expectedVariants.join("/")}（执行档 + 自动压缩 low）`);
   }
   return true;
 }

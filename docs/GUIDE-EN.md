@@ -146,7 +146,7 @@ All concrete bindings live in `kilo.json.tmpl`. The models there are the author'
 | What to change | Field |
 |----------------|-------|
 | Default main model | Top-level `model` |
-| Light-task / subagent default | `small_model` / `subagent_model` |
+| Light-task / subagent / memory auto-save default | `small_model` / `subagent_model` / `memory_model` |
 | Planning, execution, review and other roles | `agent.<name>.model`; reasoning effort uses `variant` |
 | Gateway URL | `provider.openllamas.options.baseURL` |
 | Failover backup list | `provider.openllamas.options.failover.chain.models` |

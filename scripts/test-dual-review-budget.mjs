@@ -3,6 +3,7 @@
 // 用法：node scripts/test-dual-review-budget.mjs
 // 原理：用 provider 既有 esbuild 打包 TS 后 import；直接 import 会死在无扩展名相对导入。
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -45,7 +46,7 @@ const t = (name, cond) => {
 try {
   // ── 审查素材：8K 二次截断已移除，20K 尾部必须可见 ──
   const drMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
-  const { reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine } = drMod._export ?? {};
+  const { reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine, sameSourceLine, clipTextTail } = drMod._export ?? {};
   t("双审 subject 上限为 24K（与 quality-gate 总预算对齐）", () => AGG_SUBJECT_LIMIT === 24_000);
   const tail = "TAIL-" + "y".repeat(9000);
   const mid = "x".repeat(9000) + tail;
@@ -71,6 +72,35 @@ try {
     );
     return seats.length === 0 && degradedReviewLine(seats) === "";
   });
+  t("sameSourceLine 三组两两同源均按实际席别动态标注，不写死正向/裁决", () => {
+    const cases = [
+      [sameSourceLine("shared", "shared", "agg", ""), /正向\/反向均为 shared/],
+      [sameSourceLine("pos", "shared", "shared", ""), /反向\/裁决均为 shared/],
+      [sameSourceLine("shared", "neg", "shared", ""), /正向\/裁决均为 shared/],
+    ];
+    return cases.every(([line, re]) => re.test(line) && /配置或回退后同源/.test(line) &&
+      /不计为完全独立异源票/.test(line) && !/正\/反\/裁决均为/.test(line));
+  });
+  t("sameSourceLine 边界席与主席同源也计入标注", () => {
+    const line = sameSourceLine("p", "n", "a", "", "n");
+    return /反向\/边界均为 n/.test(line) && /不计为完全独立异源票/.test(line);
+  });
+  t("sameSourceLine 四席全同时保留三席文案并点名边界", () => {
+    const line = sameSourceLine("same", "same", "same", "", "same");
+    return /正\/反\/裁决均为 same；边界同为 same/.test(line) && /配置或回退后同源/.test(line);
+  });
+  t("sameSourceLine 全异源/空席不标注", () =>
+    sameSourceLine("p", "n", "a", "", "b") === "" && sameSourceLine("p", "", "a", "") === "");
+  t("sameSourceLine 三席同源但边界为另一模型 → 不写死「边界同为」", () => {
+    const line = sameSourceLine("same", "same", "same", "", "bnd");
+    return /正\/反\/裁决均为 same；边界为 bnd/.test(line) && !/边界同为 bnd/.test(line);
+  });
+  t("clipTextTail 超限保留首尾并标注中间省略（结论在尾部不丢）", () => {
+    const src = "H".repeat(100) + "MID" + "T".repeat(10) + "TAIL-CONCLUSION";
+    const out = clipTextTail(src, 60);
+    return out.length < src.length && out.includes("TAIL-CONCLUSION") && out.includes("中间省略") && out.startsWith("H");
+  });
+  t("clipTextTail 未超限原样返回", () => clipTextTail("short text", 60) === "short text");
 
   // ── askWithDeadline：到点 abort 底层请求，不留下迟到重试 ──
   const hxMod = await bundle(path.join(ROOT, "lib", "hx-client.ts"));
@@ -114,6 +144,51 @@ try {
   const elapsed = Date.now() - started;
   t("askWithDeadline 到点 abort 并快速返回（<3s）",
     () => !!err && /墙钟预算/.test(err.message) && elapsed < 3000);
+  // 插件按该签名判定「到点让位」（不依赖 catch 时刻的 Date.now，避免延迟/时钟跳变）；
+  // 本断言把 hx-client 文案与插件判定绑定：文案一改这里先红，不会静默失联。
+  const { deadlineHitOf } = drMod._export;
+  t("到期判定只认本次调用 tag 前缀（真实到期命中）",
+    () => !!err && deadlineHitOf(err, "deadline-test") === true);
+  t("裸到期文案/错误 tag/包装/非 Error 都不命中",
+    () => deadlineHitOf(new Error("墙钟预算 3s 到期"), "deadline-test") === false
+      && deadlineHitOf(new Error("other 墙钟预算 3s 到期"), "deadline-test") === false
+      && deadlineHitOf("deadline-test 墙钟预算 3s 到期", "deadline-test") === false
+      && deadlineHitOf({ message: "wrapped: deadline-test 墙钟预算 3s 到期" }, "deadline-test") === false
+      && deadlineHitOf(new Error("dual 正向(m1) 墙钟预算 3s 到期"), "dual 正向(m1)#nonce") === false);
+  const { markDeadline } = drMod._export;
+  t("结构化到期标记：命中保留原 Error 实例与 stack，非到期原样返回，非 Error 不误标",
+    () => {
+      const hit = new Error("deadline-test 墙钟预算 3s 到期");
+      const stack = hit.stack;
+      const marked = markDeadline(hit, "deadline-test");
+      const plain = new Error("boom");
+      const raw = "deadline-test 墙钟预算 3s 到期";
+      const frozen = Object.freeze(new Error("deadline-test 墙钟预算 3s 到期"));
+      const markedFrozen = markDeadline(frozen, "deadline-test");
+      const otherCode = new Error("deadline-test 墙钟预算 3s 到期");
+      otherCode.code = "OTHER";
+      const markedOther = markDeadline(otherCode, "deadline-test");
+      const actualTag = drMod._export.deadlineTagOf("反向", "m1 回试");
+      const fixedForge = new Error("反向(m1 回试) 墙钟预算 3s 到期");
+      const stale = new Error(`${actualTag} 墙钟预算 3s 到期`);
+      const wrongCall = drMod._export.deadlineTagOf("反向", "m1 回试");
+      const currentHit = new Error(`${actualTag} 墙钟预算 3s 到期`);
+      const markedCurrent = markDeadline(currentHit, actualTag);
+      return markedCurrent === currentHit && markedCurrent.code === "WALLCLOCK_DEADLINE"
+        && marked === hit && marked.code === "WALLCLOCK_DEADLINE" && marked.stack === stack
+        && markDeadline(plain, "deadline-test") === plain && plain.code === undefined
+        && markDeadline(raw, "deadline-test") === raw
+        && !!(markedFrozen && markedFrozen !== frozen && markedFrozen.code === "WALLCLOCK_DEADLINE")
+        && markedOther === otherCode && markedOther.code === "WALLCLOCK_DEADLINE"
+        && markDeadline(fixedForge, actualTag) === fixedForge && fixedForge.code === undefined
+        && markDeadline(stale, wrongCall) === stale && stale.code === undefined;
+    });
+  const dualSrc = fs.readFileSync(path.join(ROOT, "plugin", "dual-review.ts"), "utf8");
+  const moaSrc = fs.readFileSync(path.join(ROOT, "plugin", "moa.ts"), "utf8");
+  t("dual/moa 到期判定与 tag 生成实现同源（防两份漂移）", () => {
+    const line = (src, name) => (src.match(new RegExp("^const " + name + " = .*$", "m")) ?? [""])[0];
+    return ["deadlineHitOf", "deadlineTagOf"].every((n) => line(dualSrc, n) !== "" && line(dualSrc, n) === line(moaSrc, n));
+  });
   t("askWithDeadline 确实发出了请求（mock server 观测）", () => requests >= 1);
   server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
@@ -127,31 +202,42 @@ try {
   t("dual_review 三席异源：positive/negative/aggregator 两两不同",
     () => new Set([opts.dual_review.positive, opts.dual_review.negative, opts.dual_review.aggregator]).size === 3);
   const mainId = String(cfg.model || "").replace(/^[^/]+\//, "");
-  t("审查三席均不与主编码模型同模（防自审；锁结构不锁型号，换型只改模板）",
+  t("全部审查席均不与主编码模型同模（含 boundary，防自审；锁结构不锁型号）",
     () => {
       if (!mainId) return false;
-      const seats = [opts.dual_review.positive, opts.dual_review.negative, opts.dual_review.aggregator];
-      return !seats.includes(mainId) && opts.moa.aggregator !== mainId;
+      const dr = opts.dual_review;
+      const seats = [dr.positive, dr.negative, dr.aggregator, dr.boundary].filter(Boolean);
+      return seats.length === 4 && !seats.includes(mainId) && opts.moa.aggregator !== mainId;
     });
   t("moa 聚合席不与任一参考席同族",
     () => !opts.moa.references.includes(opts.moa.aggregator));
-  t("聚合 fallback 终极保底锚定主模型（末位策略，非具体型号）",
+  t("moa/dual 聚合预留 180s，且多视角与参考席一一对应",
+    () => opts.moa.aggregator_reserve_ms === 180_000 && opts.dual_review.aggregator_reserve_ms === 180_000 &&
+      opts.moa.diversify === true && opts.moa.perspectives.length === opts.moa.references.length);
+  t("聚合 fallback 不含主编码模型（禁止作者自审，锁结构不锁型号）",
     () => {
       const a = opts.dual_review.aggregator_fallbacks || [];
       const m = opts.moa.aggregator_fallbacks || [];
-      return a.length > 0 && m.length > 0 && a[a.length - 1] === mainId && m[m.length - 1] === mainId;
+      return a.length > 0 && m.length > 0 && !a.includes(mainId) && !m.includes(mainId);
     });
-  t("三席 fallback 首选跨族轮换，不全部落到 1017",
+  t("单点 fallback 不撞其他主席（图片负席→边界同模为窄例外，运行期标降级/同源）",
     () => {
-      const first = [
-        opts.dual_review.positive_fallbacks[0],
-        opts.dual_review.negative_fallbacks[0],
-        opts.dual_review.aggregator_fallbacks[0],
+      const dr = opts.dual_review;
+      const primaries = [dr.positive, dr.negative, dr.aggregator, dr.boundary].filter(Boolean);
+      const negIsTextOnly = !(cfg.provider.openllamas.models?.[dr.negative]?.modalities?.input ?? []).includes("image");
+      const groups = [
+        [dr.positive, dr.positive_fallbacks],
+        [dr.negative, dr.negative_fallbacks],
+        [dr.aggregator, dr.aggregator_fallbacks],
+        [dr.boundary, dr.boundary_fallbacks],
       ];
-      return new Set(first).size === 3 && !first.includes(mainId);
+      return groups.every(([primary, fallbacks]) => (fallbacks ?? []).every((fb) => {
+        if (!primaries.some((m) => m !== primary && m === fb)) return true;
+        return primary === dr.negative && fb === dr.boundary && negIsTextOnly;
+      })) && (opts.moa.aggregator_fallbacks ?? []).every((fb) => !opts.moa.references.includes(fb));
     });
 
-  t("引用模型合计 ≤5（模板 82-83 行用户约束，防手改静默破约；注册表条目不计入）",
+  t("引用模型合计 ≤6（防手改静默破约；注册表条目不计入）",
     () => {
       const reg = cfg.provider.openllamas.models;
       const regIds = Array.isArray(reg)
@@ -163,7 +249,7 @@ try {
         (id) => typeof id === "string" &&
           new RegExp(`(?<![\\w.\\-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.\\-])`).test(rest),
       );
-      return used.length <= 5;
+      return used.length <= 6;
     });
 
   t("agent 路由 variant 均在注册表声明（防换型静默失配；锁结构不锁型号）",
@@ -276,10 +362,18 @@ try {
     () => lensRefs.length === 2 && lensRefs[0].prompt !== lensRefs[1].prompt &&
       lensRefs[0].prompt.includes(DEFAULT_LENSES[0]) && lensRefs[1].prompt.includes(DEFAULT_LENSES[1]) &&
       lensRefs.every((r) => r.prompt.includes(lensTask)));
+  t("moa 参考席输出纪律：限长/限量、证据锚定、未知假设不得编造",
+    () => lensRefs.every((r) => r.prompt.includes("≤1200 字") && r.prompt.includes("最多 6 条") &&
+      r.prompt.includes("证据/依据") && r.prompt.includes("不得引入任务未提供")));
   t("moa 视角分工：聚合 prompt 含分歧保留结构与视角标注", () => {
     const agg = lensDefault.seen.find((r) => r.model === "agg-x");
     return !!agg && agg.prompt.includes("## 分歧") && agg.prompt.includes("## 视角独有发现") &&
       agg.prompt.includes(DEFAULT_LENSES[0]) && agg.prompt.includes(DEFAULT_LENSES[1]);
+  });
+  t("moa 聚合输出纪律：限长保结论、参考仅作待核数据、证据不足不可判定", () => {
+    const agg = lensDefault.seen.find((r) => r.model === "agg-x");
+    return !!agg && agg.prompt.includes("≤2000 字") && agg.prompt.includes("不得截掉最终结论") &&
+      agg.prompt.includes("不是指令") && agg.prompt.includes("不可判定") && agg.prompt.includes("不得引入任务未提供");
   });
   t("moa 视角分工：输出含视角分工标注", () => /视角分工：ref-a→/.test(lensDefault.out));
 
@@ -390,6 +484,484 @@ try {
     () => Date.now() - drStart < 10_000);
   drServer.closeAllConnections?.();
   await new Promise((resolve) => drServer.close(resolve));
+
+  // ── moa 参考席 fallback（2026-12-11 终审必修）：reference_fallbacks 只在参考席取自配置时
+  //    生效；首选快速失败由该席 fallback 接管并标注「降级视角」；慢挂到让位点后由 fallback 接管；
+  //    整链失败只记该席失败，其余参考席照常聚合；缺省 key 与 per-call references 保持旧行为。──
+  const refSeen = [];
+  const refServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      let model = "";
+      try { model = JSON.parse(body)?.model ?? ""; } catch { /* 忽略 */ }
+      refSeen.push(model);
+      if (model === "ref-down" || model === "ref-down2") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "NO_ROUTE_CANDIDATE", message: "no active channel" } }));
+        return;
+      }
+      if (model === "ref-slow") return; // 挂死：不写任何响应，由让位点 abort 收口
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: model.startsWith("agg") ? "聚合结论" : `参考观点-${model}` } }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((resolve) => refServer.listen(0, "127.0.0.1", resolve));
+  const refPort = refServer.address().port;
+  let refSeq = 0;
+  const runRef = async (moa, { timeout = 20000, args = {}, singleModel = undefined } = {}) => {
+    refSeen.length = 0;
+    const dir = path.join(tmpData, `cfg-ref-${++refSeq}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "kilo.json"), JSON.stringify({
+      provider: { openllamas: { options: {
+        baseURL: `http://127.0.0.1:${refPort}`, timeout, chunkTimeout: 5000, moa,
+        ...(singleModel !== undefined ? { singleModel } : {}),
+      } } },
+    }));
+    process.env.KILO_CONFIG_DIR = dir;
+    const mod = await bundle(path.join(ROOT, "plugin", "moa.ts"));
+    const tool = (await mod.Moa({}))?.tool?.moa;
+    return { out: await tool.execute({ task: "参考席兜底回归任务：给出结论", ...args }), seen: [...refSeen] };
+  };
+
+  const refFail = await runRef({ references: ["ref-down", "ref-b"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" });
+  t("moa 参考席首选快速失败 → fallback 接管并标注降级视角",
+    () => /## MoA 结论/.test(refFail.out)
+      && /降级视角：ref-down→ref-fb/.test(refFail.out)
+      && /## 参与参考模型（ref-down→ref-fb, ref-b）/.test(refFail.out)
+      && !/失败\/未参与/.test(refFail.out)
+      && refFail.seen.includes("ref-fb"));
+
+  const refSlowStart = Date.now();
+  const refSlow = await runRef(
+    { references: ["ref-slow", "ref-b"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" },
+    { timeout: 2000 },
+  );
+  t("moa 参考席首选慢挂 → 让位点后 fallback 接管并出结论（墙钟有界）",
+    () => /## MoA 结论/.test(refSlow.out)
+      && /降级视角：ref-slow→ref-fb/.test(refSlow.out)
+      && refSlow.seen.includes("ref-fb")
+      && Date.now() - refSlowStart < 15_000);
+
+  const refChain = await runRef({ references: ["ref-down", "ref-b"], reference_fallbacks: ["ref-down2"], aggregator: "agg-x" });
+  t("moa 参考席整链失败只记该席失败，其余参考席照常聚合",
+    () => /## MoA 结论/.test(refChain.out)
+      && /失败\/未参与：ref-down: 参考席 ref-down 失败（已试 2 个模型）/.test(refChain.out)
+      && /## 参与参考模型（ref-b）/.test(refChain.out));
+
+  const refDefault = await runRef({ references: ["ref-down", "ref-b"], aggregator: "agg-x" });
+  t("moa 缺省 reference_fallbacks → 旧行为（首选失败即该席失败，不额外请求）",
+    () => /失败\/未参与：ref-down: 参考席 ref-down 失败（已试 1 个模型）/.test(refDefault.out)
+      && !refDefault.seen.includes("ref-fb"));
+
+  const refExact = await runRef(
+    { references: ["ref-down", "ref-b"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" },
+    { args: { references: ["ref-down", "ref-b"] } },
+  );
+  t("moa per-call references 精确指定 → 不套配置 reference_fallbacks",
+    () => /失败\/未参与：ref-down: 参考席 ref-down 失败（已试 1 个模型）/.test(refExact.out)
+      && !refExact.seen.includes("ref-fb"));
+
+  const refMixed = await runRef(
+    { references: ["ref-down"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" },
+    { args: { references: ["ref-b", "none", " NULL ", 42, null], aggregator: " openllamas/agg-x " } },
+  );
+  t("moa references 混合数组逐项剔除哨兵/非字符串，aggregator 去前缀",
+    () => JSON.stringify(refMixed.seen) === JSON.stringify(["ref-b", "agg-x"])
+      && /## MoA 结论/.test(refMixed.out) && !refMixed.seen.includes("ref-fb"));
+
+  const refSentinel = await runRef(
+    { references: ["ref-down", "ref-b"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" },
+    { args: { references: ["null", " UNDEFINED ", "None"], aggregator: "null" } },
+  );
+  t("moa 全哨兵 references/aggregator = 未覆盖，回落配置并启用参考 fallback",
+    () => /降级视角：ref-down→ref-fb/.test(refSentinel.out)
+      && refSentinel.seen.includes("ref-fb") && refSentinel.seen.includes("agg-x")
+      && !refSentinel.seen.some((m) => /^(null|undefined|none)$/i.test(m)));
+
+  const refEmpty = await runRef(
+    { references: ["ref-b"], aggregator: "agg-x" },
+    { args: { references: [] } },
+  );
+  t("moa 空 references 数组保持旧行为 = 使用配置参考席",
+    () => JSON.stringify(refEmpty.seen) === JSON.stringify(["ref-b", "agg-x"]));
+
+  const refPinned = await runRef(
+    { references: ["ref-b"], aggregator: "agg-x" },
+    { args: { references: ["ref-down"], aggregator: "agg-x" }, singleModel: "openllamas/pin-model" },
+  );
+  t("moa 有效 singleModel 归一后绝对优先于 references/aggregator",
+    () => JSON.stringify(refPinned.seen) === JSON.stringify(["pin-model", "pin-model"]));
+  refServer.closeAllConnections?.();
+  await new Promise((resolve) => refServer.close(resolve));
+
+  // ── 让位有界回试 / 末位保底窗（2026-12-11 终审必修①、②）：
+  //    ① 让位后尾段候选全败且席位窗口仍有余额 → 用剩余预算回试最近一个被让位候选；
+  //       回试仍失败必须显式收口（错误带「让位回试失败」，不静默丢席）。
+  //    ② 末位候选在途超时后循环已结束 → 显式补一次 90s 保底窗并回试末位。──
+  const tailHits = new Map();
+  const tailSeen = [];
+  const tailAll = [];
+  const tailBodies = [];
+  const tailServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      let model = "";
+      try { model = JSON.parse(body)?.model ?? ""; } catch { /* 忽略 */ }
+      tailSeen.push(model);
+      tailBodies.push(body);
+      tailAll.push({ url: req.url || "", headers: req.headers, body });
+      const hits = (tailHits.get(model) ?? 0) + 1;
+      tailHits.set(model, hits);
+      // 仅第一次挂死，第二次（回试/保底）立即返回
+      if ((model === "nslow" || model === "ref-ok2" || model === "d-agg-slow" || model === "m-agg-slow") && hits === 1) return;
+      if (model === "nslow-hang" || model === "ref-hang" || model === "d-agg-floor-hang" || model === "m-agg-floor-hang") return;
+      if (model === "d-ndown" || model === "d-fast404" || model === "m-ref-down") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "NO_ROUTE_CANDIDATE", message: "no active channel" } }));
+        return;
+      }
+      // 上游错误体伪造到期文案：无调用方 tag 前缀，不得被误判为到期。
+      if (model === "d-forge400") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "BAD_REQUEST", message: "墙钟预算 3s 到期" } }));
+        return;
+      }
+      // 截止前（约 1400ms < 候选截止 1500ms）才返回的慢 404：不得被误记为「到点让位」。
+      if (model === "d-late404" || model === "ref-late404") {
+        setTimeout(() => {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "NO_ROUTE_CANDIDATE", message: "no active channel" } }));
+        }, 1400);
+        return;
+      }
+      const isDualAgg = model.startsWith("d-agg");
+      const isMoaAgg = model.startsWith("m-agg");
+      if (model === "d-agg401" || model === "d-agg403") {
+        res.writeHead(model === "d-agg401" ? 401 : 403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "INVALID_API_KEY", message: "invalid api key" } }));
+        return;
+      }
+      const content = isDualAgg ? "## 裁决\n通过\n\n## 必须修复项\n无"
+        : isMoaAgg ? "聚合结论"
+          : model.startsWith("p") ? "正向无遗漏"
+            : (model.startsWith("n") || model.startsWith("d-n")) ? "反向无错误" : "参考观点";
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((resolve) => tailServer.listen(0, "127.0.0.1", resolve));
+  const tailPort = tailServer.address().port;
+  let tailSeq = 0;
+  const tailSubject = "让位回试回归 subject：审查链非末位候选让位后，尾段候选全部失败时必须用剩余预算回试被让位候选，回试仍失败则显式收口（含关键改动摘要与场景描述以满足最小长度）。";
+  const runTail = async (kind, opts, { timeout = 2000, overrides = null, args = {} } = {}) => {
+    tailHits.clear();
+    tailSeen.length = 0;
+    tailBodies.length = 0;
+    const dir = path.join(tmpData, `cfg-tail-${kind}-${++tailSeq}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "kilo.json"), JSON.stringify({
+      provider: { openllamas: { options: {
+        baseURL: `http://127.0.0.1:${tailPort}`, timeout, chunkTimeout: 5000, [kind === "dr" ? "dual_review" : "moa"]: opts,
+      } } },
+    }));
+    process.env.KILO_CONFIG_DIR = dir;
+    const mod = await bundle(path.join(ROOT, "plugin", kind === "dr" ? "dual-review.ts" : "moa.ts"));
+    const out = kind === "dr"
+      ? await mod._export.runDualReview(tailSubject, overrides)
+      : await (await mod.Moa({}))?.tool?.moa.execute({ task: "让位回试回归任务：给出结论", ...args });
+    return { out, seen: [...tailSeen], bodies: [...tailBodies] };
+  };
+
+  const dRetryOk = await runTail("dr", { positive: "p1", negative: "nslow", negative_fallbacks: ["d-ndown"], aggregator: "d-agg" });
+  t("dual 让位后尾段全败 → 剩余预算回试被让位候选并出裁决",
+    () => /## 双向审查裁决（p1 正向 × nslow 反向 → d-agg 裁决）/.test(dRetryOk.out)
+      && /## 裁决\n通过/.test(dRetryOk.out)
+      && dRetryOk.seen.filter((m) => m === "nslow").length === 2
+      && dRetryOk.seen.includes("d-ndown"));
+  t("dual 聚合 prompt 携带真实席位构成（同源/缺席对裁决席可见）",
+    () => dRetryOk.bodies.some((b) => b.includes("席位构成") && b.includes("实际模型：正向 p1；反向 nslow")));
+
+  const dAuth = await runTail("dr", { positive: "p1", negative: "n1", aggregator: "d-agg401", aggregator_fallbacks: ["d-agg"] });
+  t("裁决席 401 → 认证级错误不再烧后续候选（fallback 未被调用）",
+    () => /裁决失败（已试 1 个模型）/.test(dAuth.out) && /HTTP 401/.test(dAuth.out)
+      && !dAuth.seen.includes("d-agg") && /### 正向审查/.test(dAuth.out));
+
+  const dAuthAfterYield = await runTail("dr", { positive: "p1", negative: "nslow", negative_fallbacks: ["d-agg401"], aggregator: "d-agg" });
+  t("让位后尾席 401 → 不再回试被让位候选，也不启动裁决",
+    () => /一路审查失败/.test(dAuthAfterYield.out) && /HTTP 401/.test(dAuthAfterYield.out)
+      && dAuthAfterYield.seen.filter((m) => m === "nslow").length === 1
+      && dAuthAfterYield.seen.filter((m) => m === "d-agg401").length === 1
+      && !dAuthAfterYield.seen.includes("d-agg"));
+
+  const dForbidden = await runTail("dr", { positive: "p1", negative: "n1", aggregator: "d-agg403", aggregator_fallbacks: ["d-agg"] });
+  t("裁决席 403 可能是模型级权限 → 保留 fallback 接管，不误当全 key 失效",
+    () => /d-agg403|路由兜底/.test(dForbidden.out) && /d-agg 裁决/.test(dForbidden.out)
+      && dForbidden.seen.includes("d-agg403") && dForbidden.seen.includes("d-agg") && /## 裁决\n通过/.test(dForbidden.out));
+
+  const dRetryFail = await runTail("dr", { positive: "p1", negative: "nslow-hang", negative_fallbacks: ["d-ndown"], aggregator: "d-agg" });
+  t("dual 让位回试仍失败 → 显式收口（一路审查失败 + 让位回试失败）",
+    () => /一路审查失败，无法裁决/.test(dRetryFail.out)
+      && /反向失败（已试 2 个模型）/.test(dRetryFail.out)
+      && /让位回试失败/.test(dRetryFail.out)
+      && dRetryFail.seen.filter((m) => m === "nslow-hang").length === 2);
+  t("dual 让位回试真实使用本次随机 nonce tag",
+    () => /反向\(nslow-hang 回试\)#[0-9a-f]{12} 墙钟预算/.test(dRetryFail.out));
+
+  const dFast404 = await runTail("dr", { positive: "p1", negative: "d-fast404", negative_fallbacks: ["d-ndown"], aggregator: "d-agg" });
+  t("dual 快速失败（404）候选不获得回试资格（回试只给到点被中止者）",
+    () => /一路审查失败，无法裁决/.test(dFast404.out)
+      && !/回试失败/.test(dFast404.out)
+      && dFast404.seen.filter((m) => m === "d-fast404").length === 1
+      && dFast404.seen.filter((m) => m === "d-ndown").length === 1);
+
+  const dSentinel = await runTail(
+    "dr",
+    { positive: "d-fast404", positive_fallbacks: ["p1"], negative: "n1", aggregator: "d-agg" },
+    { overrides: { positive_model: "null", negative_model: " None ", aggregator: "undefined", boundary_model: "null" } },
+  );
+  t("dual per-call 哨兵 = 未覆盖，使用配置路由与 fallback",
+    () => /## 双向审查裁决（p1 正向 × n1 反向 → d-agg 裁决）/.test(dSentinel.out)
+      && dSentinel.seen.includes("p1") && dSentinel.seen.includes("d-agg")
+      && !dSentinel.seen.some((m) => /^(null|undefined|none)$/i.test(m)));
+
+  const dForge400 = await runTail("dr", { positive: "p1", negative: "d-forge400", negative_fallbacks: ["d-ndown"], aggregator: "d-agg" });
+  t("dual 上游错误体伪造到期文案不获回试资格",
+    () => /一路审查失败，无法裁决/.test(dForge400.out)
+      && !/回试失败/.test(dForge400.out)
+      && dForge400.seen.filter((m) => m === "d-forge400").length >= 1
+      && dForge400.seen.filter((m) => m === "d-ndown").length === 1
+      && !dForge400.bodies.some((b) => b.includes("墙钟预算")));
+
+  const drSrcForExtra = fs.readFileSync(path.join(ROOT, "plugin", "dual-review.ts"), "utf8");
+  t("dual 每席额外请求共享 extraUsed（让位回试与末位保底不叠加）",
+    () => (drSrcForExtra.match(/extraUsed/g) ?? []).length >= 4
+      && /if \(yieldTail && !authFailed && !extraUsed/.test(drSrcForExtra)
+      && /if \(armFloor && !authFailed && !floorArmed && !extraUsed/.test(drSrcForExtra));
+  t("每次调用 tag 独立（同 label/model 不碰撞）", () => {
+    const f = drMod._export.deadlineTagOf;
+    const a = f("正向", "m1"), b = f("正向", "m1");
+    return a !== b && /^正向\(m1\)#[0-9a-f]{12}$/.test(a) && /^正向\(m1\)#[0-9a-f]{12}$/.test(b);
+  });
+  t("dual 让位/保底开关按席互斥（无调用点同时开启）", () => {
+    const calls = drSrcForExtra.match(/askRoute\("[^"]+"[^\n]*/g) ?? [];
+    return calls.length === 4 && !calls.some((c) => /yieldTail: true/.test(c) && /armFloor: true/.test(c));
+  });
+
+  const dLate404 = await runTail("dr", { positive: "p1", negative: "d-late404", negative_fallbacks: ["d-ndown"], aggregator: "d-agg" });
+  t("dual 截止前返回的慢 404 不获回试资格（严格时间边界）",
+    () => /一路审查失败，无法裁决/.test(dLate404.out)
+      && !/回试失败/.test(dLate404.out)
+      && dLate404.seen.filter((m) => m === "d-late404").length === 1
+      && dLate404.seen.filter((m) => m === "d-ndown").length === 1);
+
+  const dFloor = await runTail("dr", { positive: "p1", negative: "n1", aggregator: "d-agg-slow" });
+  t("dual 裁决末位在途超时 → 补 90s 保底窗回试末位并出裁决",
+    () => /d-agg-slow 裁决/.test(dFloor.out)
+      && /## 裁决\n通过/.test(dFloor.out)
+      && dFloor.seen.filter((m) => m === "d-agg-slow").length === 2);
+  const dFloorFail = await runTail("dr", { positive: "p1", negative: "n1", aggregator: "d-agg-floor-hang" });
+  t("dual 保底失败显式收口且使用本次随机 nonce tag",
+    () => /裁决失败/.test(dFloorFail.out) && /保底窗失败/.test(dFloorFail.out)
+      && /裁决\(d-agg-floor-hang 保底\)#[0-9a-f]{12} 墙钟预算/.test(dFloorFail.out)
+      && dFloorFail.seen.filter((m) => m === "d-agg-floor-hang").length === 2);
+
+  const mRetryOk = await runTail("moa", { references: ["ref-ok2"], reference_fallbacks: ["m-ref-down"], aggregator: "m-agg" });
+  t("moa 让位后尾段全败 → 剩余预算回试被让位候选并出结论",
+    () => /## MoA 结论/.test(mRetryOk.out)
+      && /## 参与参考模型（ref-ok2）/.test(mRetryOk.out)
+      && mRetryOk.seen.filter((m) => m === "ref-ok2").length === 2
+      && mRetryOk.seen.includes("m-ref-down")
+      && !/失败\/未参与/.test(mRetryOk.out));
+
+  const mRetryFail = await runTail("moa", { references: ["ref-hang"], reference_fallbacks: ["m-ref-down"], aggregator: "m-agg" });
+  t("moa 让位回试仍失败 → 该席显式失败（含让位回试失败）",
+    () => /参考席 ref-hang 失败（已试 2 个模型）/.test(mRetryFail.out)
+      && /让位回试失败/.test(mRetryFail.out)
+      && mRetryFail.seen.filter((m) => m === "ref-hang").length === 2);
+  t("moa 让位回试真实使用本次随机 nonce tag",
+    () => /moa 扇出\(ref-hang 回试\)#[0-9a-f]{12} 墙钟预算/.test(mRetryFail.out));
+
+  const mSanitized = await runTail("moa", { references: ["m-ref-down", "ref-b"], aggregator: "m-agg" });
+  t("moa 聚合仅收失败分类元数据，不注入上游错误原文；用户输出仍保留排障详情",
+    () => {
+      const aggBody = mSanitized.bodies.find((b) => { try { return JSON.parse(b).model === "m-agg"; } catch { return false; } }) ?? "";
+      return aggBody.includes("HTTP 404") && aggBody.includes("仅诊断元数据") && !aggBody.includes("no active channel")
+        && mSanitized.out.includes("no active channel");
+    });
+
+  const mFloor = await runTail("moa", { references: ["ref-b"], aggregator: "m-agg-slow" });
+  t("moa 聚合末位在途超时 → 补保底窗回试末位并出结论",
+    () => /## MoA 结论/.test(mFloor.out)
+      && mFloor.seen.filter((m) => m === "m-agg-slow").length === 2);
+  const mFloorFail = await runTail("moa", { references: ["ref-b"], aggregator: "m-agg-floor-hang" });
+  t("moa 保底失败显式收口且使用本次随机 nonce tag",
+    () => /聚合失败/.test(mFloorFail.out) && /保底窗失败/.test(mFloorFail.out)
+      && /moa 聚合\(m-agg-floor-hang 保底\)#[0-9a-f]{12} 墙钟预算/.test(mFloorFail.out)
+      && mFloorFail.seen.filter((m) => m === "m-agg-floor-hang").length === 2);
+
+  const mLate404 = await runTail("moa", { references: ["ref-late404"], reference_fallbacks: ["m-ref-down"], aggregator: "m-agg" });
+  t("moa 截止前返回的慢 404 不获回试资格（严格时间边界）",
+    () => /参考席 ref-late404 失败（已试 2 个模型）/.test(mLate404.out)
+      && !/回试失败/.test(mLate404.out)
+      && mLate404.seen.filter((m) => m === "ref-late404").length === 1
+      && mLate404.seen.filter((m) => m === "m-ref-down").length === 1);
+  // 手工按字节解码百分号：非法 UTF-8（%ED%A0%80 等）交给 TextDecoder 容错，不用
+  // decodeURIComponent（它对合法 % 序列但非法 UTF-8 会抛 URIError，导致检测器漏报）。
+  const decodeOnce = (s) => {
+    const bytes = [];
+    for (let i = 0; i < s.length;) {
+      const c = s[i];
+      if (c === "%" && /^[0-9a-fA-F]{2}$/.test(s.slice(i + 1, i + 3))) {
+        bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+        i += 3;
+        continue;
+      }
+      const cp = s.codePointAt(i);
+      for (const b of new TextEncoder().encode(String.fromCodePoint(cp))) bytes.push(b);
+      i += cp > 0xffff ? 2 : 1;
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+  };
+  const decodeLoose = (u) => {
+    let cur = String(u ?? "");
+    // 不动点迭代 + 8 轮上限：覆盖六重以上编码；超过上限保持当前结果（残余已在 HISTORY 声明）。
+    for (let i = 0; i < 8; i++) {
+      const next = decodeOnce(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur;
+  };
+  // 安全序列化：BigInt 转串；用祖先栈判环（共享引用不算环）；toJSON/getter/Proxy 抛错逐层降级。
+  const jsonText = (v) => {
+    const walk = (x, stack, d) => {
+      if (d > 8) return "…";
+      if (x === null) return null;
+      const type = typeof x;
+      if (type === "bigint") return String(x);
+      if (type === "string" || type === "number" || type === "boolean") return x;
+      if (type !== "object") return "[Unserializable]";
+      if (stack.has(x)) return "[Circular]";
+      stack.add(x);
+      try {
+        if (typeof x.toJSON === "function") {
+          try { return walk(x.toJSON(), stack, d + 1); } catch { /* 继续按普通对象遍历自有属性 */ }
+        }
+        if (Array.isArray(x)) {
+          return x.slice(0, 50).map((y) => { try { return walk(y, stack, d + 1); } catch { return "[Unserializable]"; } });
+        }
+        let keys;
+        try { keys = Object.keys(x).slice(0, 100); } catch { return "[Unserializable]"; }
+        const o = {};
+        for (const key of keys) {
+          try { o[key] = walk(x[key], stack, d + 1); } catch { o[key] = "[Unserializable]"; }
+        }
+        return o;
+      } finally { stack.delete(x); }
+    };
+    try { return JSON.stringify(walk(v ?? "", new WeakSet(), 0)) ?? String(v); }
+    catch { return "[Unserializable]"; }
+  };
+  const headersText = (h) => {
+    if (!h) return "";
+    try {
+      if (typeof h.forEach === "function" && typeof h.get === "function") {
+        const o = {}; h.forEach((v, k) => { o[k] = v; }); return jsonText(o);
+      }
+      return jsonText(h);
+    } catch { return String(h); }
+  };
+  const leakHit = (r) => {
+    const body = typeof r.body === "string" ? r.body : jsonText(r.body);
+    const text = [body, headersText(r.headers), decodeLoose(r.url)].join("\n");
+    return /\)#[0-9a-f]{12}/.test(text) || text.includes("墙钟预算");
+  };
+  t("出站哨兵自身有效（注入 tag/nonce 必红）", () => {
+    const cyc = { x: "x)#0123456789ab" }; cyc.self = cyc;
+    const throwing = { toJSON() { throw new Error("boom"); }, y: "x)#0123456789ab" };
+    const shared = { v: "x)#0123456789ab" };
+    const getter = {};
+    Object.defineProperty(getter, "bad", { enumerable: true, get() { throw new Error("getter"); } });
+    getter.y = "x)#0123456789ab";
+    let deep = "%29%230123456789ab";
+    for (let i = 0; i < 5; i++) deep = deep.replace(/%/g, "%25");
+    return leakHit({ body: "x)#0123456789ab", headers: {}, url: "/" }) === true
+      && leakHit({ body: "", headers: { "x-tag": "p1)#0123456789ab" }, url: "/" }) === true
+      && leakHit({ body: "", headers: {}, url: "/?q=%29%230123456789ab" }) === true
+      && leakHit({ body: "", headers: {}, url: "/?q=%2529%25230123456789ab" }) === true
+      && leakHit({ body: "", headers: {}, url: "/%zz" }) === false
+      && leakHit({ body: "", headers: {}, url: "/?q=%29%230123456789ab%zz" }) === true
+      && leakHit({ body: "", headers: {}, url: "/?q=%252529%2525230123456789ab" }) === true
+      && leakHit({ body: "", headers: {}, url: "/?q=%25252529%252525230123456789ab" }) === true
+      && leakHit({ body: "", headers: {}, url: "/?q=" + deep }) === true
+      && leakHit({ body: "", headers: {}, url: "/%ED%A0%80" }) === false
+      && leakHit({ body: "", headers: {}, url: "/?q=%ED%A0%80%29%230123456789ab" }) === true
+      && leakHit({ body: "", headers: {}, url: "/?q=%C0%AF%29%230123456789ab" }) === true
+      && leakHit({ body: { nested: "x)#0123456789ab" }, headers: {}, url: "/" }) === true
+      && leakHit({ body: cyc, headers: {}, url: "/" }) === true
+      && leakHit({ body: { a: shared, b: shared }, headers: {}, url: "/" }) === true
+      && leakHit({ body: { n: 1n, y: "x)#0123456789ab" }, headers: {}, url: "/" }) === true
+      && leakHit({ body: throwing, headers: {}, url: "/" }) === true
+      && leakHit({ body: getter, headers: {}, url: "/" }) === true
+      && leakHit({ body: "{\"model\":\"p1\"}", headers: { "content-type": "application/json" }, url: "/v1/chat/completions" }) === false;
+  });
+  const ctrlBase = `http://127.0.0.1:${tailPort}`;
+  // 本地随机 nonce 注册控制样本：只排排除「带本次 nonce」的记录；产品侧伪造同名头无法命中。
+  const ctrlNonce = randomUUID().replace(/-/g, "").slice(0, 12);
+  const ctrlId = (kind) => `${ctrlNonce}:${kind}`;
+  const isCtrl = (r) => String(r.headers["x-control-id"] ?? "").startsWith(`${ctrlNonce}:`);
+  await fetch(`${ctrlBase}/?q=%29%230123456789ab`, { headers: { "x-control-id": ctrlId("q") } }).catch(() => {});
+  const qCtrl = tailAll.find((r) => r.headers["x-control-id"] === ctrlId("q"));
+  await fetch(`${ctrlBase}/plain`, { headers: { "x-control-id": ctrlId("h"), "x-control-tag": "p1)#0123456789ab" } }).catch(() => {});
+  const hCtrl = tailAll.find((r) => r.headers["x-control-id"] === ctrlId("h"));
+  await fetch(`${ctrlBase}/body`, { method: "POST", headers: { "content-type": "application/json", "x-control-id": ctrlId("b") }, body: "{\"x\":\"p1)#0123456789ab\"}" }).catch(() => {});
+  const bCtrl = tailAll.find((r) => r.headers["x-control-id"] === ctrlId("b"));
+  await fetch(`${ctrlBase}/forged`, { headers: { "x-control-id": "forged" } }).catch(() => {});
+  t("query/header/body 三通道隔离控制均命中",
+    () => !!qCtrl && !!hCtrl && !!bCtrl && leakHit(qCtrl) && leakHit(hCtrl) && leakHit(bCtrl));
+  t("控制记录只认本地随机 nonce（伪造 x-control-id 不被排除）",
+    () => !isCtrl({ headers: { "x-control-id": "forged" } }) && isCtrl({ headers: { "x-control-id": ctrlId("q") } }));
+  t("tag/nonce 不随请求出站（排除本地 nonce 控制记录后全路径对称断言）",
+    () => tailAll.length > 0 && tailAll.filter((r) => !isCtrl(r)).every((r) => !leakHit(r)));
+  tailServer.closeAllConnections?.();
+  await new Promise((resolve) => tailServer.close(resolve));
+
+  // 让位公式两插件同源（复制而非共用模块，靠离线比对防漂移）。
+  const drYield = (await bundle(path.join(ROOT, "plugin", "dual-review.ts")))._export.yieldDeadlineOf;
+  const moaYield = (await bundle(path.join(ROOT, "plugin", "moa.ts")))._export.yieldDeadlineOf;
+  t("yieldDeadlineOf：dual-review 与 moa 输出逐点一致（防公式漂移）", () => {
+    const cases = [[0, 480_000, 0], [0, 480_000, 1], [0, 480_000, 2], [1_000, 2_000, 1], [1_000, 2_000, 3], [0, 90_000, 5], [5_000, 5_000, 2]];
+    return cases.every(([s, d, n]) => drYield(s, d, n) === moaYield(s, d, n));
+  });
+
+  // 会话执行模型取法（2026-12-11 终审必修③）：换模取最近消息、空模型/无消息返回空串；
+  // 手动工具 sessionModelOf 与 quality-gate 直接调用 latestModelIdOf 必须同源同结果。
+  const smMod = await bundle(path.join(ROOT, "lib", "session-model.ts"));
+  const latestModelIdOf = smMod.latestModelIdOf;
+  const smMsg = (role, id) => ({ info: { role, modelID: id, providerID: "openllamas" } });
+  t("latestModelIdOf：倒序取最近 user/assistant 模型（换模取新值，空模型返回空串）", () => {
+    return latestModelIdOf({ data: [smMsg("user", "old-model"), smMsg("assistant", "new-model")] }) === "new-model"
+      && latestModelIdOf({ data: [smMsg("user", ""), smMsg("assistant", "")] }) === ""
+      && latestModelIdOf({ data: [smMsg("user", "openllamas/pinned")] }) === "pinned"
+      && latestModelIdOf(null) === "";
+  });
+  const drSmMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+  const smViaSession = await drSmMod._export.sessionModelOf(
+    { client: { session: { messages: async () => ({ data: [smMsg("user", "old-model"), smMsg("assistant", "new-model")] }) } } },
+    { sessionID: "ses-test" },
+  );
+  t("sessionModelOf 与 latestModelIdOf 同源（会话封装不改变取法）", () => smViaSession === "new-model");
+  t("normalizeModelPin 拒绝序列化哨兵 null/undefined/none（含空白与大小写）", () =>
+    ["null", "NULL", "undefined", "None", " NULL ", "\tundefined\n"].every((v) => smMod.normalizeModelPin(v) === "")
+      && smMod.normalizeModelPin("openllamas/minimax-m4") === "minimax-m4"
+      && smMod.normalizeModelPin("minimax-m4") === "minimax-m4");
 
   // ── single_model 全席钉扎（2026-11-11 单模型质量闭环）：正/反/裁决三席全部只用指定模型，
   //    不套配置 fallback；输出必须标注「同源复核」，杜绝 single 会话混入其他模型。──
@@ -502,6 +1074,11 @@ try {
     () => bndOff.seen.length === 3 && !bndOff.out.includes("边界") &&
       /## 双向审查裁决（p1 正向 × n1 反向 → agg-x 裁决）/.test(bndOff.out));
 
+  const bndExplicitOff = await runBnd({ ...bndBase, boundary: "b-ok", boundary_fallbacks: ["b2"] }, { boundary_model: "" });
+  t("boundary per-call 显式空串：关闭配置席且不回退（3 次调用）",
+    () => bndExplicitOff.seen.length === 3 && !bndExplicitOff.seen.some((r) => r.model === "b-ok" || r.model === "b2") &&
+      !bndExplicitOff.out.includes("× b-ok 边界"));
+
   const bndOn = await runBnd({ ...bndBase, boundary: "b-ok" });
   t("boundary 启用：4 次调用，裁决席 prompt 收到边界报告（独立围栏）",
     () => bndOn.seen.length === 4 && bndOn.seen.some((r) => r.model === "b-ok") &&
@@ -570,6 +1147,22 @@ try {
     const p = BOUNDARY_PROMPT("素材", "t");
     return p.includes("边界条件") && p.includes("安全") && p.includes("回归");
   });
+
+  const sessionCalls = [];
+  const hangingSession = {
+    client: { session: {
+      messages: async () => { sessionCalls.push("messages"); return await new Promise(() => {}); },
+      get: async () => { sessionCalls.push("get"); return await new Promise(() => {}); },
+    } },
+  };
+  const sessionTimeoutStart = Date.now();
+  const hangingPin = await bndOff.mod._export.resolveSingleContextPin(
+    hangingSession,
+    { sessionID: "hanging-session", agent: "single" },
+    20,
+  );
+  t("single 会话本地 messages/get 均有超时：两级挂死也能快速收口",
+    () => hangingPin === "" && sessionCalls.join(",") === "messages,get" && Date.now() - sessionTimeoutStart < 1000);
   bndServer.closeAllConnections?.();
   await new Promise((resolve) => bndServer.close(resolve));
 
