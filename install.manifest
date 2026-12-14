@@ -23,6 +23,7 @@ scripts/storage-maintain.mjs
 scripts/render-config.mjs
 scripts/single-model.mjs
 scripts/kilo-metrics.mjs
+scripts/model-score.mjs
 scripts/probe-models.mjs
 scripts/probe-vision-text.mjs
 scripts/probe-cache.mjs
