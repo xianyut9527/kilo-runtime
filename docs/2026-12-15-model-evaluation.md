@@ -2,6 +2,7 @@
 
 > 目标：在不预先写死执行模型的前提下，用可复核数据回答「多模型动态择优是否可行、各模型优缺点、后续如何让任务执行更快更高质量」。  
 > 数据窗口：2026-12-01 ~ 2026-12-15（14 天会话账本）＋ 2026-12-15 实弹探针与同任务受控基准。  
+> 快照时点：2026-12-15 02:44；同日 08:20 复跑的账本已漂移（1017 步数 3280→4234、spread 5→19、`noise=false`），审计与漂移对照见 `docs/2026-12-15-model-optimization-audit.md`。
 > 纪律：只记录原始值与基线，不输出等级/总分式结论；小样本与归因偏差均显式标注。
 
 ## 1. 可行性结论
@@ -29,9 +30,9 @@
 
 | 模型 | 步数（主要角色） | p50 | p90 | EWMA | 稳定分 | 质量有效票（通过/有条件/不通过） | 质量分 | 速度分 | composite | selectable |
 |---|---|---:|---:|---:|---:|---|---:|---:|---:|---|
-| deepseek-v4.1-flash-1017 | 3280（执行 3001 / 子任务 229 / compaction 50） | 3.3s | 22.0s | 9.8s | 98 | 19（1/7/13；原始 21 含 2 张降级票） | 25 | 38 | 48 | true |
-| kimi-k3.1-pro | 206（执行 206） | 9.9s | 54.3s | 20.9s | 78 | 6（1/3/3；含 1 张降级票） | 44 | 18 | 43 | true |
-| glm-5.4 | 174（执行 172 / 子任务 2） | 7.3s | 35.5s | 15.7s | 95 | 3（0/3/2 中 3 张有效；2 张降级） | 18 | 24 | 39 | true |
+| deepseek-v4.1-flash-1017 | 3280（执行 3001 / 子任务 229 / compaction 50） | 3.3s | 22.0s | 9.8s | 98 | 19（有效 1/7/11；原始 21 含 2 张降级 fail） | 25 | 38 | 48 | true |
+| kimi-k3.1-pro | 206（执行 206） | 9.9s | 54.3s | 20.9s | 78 | 6（有效 1/3/2；原始 7 含 1 张降级 fail） | 44 | 18 | 43 | true |
+| glm-5.4 | 174（执行 172 / 子任务 2） | 7.3s | 35.5s | 15.7s | 95 | 3（有效 0/1/2；原始 5 含 2 张降级 cond） | 18 | 24 | 39 | true |
 | deepseek-v4.1-flash-1214 | 45（执行） | 3.0s | 7.9s | 3.7s | 100 | 0 | null | 100 | null | false（质量待观察） |
 | minimax-m4 | 19（执行 14 / 子任务 5） | 2.2s | 49.7s | 14.7s | 0（failWeight 60.5） | 0 | null | null | null | false（样本不足） |
 | qwen3.8-flash | 80（执行 79 / 子任务 1） | 5.8s | 28.0s | 12.4s | 68 | 0 | null | 30 | null | false（质量待观察） |
@@ -42,7 +43,9 @@
 
 `picks` 输出：执行 best=`deepseek-v4.1-flash-1017`，runnerUp=`kimi-k3.1-pro`，spread=5，`noise=true`（统计不可区分，按规则维持既有分工不切换）；子任务 best=`deepseek-v4.1-flash-1017`，runnerUp=null。
 
-> 口径核查：MoA 参考席曾质疑「deepseek-1017 分类计数 1+7+13=21 但 effective=19」。核对 `scripts/model-score.mjs:245-254` 确认：`total`/分类计数包含降级票，`effectiveVerdicts` 只计非降级有效票（quality 的 min-verdicts 门槛用 effective），属既定口径而非统计错误。缓存命中率差异（1017 约 87.7% vs minimax-m4 55.5%）会混杂原始延迟，延迟数字不能全归因于模型本身。
+> 口径核查：MoA 参考席曾质疑「deepseek-1017 分类计数 1+7+13=21 但 effective=19」。核对 `scripts/model-score.mjs:245-254` 确认：`total`/分类计数包含降级票，`effectiveVerdicts` 只计非降级有效票（quality 的 min-verdicts 门槛用 effective），属既定口径而非统计错误；审计后已新增 `effectiveBreakdown`/`degradedBreakdown`/`rateEwma`，上表已补有效票拆分，`rate` 可由 `weightedValueSum/weightSum` 复算。缓存命中率差异（1017 约 87.7% vs minimax-m4 55.5%）会混杂原始延迟，延迟数字不能全归因于模型本身。
+
+> **二轮审计修正（2026-12-15，详见 `docs/2026-12-15-model-optimization-audit.md` §5）**：本表稳定分把 moa/dual_review 直连网关的**审查席失败**（`failover-events.jsonl` 中 `kind=hx-client`，只有 `model` 无 `from`）计入了执行稳定性。修正后（`--days 14`）：`kimi-k3.1-pro` 稳定 78→98、`glm-5.3-flash` 70→100、`qwen3.8-flash` 68→100、`glm-5.3` 100、`minimax-m3.1-flash` 98；`deepseek-v4.1-flash-1017` 与 `glm-5.4` 不变；执行岗 spread 由 15 收窄到 9（仍 `noise=false`）。`minimax-m4` 稳定 0 的根因已定位为 2026-12-14 12:12–12:16 的 4 次 `channel_fallback`（→`deepseek-v4.1-flash-1017`）+ 2 `retry` + 5 `skip_cooldown`（上游通道路由退化，分母 `max(20, 步数/2)`），**不是模型行为证据**；其 4 次审查席 `ask_fail` 已剔除。表内历史数字保留原样以留痕，**不得再据其判断「kimi / glm-5.3-flash / qwen3.8-flash 执行不稳」**。
 
 ### 2.2 实弹探针（2026-12-15）
 
@@ -52,6 +55,7 @@
 ### 2.3 同任务受控基准（10 题，全部 `reasoning_effort=high`）
 
 题型：4 道基础（算术/代码追踪/中文抽取/长文检索）＋ 4 道较难（逻辑推断/代码追踪/多步采购计算/长文多值计算）＋ 2 道带隐藏单测编码（合并区间、LRU 缓存，代码在 `node:vm` 限时执行判分）。每题单轮、温度默认、120s 超时、最多 4096 输出 tokens。
+结果口径：11 个模型参加，其中 10 个 10/10，仅 glm-5.3 为 9/10（采购题答 3800，正确 3700）；「10 个满分」非指只测了 10 个模型。
 
 | 模型 | 通过/总数 | p50 延迟 | 平均延迟 | 总输出 tokens | 未通过项 |
 |---|---:|---:|---:|---:|---|
@@ -115,6 +119,9 @@
 - 基准饱和：10 题受控基准只有 glm-5.3 一题失分，不能区分复杂代理能力；只能佐证短任务效率。
 - 延迟口径：缓存命中率、思考 token、上游并发都会影响实测延迟；无价格数据不能换算真实成本。
 - 视觉探针仅纯色图，不代表真实截图/OCR/文档理解质量。
+- 速度分与 `spread` 依赖「窗口内最快达标模型」作基线：基线切换会把执行岗 spread 从 9 推到 14~15、composite 变化 ±7（详见审计 §6.2）；`speedBaseline.medianEwmaMs`/`eligibleModels` 已作敏感性参考输出，但默认仍用最快基线，跨窗口不可直接比较。
+- `composite` 权重是政策选择：改质量权重 0.25/0.25/0.50 时执行岗 spread=3（`noise=true`）；现行排序由速度项主导（详见审计 §6.3）。
+- failover 接管无「接管步」标记：`to` 模型替他人执行的工作混入自身步数；`failoverTakeovers` 已输出 from→to 接管计数，`stability.routeWeight`/`modelWeight` 已分列通道类与模型类扣分（默认稳定分仍取 failWeight 合计，未改择优），详见审计 §6.4/§6.5/§8。
 - 本报告不构成对个人的绩效或等级评价，也不建议在缺少分层配对样本时自动切换主执行模型。
 
 ## 6.1 证据指纹（SHA256）

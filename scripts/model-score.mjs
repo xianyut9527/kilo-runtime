@@ -83,9 +83,11 @@ export function parseDualReviewOutput(text) {
   }
   const b = text.match(/边界\(([^)\s]+)\)/);
   if (b && !out.seats.boundary) out.seats.boundary = b[1].trim();
-  if (/降级复核|同源复核/.test(text)) out.degraded = true;
+  // 降级/同源复核与作者自审均按插件写在行首的标注行识别(可带引用符/列表符),不全文子串匹配:
+  // 正文里提到「同源复核」等词不得把有效异源票误降级为 degraded(会被排除出质量均值)。
+  if (/(?:^|\n)[ \t>*+-]*(?:降级复核|同源复核)[：:]/.test(text)) out.degraded = true;
   // 作者自审=席位落到会话执行模型:dual-review 既定设计为「仅提示、不降权」,这里只计数供观察
-  if (/作者自审/.test(text)) out.authorSelf = true;
+  if (/(?:^|\n)[ \t>*+-]*会话执行模型同模（作者自审）/.test(text)) out.authorSelf = true;
   const v = text.match(/##\s*裁决\s*\n+([^\n]+)/);
   // 剥离前导非汉字(如 **、emoji、空格):`**通过**` 这类加粗裁决行不应被判 unable 丢样本
   const line = v ? v[1].trim().replace(/^[^一-鿿]+/, "") : "";
@@ -98,8 +100,15 @@ export function parseDualReviewOutput(text) {
     else if (line.startsWith("通过")) verdict = "pass";
   }
   if (!verdict) {
-    // 无有效裁决行:强信号兜底——一路审查失败(任意位置)/裁决行明示无法裁决待定/无裁决节的开头注记
-    if (/一路审查失败/.test(text) || (v && /无法裁决|待定/.test(line)) || (!v && /无法裁决/.test(text.slice(0, 400)))) verdict = "unable";
+    // 无有效裁决行:按「插件真实失败输出形态」做结构锚点,不再对正文全文做宽泛词匹配
+    // (第四轮审查:无裁决节正文引用「边界失败/正向失败/无法裁决」等词会被误判 unable,影响质量分)。
+    // ① 行首(可带引用符/列表符)的 `dual_review:` 前缀注记——插件所有失败/跳过出口都以此开头;
+    // ② 插件生成的 `X失败（已试 N 个模型）` 标记——`（已试 N 个模型）` 是 askRoute 聚合错误独有措辞;
+    // ③ 裁决行明示「无法裁决/待定」。
+    // 注意:本块只在「未识别出 pass/cond/fail」时执行,已识别的裁决不会被失败注记推翻(p6/p9 回归覆盖)。
+    const infraNote = /(?:^|\n)[ \t>*+-]*dual_review:[^\n]*(?:两路审查均失败|一路审查失败|无法裁决|(?:正向|反向|边界|裁决)失败|断路器开启)/.test(text);
+    const seatFailure = /(?:正向|反向|边界|裁决)失败（已试\s*\d+\s*个模型）/.test(text);
+    if (infraNote || (v && /无法裁决|待定/.test(line)) || (!v && seatFailure)) verdict = "unable";
     else if (v) verdict = "unable"; // 有裁决节但行文本漂移 → 未知归 unable(不静默按有条件计分)
   }
   out.verdict = verdict;
@@ -136,10 +145,18 @@ export function aggregateModelStats(stepRows, errorRows, failEvents, verdictRows
         byAgent: new Map(),
         errors: {},
         failWeight: 0,
+        routeWeight: 0,
+        modelWeight: 0,
         failCounts: {},
         apiErrorWeight: 0,
         verdicts: { pass: 0, cond: 0, fail: 0, unable: 0 },
         effectiveVerdicts: 0,
+        effectiveBreakdown: { pass: 0, cond: 0, fail: 0 },
+        degradedBreakdown: { pass: 0, cond: 0, fail: 0 },
+        independentVerdicts: 0,
+        independentBreakdown: { pass: 0, cond: 0, fail: 0 },
+        wIndepVal: 0,
+        wIndepSum: 0,
         wVerdictVal: 0,
         wVerdictSum: 0,
         mustFixWeighted: 0,
@@ -210,7 +227,12 @@ export function aggregateModelStats(stepRows, errorRows, failEvents, verdictRows
     // 与步/裁决同口径做 EWMA 时间衰减(近期事件权重大),避免窗口边缘的旧故障长期压分
     const ageDays = Math.max(0, (nowMs - tsMs) / 86400000);
     const w = Math.pow(0.5, ageDays / tau);
-    g.failWeight += w * (FAIL_WEIGHTS[cls] ?? 0);
+    const clsWeight = FAIL_WEIGHTS[cls] ?? 0;
+    g.failWeight += w * clsWeight;
+    // 归因分列(additive,不改变默认稳定分):hard/cooldown 多来自通道路由/冷却退化,单列 routeWeight;
+    // 其余(askfail/integrity/retry/cancelled)归 modelWeight。供复核「模型问题 vs 链路问题」占比。
+    if (cls === "hard" || cls === "cooldown") g.routeWeight += w * clsWeight;
+    else g.modelWeight += w * clsWeight;
     g.failCounts[cls] = (g.failCounts[cls] ?? 0) + 1;
   }
 
@@ -248,12 +270,23 @@ export function aggregateModelStats(stepRows, errorRows, failEvents, verdictRows
       // 同源/降级复核不是独立异源票:只计数不进质量均值与有效样本门槛——向中性收缩会让
       // 同源 fail(0→0.25)反而加分;raw total 保留展示,effectiveVerdicts 才代表可评分票数。
       g.degradedVerdicts += 1;
+      g.degradedBreakdown[p.verdict] += 1;
       continue;
     }
     const w = Math.pow(0.5, Math.max(0, (nowMs - tsMs) / 86400000) / tau);
     g.effectiveVerdicts += 1;
+    g.effectiveBreakdown[p.verdict] += 1;
     g.wVerdictSum += w;
     g.wVerdictVal += w * VERDICT_VALUE[p.verdict];
+    // 独立票=非降级且非作者自审:作者自审按 dual-review 既定设计仍计入有效票(不降权),
+    // 但它不构成独立异源意见,单列供跨模型比较与择优复核(2026-12-15 二轮审计)。
+    // 双守卫显式写出(降级票已在上方 continue,这里再断言一次),避免后续重构把降级票漏进独立票。
+    if (!p.degraded && !p.authorSelf) {
+      g.independentVerdicts += 1;
+      g.independentBreakdown[p.verdict] += 1;
+      g.wIndepSum += w;
+      g.wIndepVal += w * VERDICT_VALUE[p.verdict];
+    }
     const mustFix = Number(p.mustFixCount);
     g.mustFixWeighted += w * (Number.isFinite(mustFix) && mustFix > 0 ? mustFix : 0);
   }
@@ -286,18 +319,51 @@ export function computeScores(byModel, opts) {
       steps: g.steps,
       roles: [...g.byAgent.entries()].map(([agent, n]) => ({ agent, role: ROLE_OF_AGENT[agent] ?? agent, steps: n })),
       speed: { p50Ms: percentile(sorted, 0.5), p90Ms: percentile(sorted, 0.9), ewmaMs: ewmaElapsed },
-      stability: { errors: g.errors, failCounts: g.failCounts, failWeight: g.failWeight, apiErrorWeight: g.apiErrorWeight, aborted: g.errors.MessageAbortedError ?? 0, apiErrors: g.errors.APIError ?? 0 },
-      quality: { ...g.verdicts, total: totalVerdicts, effective: g.effectiveVerdicts, unable: g.verdicts.unable, rate: qualityRate, mustFixWeighted: g.mustFixWeighted, degraded: g.degradedVerdicts, authorSelf: g.authorSelfVerdicts, unparsed: g.unparsedVerdicts },
+      stability: {
+        errors: g.errors,
+        failCounts: g.failCounts,
+        failWeight: g.failWeight,
+        routeWeight: g.routeWeight,
+        modelWeight: g.modelWeight,
+        apiErrorWeight: g.apiErrorWeight,
+        aborted: g.errors.MessageAbortedError ?? 0,
+        apiErrors: g.errors.APIError ?? 0,
+      },
+      quality: {
+        ...g.verdicts,
+        total: totalVerdicts,
+        effective: g.effectiveVerdicts,
+        effectiveBreakdown: { ...g.effectiveBreakdown },
+        degradedBreakdown: { ...g.degradedBreakdown },
+        unable: g.verdicts.unable,
+        rate: qualityRate,
+        rateEwma: { weightSum: g.wVerdictSum, weightedValueSum: g.wVerdictVal },
+        independent: {
+          effective: g.independentVerdicts,
+          breakdown: { ...g.independentBreakdown },
+          rate: g.wIndepSum > 0 ? g.wIndepVal / g.wIndepSum : null,
+          rateEwma: { weightSum: g.wIndepSum, weightedValueSum: g.wIndepVal },
+        },
+        mustFixWeighted: g.mustFixWeighted,
+        degraded: g.degradedVerdicts,
+        authorSelf: g.authorSelfVerdicts,
+        unparsed: g.unparsedVerdicts,
+      },
       cacheHitRate: prompt > 0 ? g.cacheRead / prompt : null,
     };
   });
 
   const eligibleSpeed = models.filter((m) => m.steps >= opts.minSteps && m.speed.ewmaMs != null);
   const bestEwma = eligibleSpeed.length ? Math.min(...eligibleSpeed.map((m) => m.speed.ewmaMs)) : null;
+  // 速度基线模型:窗口内「步数达标且有 EWMA」的最快者——可能是质量缺失模型(如纯后台/探索模型),
+  // 故速度分随窗口成分漂移,跨窗口不可直接比较;显式输出基线供复核(2026-12-15 二轮审计)。
+  const baselineModel = eligibleSpeed.length ? eligibleSpeed.reduce((a, b) => (b.speed.ewmaMs < a.speed.ewmaMs ? b : a)) : null;
 
   for (const m of models) {
     const speedOk = m.steps >= opts.minSteps && m.speed.ewmaMs != null && bestEwma != null;
     m.scores = {};
+    m.speed.baselineMs = bestEwma;
+    m.speed.baselineModel = baselineModel?.model ?? null;
     // 速度:最快模型的 EWMA 为 100,线性劣化
     m.scores.speed = speedOk ? Math.round((Math.min(1, bestEwma / m.speed.ewmaMs) * 100)) : null;
     // 稳定:failWeight 与 APIError 加权扣分(均按事件年龄 EWMA)按步均摊;MessageAbortedError
@@ -308,6 +374,9 @@ export function computeScores(byModel, opts) {
     } else m.scores.stability = null;
     // 质量:EWMA 裁决率×100
     m.scores.quality = m.quality.rate != null && m.quality.effective >= opts.minVerdicts ? Math.round(m.quality.rate * 100) : null;
+    // 独立质量分:仅非降级且非作者自审票,同门槛;不参与 composite/择优(默认口径不变),仅供跨模型比较复核
+    m.scores.qualityIndependent =
+      m.quality.independent.rate != null && m.quality.independent.effective >= opts.minVerdicts ? Math.round(m.quality.independent.rate * 100) : null;
 
     const dims = [];
     if (m.scores.speed != null) dims.push([0.35, m.scores.speed]);
@@ -328,6 +397,25 @@ export function computeScores(byModel, opts) {
   models = models.filter((m) => m.steps > 0);
   models.sort((a, b) => (b.scores.composite ?? -1) - (a.scores.composite ?? -1));
 
+  // 速度基线(需在 status/selectable 赋值后构造):窗口内步数达标且有 EWMA 的最快模型
+  // 基线敏感性参考(additive,不改变默认线性速度分):达标池 EWMA 中位数与池大小,供判断基线漂移幅度
+  const eligibleEwmas = eligibleSpeed.map((m) => m.speed.ewmaMs).sort((a, b) => a - b);
+  const medianEwmaMs = eligibleEwmas.length
+    ? eligibleEwmas.length % 2
+      ? eligibleEwmas[(eligibleEwmas.length - 1) / 2]
+      : (eligibleEwmas[eligibleEwmas.length / 2 - 1] + eligibleEwmas[eligibleEwmas.length / 2]) / 2
+    : null;
+  const speedBaseline = baselineModel
+    ? {
+        model: baselineModel.model,
+        ewmaMs: baselineModel.speed.ewmaMs,
+        steps: baselineModel.steps,
+        selectable: baselineModel.selectable === true,
+        eligibleModels: eligibleSpeed.length,
+        medianEwmaMs,
+      }
+    : null;
+
   const picks = {};
   // 仅对执行类岗位择优；复核/审查席由「异源」与「作者自审」硬约束管辖(R9k)，model-score 绝不覆盖。
   const SELECTABLE_ROLES = ["执行", "子任务", "规划"];
@@ -342,7 +430,7 @@ export function computeScores(byModel, opts) {
       picks[role] = { best: pool[0].model, runnerUp: pool[1]?.model ?? null, spread, noise: spread != null && spread <= NOISE_SPREAD };
     }
   }
-  return { models, picks };
+  return { models, picks, speedBaseline };
 }
 
 export function classifyFailoverEvent(action, reason) {
@@ -380,15 +468,159 @@ export function parseFailoverLines(text, sinceMs, state = { badLines: 0 }) {
       continue;
     }
     if (ts < sinceMs) continue;
+    // hx-client 遥测(moa/dual_review 直连网关,kind:"hx-client",只有 model 没有 from):
+    // 属审查席链路,不是主执行链路——此前按 o.model 归因进执行稳定性,会把「审查席 404/503/网络错误」
+    // 记成模型执行不稳(minimax-m4/kimi 实测被污染)。单独收集,绝不进执行 failEvents(2026-12-15 二轮审计)。
+    if (o.kind === "hx-client") {
+      if (!Array.isArray(state.reviewSeat)) state.reviewSeat = [];
+      // 记录数硬上限:超大轮转日志/高频审查调用不得把内存撑爆;超限只计数留痕
+      if (state.reviewSeat.length >= MAX_TOTAL_ROWS) {
+        state.reviewSeatDropped = (state.reviewSeatDropped ?? 0) + 1;
+        continue;
+      }
+      state.reviewSeat.push({
+        ts,
+        model: typeof o.model === "string" && o.model.trim() ? o.model.trim() : null,
+        action: String(o.action ?? ""),
+        error: typeof o.error === "string" ? o.error : null,
+        status: Number.isFinite(o.status) ? o.status : null,
+        line: line.trim(),
+      });
+      continue;
+    }
     const cls = classifyFailoverEvent(o.action, o.reason);
     if (!cls) {
       const action = String(o.action ?? "");
       if (!NON_FAILURE_EVENT_ACTIONS.has(action)) state.unclassified = (state.unclassified ?? 0) + 1;
       continue;
     }
-    events.push({ from: o.from ?? o.model ?? "unknown", cls, ts, line: line.trim() });
+    // 入事件前统一 trim(第四轮审查):下游 norm/接管/未入账统计虽也归一,但源头带空格会拆桶
+    const fromRaw = o.from ?? o.model;
+    const from = typeof fromRaw === "string" ? fromRaw.trim() : "";
+    if (!from) {
+      // 失败事件缺模型归属:不塞进 "unknown" 假模型(0 步会被过滤=静默丢弃),单独计数留痕
+      state.noModel = (state.noModel ?? 0) + 1;
+      continue;
+    }
+    // 保留接管目标 to(此前丢弃):channel_fallback 等事件已带 to 模型,是接管统计与「from 归因」复核的唯一线索
+    const to = typeof o.to === "string" && o.to.trim() ? o.to.trim() : null;
+    events.push({ from, cls, ts, line: line.trim(), to });
   }
   return events;
+}
+
+// 执行侧 failover 事件里出现、但账本里没有任何步数的模型:多为测试夹具/历史遥测残留。
+// 这些条目本就会被 0 步过滤(不污染排序),但会静默消失——单独列出以便发现数据污染。
+// 归一化:小写+剥 @variant 后缀,与 reviewSeats.baseModel 口径一致。
+export function eventsWithoutLedger(events, byModel) {
+  const counts = new Map();
+  for (const e of Array.isArray(events) ? events : []) {
+    const raw = String(e?.from ?? "").trim().toLowerCase();
+    if (!raw) continue;
+    const base = raw.split("@")[0]; // 剥 @variant,与 reviewSeats.inLedger 归一化口径一致
+    if (!base) continue;
+    // exact/base 双命中(与 inLedger 同口径):账本若有精确 variant 键或 base 键,都算已入账
+    const hit = (byModel?.get?.(raw)?.steps ?? 0) > 0 || (byModel?.get?.(base)?.steps ?? 0) > 0;
+    if (hit) continue;
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([model, count]) => ({ model, count }));
+}
+
+// 审查席(moa/dual_review 直连)失败汇总:按模型×动作×错误枚举计数,权重与执行侧同口径 EWMA 衰减,
+// 但只用于观测审查席可用性,不参与任何执行评分/择优。variant 后缀(@high)单列,便于对回注册表模型。
+// 权重映射:ask_fail→askfail(6),body_shrink_retry→retry(3),rate_limit_cooldown→cooldown(1),其他→0(仅计数)。
+export function summarizeReviewSeats(records, opts = {}) {
+  const nowMs = opts.nowMs ?? Date.now();
+  const tau = opts.tauDays ?? 7;
+  const by = new Map();
+  for (const r of Array.isArray(records) ? records : []) {
+    const raw = typeof r?.model === "string" && r.model.trim() ? r.model.trim() : "(unknown)";
+    const key = raw.toLowerCase();
+    let g = by.get(key);
+    if (!g) {
+      // 只按第一个 @ 拆 base/variant:多 @ 的变体名整体保留,不再被截成两段(第四轮审查)
+      const at = key.indexOf("@");
+      const base = at === -1 ? key : key.slice(0, at);
+      const variant = at === -1 ? null : key.slice(at + 1);
+      g = { model: raw, baseModel: base, variant, askFail: 0, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, errors: Object.create(null), failWeight: 0, lastTs: null };
+      by.set(key, g);
+    }
+    const a = String(r?.action ?? "");
+    if (a === "ask_fail") g.askFail += 1;
+    else if (a === "body_shrink_retry") g.bodyShrinkRetry += 1;
+    else if (a === "rate_limit_cooldown") g.rateLimitCooldown += 1;
+    else g.other += 1;
+    // errors 用 null 原型防 __proto__ 等异常键;截断错误枚举长度防内存膨胀
+    if (typeof r?.error === "string" && r.error) {
+      const errKey = r.error.slice(0, 64);
+      g.errors[errKey] = (g.errors[errKey] ?? 0) + 1;
+    }
+    const ts = Number(r?.ts);
+    if (Number.isFinite(ts)) {
+      const w = Math.pow(0.5, Math.max(0, (nowMs - ts) / 86400000) / tau);
+      // 白名单映射:已知动作按对应权重,未知动作(other)计 0 权(仅计数留痕,不惩罚);
+      // 权重做有限数守卫,配置/常量异常时不得写入 NaN 破坏排序与 JSON
+      const weight = a === "ask_fail" ? (FAIL_WEIGHTS.askfail ?? 0) : a === "body_shrink_retry" ? (FAIL_WEIGHTS.retry ?? 0) : a === "rate_limit_cooldown" ? (FAIL_WEIGHTS.cooldown ?? 0) : 0;
+      if (Number.isFinite(weight) && weight > 0) g.failWeight += w * weight;
+      if (g.lastTs == null || ts > g.lastTs) g.lastTs = ts;
+    }
+  }
+  return [...by.values()]
+    .map((g) => ({ ...g, errors: { ...g.errors }, failWeight: Math.round(g.failWeight * 100) / 100, lastTs: g.lastTs != null ? new Date(g.lastTs).toISOString() : null }))
+    .sort((a, b) => b.failWeight - a.failWeight || a.model.localeCompare(b.model));
+}
+
+// 审查席按 baseModel 聚合(@high 等 variant 视为同一模型):exact 行按 model 拆开会让同一模型的失败
+// 分散到多行、逐个看起来更健康。仅诊断输出,不参与任何评分。
+export function aggregateReviewSeatsByBase(rows) {
+  const by = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const base = String(r?.baseModel ?? r?.model ?? "(unknown)").toLowerCase();
+    let g = by.get(base);
+    if (!g) {
+      g = { baseModel: base, models: [], askFail: 0, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, errors: Object.create(null), failWeight: 0, lastTs: null, inLedger: false, steps: 0 };
+      by.set(base, g);
+    }
+    if (typeof r?.model === "string" && !g.models.includes(r.model)) g.models.push(r.model);
+    g.askFail += Number(r?.askFail) || 0;
+    g.bodyShrinkRetry += Number(r?.bodyShrinkRetry) || 0;
+    g.rateLimitCooldown += Number(r?.rateLimitCooldown) || 0;
+    g.other += Number(r?.other) || 0;
+    g.failWeight += Number(r?.failWeight) || 0;
+    g.inLedger = g.inLedger || r?.inLedger === true;
+    g.steps = Math.max(g.steps, Number(r?.steps) || 0);
+    if (r?.lastTs && (!g.lastTs || String(r.lastTs) > String(g.lastTs))) g.lastTs = r.lastTs;
+    if (r?.errors && typeof r.errors === "object") {
+      for (const [k, v] of Object.entries(r.errors)) g.errors[k] = (g.errors[k] ?? 0) + (Number(v) || 0);
+    }
+  }
+  return [...by.values()]
+    .map((g) => ({ ...g, errors: { ...g.errors }, failWeight: Math.round(g.failWeight * 100) / 100 }))
+    .sort((a, b) => b.failWeight - a.failWeight || a.baseModel.localeCompare(b.baseModel));
+}
+
+// 接管统计:按 from→to 汇总带 to 的 failover 事件(如 channel_fallback),补上「谁接管、接管多少次」的观测盲区。
+// 仅观测输出,不改任何执行稳定性归因(事件仍按 from 计给失败方)。
+export function summarizeTakeovers(events) {
+  // 嵌套 Map 结构化计数(不用拼接分隔符):模型名含任意字符都不会被错误拆分
+  const counts = new Map();
+  for (const e of Array.isArray(events) ? events : []) {
+    const from = typeof e?.from === "string" ? e.from.trim().toLowerCase() : "";
+    const to = typeof e?.to === "string" ? e.to.trim().toLowerCase() : "";
+    if (!from || !to) continue;
+    let inner = counts.get(from);
+    if (!inner) {
+      inner = new Map();
+      counts.set(from, inner);
+    }
+    inner.set(to, (inner.get(to) ?? 0) + 1);
+  }
+  const out = [];
+  for (const [from, inner] of counts) for (const [to, count] of inner) out.push({ from, to, count });
+  return out.sort((a, b) => b.count - a.count || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
 }
 
 // 只对相邻轮转文件的时间重叠段做跨文件多重集去重:rename 轮转无重叠不受影响;
@@ -603,23 +835,42 @@ async function main() {
   let eventFiles = 0;
   let eventDuplicates = 0;
   let eventReadErrors = 0;
+  let eventRowsCapped = false;
   const eventState = { badLines: 0, unclassified: 0 };
+  let reviewSeatRecords = [];
+  let reviewSeatDuplicates = 0;
   // 单代轮转可能仍含窗口较早事件;按 .3→.2→.1→主文件顺序读取,行内 ts 决定最终窗口。
   // 只对相邻文件的重叠时间窗去重(见 dedupeRotatedBatch),不跨全文件误删合法同内容事件。
   // 每个文件独立 try/catch:existsSync→readFileSync 的删除竞态或单文件损坏不应丢弃其他文件。
   const eventFilesToRead = [3, 2, 1].map((n) => `${eventsPath}.${n}`).concat(eventsPath);
   let previousBatch = [];
+  let previousSeats = [];
   for (const file of eventFilesToRead) {
+    const seatStart = Array.isArray(eventState.reviewSeat) ? eventState.reviewSeat.length : 0;
     try {
       if (!fs.existsSync(file)) continue;
       const text = fs.readFileSync(file, "utf8");
       eventFiles += 1;
       const batch = parseFailoverLines(text, sinceMs, eventState);
+      // reviewSeat(hx-client 遥测)同样跨轮转去重:行结构与 failover 事件一致(ts+line),复用同一多重集去重
+      const rawSeats = Array.isArray(eventState.reviewSeat) ? eventState.reviewSeat.slice(seatStart) : [];
+      const mergedSeats = dedupeRotatedBatch(previousSeats, rawSeats);
+      reviewSeatDuplicates += mergedSeats.duplicates;
+      reviewSeatRecords.push(...mergedSeats.events);
+      previousSeats = rawSeats;
       const merged = dedupeRotatedBatch(previousBatch, batch);
       eventDuplicates += merged.duplicates;
-      for (const e of merged.events) failEvents.push({ from: e.from, cls: e.cls, ts: e.ts });
+      for (const e of merged.events) {
+        if (failEvents.length >= MAX_TOTAL_ROWS) {
+          eventRowsCapped = true;
+          break;
+        }
+        failEvents.push({ from: e.from, cls: e.cls, ts: e.ts, to: e.to ?? null });
+      }
       previousBatch = batch;
     } catch (e) {
+      // 解析中途异常:回滚该文件已累积的审查席记录,避免孤儿半文件行混入下一轮切片
+      if (Array.isArray(eventState.reviewSeat) && eventState.reviewSeat.length > seatStart) eventState.reviewSeat.length = seatStart;
       eventReadErrors += 1;
       console.error(`${TAG}: 读 failover 事件失败(跳过该文件):${file}:${e?.message ?? e}`);
     }
@@ -627,7 +878,21 @@ async function main() {
 
   const counters = { badTsRows: 0 };
   const byModel = aggregateModelStats(stepRows, errorRows, failEvents, verdictRows, { nowMs, tauDays, counters });
-  const { models, picks } = computeScores(byModel, { minSteps, minVerdicts });
+  const { models, picks, speedBaseline } = computeScores(byModel, { minSteps, minVerdicts });
+  // 审查席(moa/dual_review 直连)失败单独汇总:不进执行稳定性,仅供审查席可用性观测与择优复核
+  const reviewSeats = summarizeReviewSeats(reviewSeatRecords, { nowMs, tauDays }).map((r) => {
+    // exact/base 双命中:先按原始名(含 @variant)查账本,再按剥离 variant 的 baseModel 查
+    const exactSteps = byModel.get(r.model.toLowerCase())?.steps ?? 0;
+    const baseSteps = byModel.get(r.baseModel)?.steps ?? 0;
+    return {
+      ...r,
+      steps: Math.max(exactSteps, baseSteps),
+      inLedger: exactSteps > 0 || baseSteps > 0,
+    };
+  });
+  const reviewSeatsByBase = aggregateReviewSeatsByBase(reviewSeats);
+  const eventsWithoutLedgerList = eventsWithoutLedger(failEvents, byModel);
+  const failoverTakeovers = summarizeTakeovers(failEvents);
 
   const result = {
     schemaVersion: 1,
@@ -644,15 +909,25 @@ async function main() {
       badTsRows: counters.badTsRows,
       eventFiles,
       eventRows: failEvents.length,
+      eventRowsCapped,
       eventDuplicates,
       eventBadLines: eventState.badLines,
       eventUnclassified: eventState.unclassified,
       eventReadErrors,
+      reviewSeatEvents: reviewSeatRecords.length,
+      reviewSeatDuplicates,
+      reviewSeatDropped: eventState.reviewSeatDropped ?? 0,
+      eventsWithoutModel: eventState.noModel ?? 0,
+      eventsWithoutLedger: eventsWithoutLedgerList,
     },
     models,
     picks,
+    speedBaseline,
+    failoverTakeovers,
+    reviewSeats,
+    reviewSeatsByBase,
     hardConstraints: "picks 仅覆盖执行/子任务/规划三类岗位。复核必须异源、审查/moa 席不得落主执行模型(R9k)、视觉席位须核应答——这些硬约束优先于本表,不得用 composite 覆盖。",
-    note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败。",
+    note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2);stability.routeWeight(hard+cooldown,通道路由/冷却类)与 stability.modelWeight(askfail/integrity/retry/cancelled)按归因分列且 routeWeight+modelWeight=failWeight,默认稳定分仍取 failWeight+apiErrorWeight(分列仅供复核,不改择优)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;速度分以窗口内「步数达标且有 EWMA」的最快模型为 100 基线(该基线可能是质量缺失模型),故速度分随窗口成分漂移、跨窗口不可直接比较,输出 speedBaseline 与每模型 speed.baselineMs/baselineModel 供复核(speedBaseline 另含 eligibleModels/medianEwmaMs 作基线敏感性参考,不改变默认线性速度分);每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;effectiveBreakdown/degradedBreakdown 分列有效票与降级票的通过/有条件/不通过计数(满足 total=effective+degraded 且 effective=effectiveBreakdown 之和),rateEwma={weightSum,weightedValueSum} 使 rate=weightedValueSum/weightSum 可复核;quality.independent={effective,breakdown,rate,rateEwma} 只统计非降级且非作者自审的独立票,scores.qualityIndependent 同门槛但不入 composite/择优(默认口径不变),供跨模型比较复核;无裁决节的链路故障判定用结构锚点(`dual_review:` 行首注记中的两路/单路失败、无法裁决、席位失败、断路器跳过,或插件独有的 `X失败（已试 N 个模型）` 标记)归 unable(审查基础设施故障)而非 unparsed(格式漂移)——正文引用「边界失败/正向失败」等词不会误判;同源/降级复核与作者自审同样只认行首标注行(`> 降级复核：`/`> 同源复核：`、`> 会话执行模型同模（作者自审）`),正文提及不触发;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败,eventRowsCapped/reviewSeatDropped 表示事件行/审查席记录达到 200000 上限后的截断与丢弃计数;kind=hx-client 的 moa/dual_review 直连遥测(只有 model 无 from)不计入执行稳定性,单独汇总为 reviewSeats(按模型×动作×错误枚举,@variant 后缀单列,inLedger=false 表示该名字不在执行账本里,多为测试夹具污染)、reviewSeatsByBase(把同一 baseModel 的 variant 行合并聚合,避免同模型失败被拆散显得更健康);失败事件缺 from/model 时计入 coverage.eventsWithoutModel,不塞进 unknown 假模型;coverage.eventsWithoutLedger 列出「出现在 failover 事件但账本零步数」的模型名(测试夹具/历史残留,不参与评分,列出以便发现污染);reviewSeats 与 failover 事件同样按相邻轮转文件重叠窗去重,coverage.reviewSeatDuplicates 记录其重复行数;failoverTakeovers 按 from→to 汇总带 to 的接管事件(如 channel_fallback;仅观测,失败仍按 from 归因),接管后的执行步已计入 to 账本;coverage.eventsWithoutLedger 对账本做 exact/base(@variant) 双命中匹配。新增字段均为 additive+nullable,schemaVersion 保持 1,严格消费者应忽略未知键并容忍 null。",
   };
 
   if (jsonOut) {
@@ -676,7 +951,24 @@ async function main() {
   const header = ["model", "steps", "ewma", "p50", "p90", "speed", "stability", "verdicts", "quality", "composite", "status"];
   const widths = header.map((h, ci) => Math.max(h.length, ...rows.map((r) => String(r[ci]).length)));
   const line = (cells) => cells.map((c, ci) => String(c).padEnd(widths[ci])).join("  ");
-  console.log([`模型表现评定(最近 ${days} 天,tau=${tauDays}d)`, line(header), ...rows.map(line), "", "择优:", JSON.stringify(picks)].join("\n"));
+  const seatLines = reviewSeats.length
+    ? [
+        "",
+        "审查席失败(moa/dual_review 直连,不计入执行稳定性):",
+        ...reviewSeats.map((s) => `  ${s.model}  ask_fail=${s.askFail} cooldown=${s.rateLimitCooldown} shrink=${s.bodyShrinkRetry} weight=${s.failWeight} inLedger=${s.inLedger} last=${s.lastTs ?? "-"} errors=${JSON.stringify(s.errors)}`),
+      ]
+    : [];
+  const seatBaseLines = reviewSeatsByBase.length
+    ? [`审查席失败(baseModel 合并,仅观测): ${reviewSeatsByBase.map((s) => `${s.baseModel}=${s.failWeight}${s.inLedger ? "" : "(未入账)"}`).join(", ")}`]
+    : [];
+  const phantomNote = eventsWithoutLedgerList.length
+    ? ["", `未入账事件模型(疑似测试/历史残留,不参与评分): ${eventsWithoutLedgerList.map((x) => `${x.model}×${x.count}`).join(", ")}`]
+    : [];
+  const baselineLine = speedBaseline
+    ? `速度基线: ${speedBaseline.model} ewma=${fmtMs(speedBaseline.ewmaMs)} steps=${speedBaseline.steps} selectable=${speedBaseline.selectable} eligible=${speedBaseline.eligibleModels ?? "-"} medianEwma=${fmtMs(speedBaseline.medianEwmaMs)}`
+    : "速度基线: -";
+  const takeoverLine = failoverTakeovers.length ? ["", `failover 接管(from→to,仅观测): ${failoverTakeovers.map((t) => `${t.from}→${t.to}×${t.count}`).join(", ")}`] : [];
+  console.log([`模型表现评定(最近 ${days} 天,tau=${tauDays}d)`, line(header), ...rows.map(line), "", baselineLine, "择优:", JSON.stringify(picks), ...takeoverLine, ...seatLines, ...seatBaseLines, ...phantomNote].join("\n"));
 }
 
 // 入口守卫:被 test-model-score import 时不得执行 main();仅直接 `node model-score.mjs` 时运行。

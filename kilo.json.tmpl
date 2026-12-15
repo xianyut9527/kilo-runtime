@@ -4,10 +4,10 @@
   // 改完跑 ./install.ps1 部署并重启 Kilo。
   "$schema": "https://app.kilo.ai/config.json",
 
-  "model": "openllamas/deepseek-v4.1-flash-1017",
+  "model": "openllamas/deepseek-v4.1-flash-1214",
   "small_model": "openllamas/minimax-m3.1-flash",
   "memory_model": "openllamas/minimax-m3.1-flash",
-  "subagent_model": "openllamas/deepseek-v4.1-flash-1017",
+  "subagent_model": "openllamas/deepseek-v4.1-flash-1214",
   "subagent_depth": 2,
   "default_agent": "code",
 
@@ -36,7 +36,7 @@
   // 被 agent/failover/moa/dual_review 引用的模型合计 ≤6。
   "agent": {
     "code": {
-      "model": "openllamas/deepseek-v4.1-flash-1017",
+      "model": "openllamas/deepseek-v4.1-flash-1214",
       "variant": "high",
     },
     "plan": {
@@ -44,7 +44,7 @@
       "variant": "max",
     },
     "general": {
-      "model": "openllamas/deepseek-v4.1-flash-1017",
+      "model": "openllamas/deepseek-v4.1-flash-1214",
       "variant": "max",
     },
     "explore": {
@@ -53,7 +53,7 @@
     },
     "compaction": {
       // variant 仅在配置了 model 时生效。
-      "model": "openllamas/deepseek-v4.1-flash-1017",
+      "model": "openllamas/deepseek-v4.1-flash-1214",
       "variant": "low",
     },
     "orchestrator": {
@@ -414,7 +414,7 @@
         "failover": {
           "chain": {
             "models": [
-              "deepseek-v4.1-flash-1017",
+              "deepseek-v4.1-flash-1214",
               "minimax-m3.1-flash",
               "qwen3.8-flash",
             ],
@@ -461,24 +461,6 @@
       // variants 必须显式声明，否则选择器没有思考强度选项；
       // key=reasoningEffort 会映射为请求体 reasoning_effort。
       "models": {
-        "deepseek-v4.1-flash-1017": {
-          "reasoning": true,
-          "variants": {
-            "low": { "reasoningEffort": "low" },
-            "medium": { "reasoningEffort": "medium" },
-            "high": { "reasoningEffort": "high" },
-            "max": { "reasoningEffort": "max" },
-          },
-          "attachment": true,
-          "modalities": {
-            "input": ["text", "image"],
-            "output": ["text"],
-          },
-          "limit": {
-            "context": 200000,
-            "output": 32000,
-          },
-        },
         "deepseek-v4.1-flash-1214": {
           "reasoning": true,
           "variants": {

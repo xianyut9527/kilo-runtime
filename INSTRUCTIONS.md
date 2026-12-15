@@ -56,7 +56,7 @@
   岗位的裁判**——复核必须异源、审查/moa 席不得落主执行模型（R9k）、视觉席位须核应答，这些硬约束优先于
   composite，不得用分数覆盖（详见下条与各专席规则）。工具是只读聚合（kilo.db 步耗时/错误 + failover 事件
   + dual_review 裁决），不写库、不改执行路径，可用 `--days`/权重观察，随时停用不影响既有分工。
-- **日常执行只用 `deepseek-v4.1-flash-1017@high`**；高风险实现才由 `general@max` 升级。近 3 天 code 单步实测：
+- **日常执行只用 `deepseek-v4.1-flash-1214@high`**；高风险实现才由 `general@max` 升级。近 3 天 code 单步实测：
   deepseek@high 16.6s，kimi-k3.1-pro@max 44.7s（近 24h 68.4s）。不要在 code 里换 kimi/glm 跑执行，
   用户当场指定场景除外。
 - **后台轻任务不占执行模型**：`small_model` 与 `memory_model` 都钉 minimax-m3.1-flash
@@ -147,7 +147,7 @@
   explore 只做粗扫定位（检索质量不承载实现输入）；实现所依赖的关键文件上下文由主 agent 亲自 read，
   不拿子代理的转述当编辑依据。
 - **高风险实现强制升级执行档**：命中高风险口径（认证/权限/支付/数据迁移/公共契约/并发/事务/安全）
-  或跨 ≥3 文件的实现任务，实现主体委派 `general`（deepseek-v4.1-flash-1017@max，与 kilo.json.tmpl
+  或跨 ≥3 文件的实现任务，实现主体委派 `general`（deepseek-v4.1-flash-1214@max，与 kilo.json.tmpl
   agent.general 同步）执行，主 agent 只做编排、集成与验收
   ——「精确图纸不能交给默认档施工」：plan 出精细方案后由低档执行模型落地，是返工的最大单一来源。
   低风险/单文件机械改动照旧主 agent 直接做，不烧大杯算力。

@@ -112,7 +112,8 @@ try {
   const authorFallback = run();
   assert.equal(authorFallback.status, 1, authorFallback.stdout);
   assert.match(authorFallback.stdout, /FAIL R9k 审查\/参考席不含主执行模型/);
-  assert.match(authorFallback.stdout, /正向 deepseek-v4\.1-flash-1017 \| moa 聚合 deepseek-v4\.1-flash-1017/);
+  const mainIdRe = mainId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  assert.match(authorFallback.stdout, new RegExp(`正向 ${mainIdRe} \\| moa 聚合 ${mainIdRe}`));
   dr.positive_fallbacks = originalPositiveFallbacks;
   cfg.provider.openllamas.options.moa.aggregator_fallbacks = originalMoaAggFallbacks;
 

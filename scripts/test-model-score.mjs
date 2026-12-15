@@ -12,6 +12,10 @@ import {
   parseDualReviewOutput,
   classifyFailoverEvent,
   parseFailoverLines,
+  summarizeReviewSeats,
+  aggregateReviewSeatsByBase,
+  summarizeTakeovers,
+  eventsWithoutLedger,
   aggregateModelStats,
   computeScores,
   capRowsToBudget,
@@ -77,6 +81,46 @@ assert.equal(p12.verdict, "pass");
 // mustFixCount 不误计正文数字:「2024 年」不是列表条目
 const p13 = parseDualReviewOutput("## 裁决\n有条件通过\n## 必须修复项\n- 第一条\n2024 年正文不是条目");
 assert.equal(p13.mustFixCount, 1);
+// 审查链路故障(无裁决节)归 unable,不再误报为格式漂移(unparsed):两路均失败 / 裁决席失败 / 墙钟预算到期
+const p14 = parseDualReviewOutput(
+  'dual_review: 两路审查均失败 正向失败（已试 1 个模型）：null HTTP 404: {"error":{"code":"NO_ROUTE_CANDIDATE"}} 反向失败（已试 1 个模型）：null HTTP 404',
+);
+assert.equal(p14.verdict, "unable");
+const p15 = parseDualReviewOutput(
+  "dual_review: 裁决失败（已试 1 个模型）：裁决(kimi-k3.1-pro) 墙钟预算 147s 到期；原始错误：裁决(kimi-k3.1-pro) 墙钟预算 147s 到期 ### 正向审查（minimax-m4） ### 结论 **有条件通过。**",
+);
+assert.equal(p15.verdict, "unable", "裁决席失败时幸存席正文结论不得当作裁决");
+// 真·未知格式(无失败信号、无裁决节、无席位头)仍留 null → unparsed,不进质量也不冒充基础设施故障
+assert.equal(parseDualReviewOutput("dual_review: 输出格式已变更 v9 {json:true}"), null);
+// 已识别裁决不被失败注记/「待定」字样推翻(审查曾疑心注记会覆盖有效裁决——实际由 !verdict 守卫保证)
+const p16 = parseDualReviewOutput("## 裁决\n有条件通过，事项待定\n\n> 注：一路审查失败后已重试成功");
+assert.equal(p16.verdict, "cond");
+// 长前缀(>400 字符)里的失败信号仍应识别为链路故障;小数秒预算也要匹配
+const p17 = parseDualReviewOutput(
+  "dual_review: " + "背景说明。".repeat(120) + " 裁决失败（已试 1 个模型）：裁决(kimi-k3.1-pro) 墙钟预算 147.5s 到期",
+);
+assert.equal(p17.verdict, "unable");
+// 四轮审查边界项:无裁决节的正文提及失败字样但非插件结构化标记 → 不得误判 unable(应为 null,计入 unparsed)
+assert.equal(parseDualReviewOutput("审查建议：本方案在边界失败场景下的兜底逻辑需要补充说明。"), null);
+assert.equal(parseDualReviewOutput("备注：正向失败与反向失败都属于常见情况，无需特别处理。"), null);
+assert.equal(parseDualReviewOutput("文档提到无法裁决时应如何记录，此处给出通用建议。"), null);
+// 真实形态:失败标记在前、长错误详情在后(而非长前缀在前的合成形态),超长详情仍识别为链路故障
+const p18 = parseDualReviewOutput("dual_review: 裁决失败（已试 1 个模型）：裁决(kimi-k3.1-pro) 墙钟预算 147.5s 到期；原始错误：" + "网关原文。".repeat(200));
+assert.equal(p18.verdict, "unable");
+// 断路器跳过属审查基础设施故障,归 unable 而非 unparsed(格式漂移)
+const p19 = parseDualReviewOutput("dual_review: 上游网关断路器开启（近期连续 503 过载）——请约 30s 后重试；本次审查跳过不阻塞交付，稍后可手动补审。");
+assert.equal(p19.verdict, "unable");
+// 降级/同源复核与作者自审只认行首标注行:正文提及这些词不得把有效异源票误标 degraded(会被排除出质量均值)
+const p20 = parseDualReviewOutput("## 裁决\n通过\n\n## 依据\n- 本次不属于同源复核，也不存在作者自审情形；仅正文讨论「降级复核」概念。");
+assert.equal(p20.verdict, "pass");
+assert.equal(p20.degraded, false);
+assert.equal(p20.authorSelf, false);
+const p21 = parseDualReviewOutput("> 降级复核：正向 a（fallback）；裁决 b\n## 裁决\n通过");
+assert.equal(p21.degraded, true);
+assert.equal(p21.authorSelf, false);
+const p22 = parseDualReviewOutput("> 会话执行模型同模（作者自审）：正向 deepseek-x\n## 裁决\n通过");
+assert.equal(p22.authorSelf, true);
+assert.equal(p22.degraded, false);
 
 assert.equal(parseDualReviewOutput(""), null);
 assert.equal(parseDualReviewOutput(null), null);
@@ -110,6 +154,98 @@ assert.equal(evs.length, 2);
 assert.deepEqual(evs.map((e) => e.cls).sort(), ["hard", "integrity"]);
 assert.equal(evState.badLines, 1);
 assert.equal(evState.unclassified, 1, "provider 新动作未登记时须留痕,不得静默忽略");
+// hx-client(moa/dual_review 直连)遥测不得进执行稳定性;失败事件缺 from/model 单独计数,不塞 unknown 假模型
+const hxState = { badLines: 0, unclassified: 0 };
+const hxEvents = parseFailoverLines(
+  [
+    JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "ask_fail", model: "minimax-m4", status: 503, error: "http_503" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "ask_fail", model: "glm-5.4@high", status: 404, error: "http_404" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "rate_limit_cooldown", model: "kimi-k3.1-pro", status: 429, error: "circuit_open" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "sse_error_frame" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "fallback", from: "slow-b" }),
+  ].join("\n"),
+  NOW - 30 * day,
+  hxState,
+);
+assert.equal(hxEvents.length, 1, "仅 provider 执行事件进执行稳定性");
+assert.equal(hxEvents[0].from, "slow-b");
+assert.equal(hxState.reviewSeat.length, 3);
+assert.equal(hxState.noModel, 1);
+const seats = summarizeReviewSeats(hxState.reviewSeat, { nowMs: NOW, tauDays: 7 });
+assert.equal(seats.length, 3);
+const seatM4 = seats.find((s) => s.baseModel === "minimax-m4");
+assert.equal(seatM4.askFail, 1);
+assert.equal(seatM4.errors.http_503, 1);
+assert.ok(seatM4.failWeight > 5.9 && seatM4.failWeight <= 6, `审查席 ask_fail 权重应≈6,实测 ${seatM4.failWeight}`);
+const seatG54 = seats.find((s) => s.model === "glm-5.4@high");
+assert.equal(seatG54.baseModel, "glm-5.4");
+assert.equal(seatG54.variant, "high");
+const seatKimi = seats.find((s) => s.baseModel === "kimi-k3.1-pro");
+assert.equal(seatKimi.rateLimitCooldown, 1);
+assert.ok(seatKimi.failWeight > 0.9 && seatKimi.failWeight <= 1, `rate_limit_cooldown 按 cooldown 权重≈1,实测 ${seatKimi.failWeight}`);
+assert.equal(summarizeReviewSeats([], { nowMs: NOW }).length, 0);
+assert.equal(summarizeReviewSeats(null, { nowMs: NOW }).length, 0);
+// 按 baseModel 聚合 variant 行:同一模型的失败不得因 @high 拆行而显得更健康
+const baseAgg = aggregateReviewSeatsByBase([
+  { model: "minimax-m4", baseModel: "minimax-m4", askFail: 4, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, failWeight: 18, errors: { network_error: 3, http_503: 1 }, lastTs: "2026-12-15T00:00:00Z", inLedger: true, steps: 79 },
+  { model: "minimax-m4@high", baseModel: "minimax-m4", askFail: 1, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, failWeight: 5.37, errors: { http_404: 1 }, lastTs: "2026-12-15T01:00:00Z", inLedger: true, steps: 79 },
+]);
+assert.equal(baseAgg.length, 1);
+assert.equal(baseAgg[0].baseModel, "minimax-m4");
+assert.deepEqual(baseAgg[0].models.sort(), ["minimax-m4", "minimax-m4@high"]);
+assert.equal(baseAgg[0].askFail, 5);
+assert.equal(baseAgg[0].failWeight, 23.37);
+assert.deepEqual(baseAgg[0].errors, { network_error: 3, http_503: 1, http_404: 1 });
+assert.equal(baseAgg[0].lastTs, "2026-12-15T01:00:00Z");
+assert.equal(aggregateReviewSeatsByBase(null).length, 0);
+// 事件里出现但账本零步数的模型(测试夹具/历史残留)必须可见,不能静默消失
+const phantom = eventsWithoutLedger(
+  [
+    { from: "m", cls: "integrity", ts: NOW },
+    { from: " M ", cls: "retry", ts: NOW },
+    { from: "real", cls: "hard", ts: NOW },
+    { from: "", cls: "hard", ts: NOW },
+  ],
+  new Map([["real", { steps: 5 }], ["ghost", { steps: 0 }]]),
+);
+assert.deepEqual(phantom, [{ model: "m", count: 2 }]);
+// exact/base 双命中(与 reviewSeats.inLedger 同口径):账本有精确 variant 键或有 base 键都算已入账
+assert.deepEqual(
+  eventsWithoutLedger(
+    [
+      { from: "glm-5.4@high", cls: "retry", ts: NOW },
+      { from: "foo@high", cls: "retry", ts: NOW },
+      { from: "bar@high", cls: "retry", ts: NOW },
+    ],
+    new Map([["glm-5.4", { steps: 5 }], ["foo@high", { steps: 2 }]]),
+  ),
+  [{ model: "bar", count: 1 }],
+);
+// failover 事件保留 to(接管目标),按 from→to 汇总;缺 to 的事件不凭空生成接管
+const takeEvents = parseFailoverLines(
+  [
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "channel_fallback", from: "minimax-m4", to: "deepseek-v4.1-flash-1017", reason: "channel" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "channel_fallback", from: "minimax-m4", to: "deepseek-v4.1-flash-1017", reason: "channel" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "fallback", from: "a" }),
+  ].join("\n"),
+  NOW - 30 * day,
+  { badLines: 0, unclassified: 0 },
+);
+assert.equal(takeEvents.length, 3);
+assert.equal(takeEvents[0].to, "deepseek-v4.1-flash-1017");
+assert.equal(takeEvents[2].to, null, "无 to 字段时为 null,不得 undefined 泄漏");
+assert.deepEqual(summarizeTakeovers(takeEvents), [{ from: "minimax-m4", to: "deepseek-v4.1-flash-1017", count: 2 }]);
+assert.deepEqual(summarizeTakeovers(null), []);
+// 结构化计数:模型名含任意字符(如箭头/分隔符)也不会被错误拆分
+assert.deepEqual(summarizeTakeovers([{ from: "a→b", to: "c→d" }, { from: " a→b ", to: "c→d" }]), [{ from: "a→b", to: "c→d", count: 2 }]);
+// 入事件前 trim:带空格的模型名与归一化口径一致,不拆桶
+const trimState = { badLines: 0, unclassified: 0 };
+const trimEvents = parseFailoverLines(JSON.stringify({ ts: new Date(NOW).toISOString(), action: "fallback", from: "  slow-b  " }), NOW - 30 * day, trimState);
+assert.equal(trimEvents[0].from, "slow-b");
+// 多 @ 变体名:只按第一个 @ 拆分,变体整体保留
+const multiAt = summarizeReviewSeats([{ model: "x@high@v2", action: "ask_fail", ts: NOW }], { nowMs: NOW, tauDays: 7 });
+assert.equal(multiAt[0].baseModel, "x");
+assert.equal(multiAt[0].variant, "high@v2");
 // 轮转重叠段跨文件多重集去重:重复只抵消一次,同文件合法同内容事件保留;不重叠不误删。
 const dupLine = JSON.stringify({ ts: new Date(NOW - day).toISOString(), action: "fallback", from: "dup-model" });
 const rotationState = { badLines: 0 };
@@ -178,7 +314,7 @@ const byModel = aggregateModelStats(
   ],
   { nowMs: NOW, tauDays: 7 },
 );
-const { models, picks } = computeScores(byModel, { minSteps: 30, minVerdicts: 3 });
+const { models, picks, speedBaseline } = computeScores(byModel, { minSteps: 30, minVerdicts: 3 });
 const m = Object.fromEntries(models.map((x) => [x.model, x]));
 
 assert.equal(m["fast-a"].status, "可择优");
@@ -195,6 +331,13 @@ assert.ok(m["slow-b"].stability.failWeight >= 12 && m["slow-b"].stability.failWe
 assert.equal(m["slow-b"].stability.aborted, 2);
 assert.ok(m["slow-b"].stability.failWeight >= 12 && m["slow-b"].stability.failWeight < 14, "failWeight 应随事件年龄 EWMA 衰减");
 assert.equal(m["slow-b"].scores.stability, 59);
+// 稳定归因分列(additive):hard 归 routeWeight,integrity 归 modelWeight,两者之和=failWeight(浮点容差);默认稳定分仍按 failWeight
+assert.ok(
+  Math.abs(m["slow-b"].stability.routeWeight + m["slow-b"].stability.modelWeight - m["slow-b"].stability.failWeight) < 1e-9,
+  "routeWeight+modelWeight 应等于 failWeight(浮点容差内)",
+);
+assert.ok(m["slow-b"].stability.routeWeight > 9, "hard 事件应计入 routeWeight");
+assert.ok(m["slow-b"].stability.modelWeight > 3, "integrity 事件应计入 modelWeight");
 // 同源/降级复核不进质量均值与有效样本门槛:deg 共 5 条=3 degraded pass + 1 authorSelf pass + 1 unable。
 // raw total=4 仅展示;effective=1(authorSelf 按上游设计仍有效),rate=1 但不足 minVerdicts=3 → quality=null。
 // 旧口径会被 raw total=4 虚增门槛而错误给出 quality=100/composite。
@@ -209,6 +352,42 @@ assert.equal(m["deg"].status, "质量待观察");
 // unable 不进质量均值:只计数不稀释,total 也不含 unable
 assert.equal(m["deg"].quality.unable, 1);
 assert.equal(m["deg"].quality.total, 4);
+// 票数可复核:total=effective+degraded,且 effective/degraded 各自给出票型拆分(不再只能看到 21 vs 19 的黑箱)
+assert.deepEqual(m["deg"].quality.effectiveBreakdown, { pass: 1, cond: 0, fail: 0 });
+assert.deepEqual(m["deg"].quality.degradedBreakdown, { pass: 3, cond: 0, fail: 0 });
+assert.deepEqual(m["slow-b"].quality.effectiveBreakdown, { pass: 0, cond: 0, fail: 3 });
+for (const x of models) {
+  const q = x.quality;
+  assert.equal(q.total, q.effective + q.degraded, `${x.model}: total 应等于 effective+degraded`);
+  assert.equal(q.effective, q.effectiveBreakdown.pass + q.effectiveBreakdown.cond + q.effectiveBreakdown.fail, `${x.model}: effective 拆分应自洽`);
+  assert.equal(q.degraded, q.degradedBreakdown.pass + q.degradedBreakdown.cond + q.degradedBreakdown.fail, `${x.model}: degraded 拆分应自洽`);
+  if (q.rate != null) {
+    assert.ok(q.rateEwma.weightSum > 0);
+    assert.ok(Math.abs(q.rateEwma.weightedValueSum / q.rateEwma.weightSum - q.rate) < 1e-12, `${x.model}: rate 应可由 rateEwma 复算`);
+  }
+  // 独立票(非降级且非作者自审)自洽且不超过有效票
+  const ind = q.independent;
+  assert.equal(ind.effective, ind.breakdown.pass + ind.breakdown.cond + ind.breakdown.fail, `${x.model}: independent 拆分应自洽`);
+  assert.ok(ind.effective <= q.effective, `${x.model}: 独立票不得超过有效票`);
+  if (ind.rate != null) {
+    assert.ok(Math.abs(ind.rateEwma.weightedValueSum / ind.rateEwma.weightSum - ind.rate) < 1e-12, `${x.model}: independent rate 应可复算`);
+  }
+}
+// 作者自审票仍计入有效票(既定设计不降权),但独立票单列:deg 唯一有效票是作者自审 → independent=0
+assert.equal(m["deg"].quality.independent.effective, 0);
+assert.equal(m["deg"].quality.independent.rate, null);
+assert.equal(m["deg"].scores.qualityIndependent, null);
+assert.equal(m["fast-a"].quality.independent.effective, 3);
+assert.equal(m["fast-a"].quality.independent.rate, 1);
+assert.equal(m["fast-a"].scores.qualityIndependent, 100);
+assert.equal(m["slow-b"].scores.qualityIndependent, 0);
+// 速度基线显式化:最快且步数达标的模型为 100 基线,输出 speedBaseline / speed.baselineMs 供复核
+assert.equal(speedBaseline.model, "fast-a");
+assert.equal(speedBaseline.selectable, true);
+assert.equal(speedBaseline.eligibleModels, 4, "达标有 EWMA 的模型:fast-a/slow-b/no-verdict/deg");
+assert.ok(Number.isFinite(speedBaseline.medianEwmaMs) && speedBaseline.medianEwmaMs > speedBaseline.ewmaMs, "中位数基线参考应 ≥ 最快基线");
+assert.equal(m["fast-a"].speed.baselineModel, "fast-a");
+assert.ok(Math.abs(m["slow-b"].speed.baselineMs - m["fast-a"].speed.ewmaMs) < 1e-9);
 // 择优噪声带:best 与 runnerUp 分差 >5 → noise=false
 assert.equal(picks["执行"].best, "fast-a");
 assert.equal(picks["执行"].noise, false);
@@ -304,6 +483,50 @@ const roleMix = roleScored.models[0];
 assert.equal(roleMix.selectable, true);
 assert.equal(roleScored.picks["子任务"].best, "role-mix");
 assert.equal(roleScored.picks["执行"], undefined, "岗位自身步数不足不得进入该岗位择优池");
+
+// 速度基线可来自质量缺失模型:窗口成分一变,所有模型速度分随之漂移 → 必须输出 speedBaseline(跨窗口不可直接比较)
+const baseBy = aggregateModelStats(
+  [...stepRows("qual-null", "code", 40, 500), ...stepRows("qual-ok", "code", 40, 1000)],
+  [],
+  [],
+  [vd("qual-ok", "## 裁决\n通过"), vd("qual-ok", "## 裁决\n通过"), vd("qual-ok", "## 裁决\n通过")],
+  { nowMs: NOW, tauDays: 7 },
+);
+const baseScored = computeScores(baseBy, { minSteps: 30, minVerdicts: 3 });
+assert.equal(baseScored.speedBaseline.model, "qual-null");
+assert.equal(baseScored.speedBaseline.selectable, false, "基线模型可能不可择优——这正是速度分漂移来源");
+const qualOk = baseScored.models.find((x) => x.model === "qual-ok");
+assert.ok(qualOk.scores.speed >= 49 && qualOk.scores.speed <= 51, `基线为最快模型时 qual-ok 速度分应≈50,实测 ${qualOk.scores.speed}`);
+assert.equal(qualOk.speed.baselineModel, "qual-null");
+
+// 降级×作者自审交叉票:既不进有效票也不进独立票,但 degraded/authorSelf 计数仍留痕(不可用 effective-authorSelf 推算独立票)
+const crossBy = aggregateModelStats(
+  stepRows("cross", "code", 40, 1000),
+  [],
+  [],
+  [
+    vd("cross", "> 同源复核：正/反/裁决均为 cross\n> 会话执行模型同模（作者自审）：正向 cross\n## 裁决\n不通过"),
+    vd("cross", "## 裁决\n通过"),
+    vd("cross", "## 裁决\n通过"),
+    vd("cross", "## 裁决\n通过"),
+  ],
+  { nowMs: NOW, tauDays: 7 },
+);
+const cross = computeScores(crossBy, { minSteps: 30, minVerdicts: 3 }).models[0];
+assert.equal(cross.quality.degraded, 1);
+assert.equal(cross.quality.authorSelf, 1);
+assert.equal(cross.quality.effective, 3);
+assert.equal(cross.quality.independent.effective, 3);
+assert.deepEqual(cross.quality.effectiveBreakdown, { pass: 3, cond: 0, fail: 0 });
+assert.deepEqual(cross.quality.degradedBreakdown, { pass: 0, cond: 0, fail: 1 });
+
+// 无合格基线(全部模型步数不足)时 baseline 字段必须显式 null,不得 undefined/NaN 泄漏进 JSON
+const noBaseBy = aggregateModelStats(stepRows("tiny", "code", 5, 1000), [], [], [], { nowMs: NOW, tauDays: 7 });
+const noBase = computeScores(noBaseBy, { minSteps: 30, minVerdicts: 3 });
+assert.equal(noBase.speedBaseline, null);
+assert.equal(noBase.models[0].speed.baselineMs, null);
+assert.equal(noBase.models[0].speed.baselineModel, null);
+assert.ok(!JSON.stringify(noBase.models).includes("NaN"));
 console.log("[test-model-score] pure-fn + scoring passed");
 
 // ── CLI 烟测(临时夹具库)────────────────────────────────────
@@ -346,9 +569,11 @@ try {
 
   const evPath = path.join(tmp, "failover-events.jsonl");
   const slowEvent = JSON.stringify({ ts: new Date(now).toISOString(), action: "fallback", from: "slow-b" });
-  fs.writeFileSync(evPath, [slowEvent, JSON.stringify({ ts: new Date(now).toISOString(), action: "gate_release", from: "fast-a" }), JSON.stringify({ ts: new Date(now).toISOString(), action: "future_new_action", from: "fast-a" })].join("\n"));
-  // 轮转副本含同一事件与坏行:跨文件去重且坏行留痕,不重复扣 slow-b 稳定分。
-  fs.writeFileSync(`${evPath}.1`, `${slowEvent}\n{broken`);
+  const takeoverEvent = JSON.stringify({ ts: new Date(now).toISOString(), action: "channel_fallback", from: "slow-b", to: "fast-a" });
+  const seatEvent = JSON.stringify({ ts: new Date(now).toISOString(), kind: "hx-client", action: "ask_fail", model: "minimax-m4", status: 503, error: "http_503" });
+  fs.writeFileSync(evPath, [slowEvent, takeoverEvent, seatEvent, JSON.stringify({ ts: new Date(now).toISOString(), action: "gate_release", from: "fast-a" }), JSON.stringify({ ts: new Date(now).toISOString(), action: "future_new_action", from: "fast-a" })].join("\n"));
+  // 轮转副本含同一事件(含 hx-client 遥测)与坏行:跨文件去重且坏行留痕,不重复扣 slow-b 稳定分。
+  fs.writeFileSync(`${evPath}.1`, `${slowEvent}\n${seatEvent}\n{broken`);
 
   const run = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2", "--json"], { encoding: "utf8" });
   assert.equal(run.status, 0, `CLI 退出码异常: ${run.stderr}`);
@@ -360,15 +585,34 @@ try {
   assert.equal(j.coverage.sessions, 2);
   assert.equal(j.coverage.outputAnomalies, 1, "非字符串 dual_review 输出应计数留痕");
   assert.equal(j.coverage.eventFiles, 2);
-  assert.equal(j.coverage.eventRows, 1);
+  assert.equal(j.coverage.eventRows, 2);
   assert.equal(j.coverage.eventDuplicates, 1);
   assert.equal(j.coverage.eventBadLines, 1);
   assert.equal(j.coverage.eventUnclassified, 1);
   assert.equal(j.coverage.eventReadErrors, 0);
+  assert.equal(j.coverage.eventRowsCapped, false);
+  assert.equal(j.coverage.reviewSeatDropped, 0);
+  // hx-client 审查席遥测不进 eventRows,且同样做跨轮转去重
+  assert.equal(j.coverage.reviewSeatEvents, 1);
+  assert.equal(j.coverage.reviewSeatDuplicates, 1);
+  assert.equal(j.reviewSeats.length, 1);
+  assert.equal(j.reviewSeats[0].inLedger, false, "夹具账本无 minimax-m4 步数");
+  assert.equal(j.reviewSeatsByBase.length, 1);
+  assert.equal(j.reviewSeatsByBase[0].baseModel, "minimax-m4");
+  assert.equal(j.reviewSeatsByBase[0].failWeight, j.reviewSeats[0].failWeight);
+  // failover 接管目标 to 保留并汇总(仅观测,不改 from 归因)
+  assert.deepEqual(j.failoverTakeovers, [{ from: "slow-b", to: "fast-a", count: 1 }]);
   const jm = Object.fromEntries(j.models.map((x) => [x.model, x]));
   assert.equal(jm["fast-a"].steps, 40);
   assert.ok(jm["fast-a"].scores.composite > jm["slow-b"].scores.composite);
   assert.equal(j.picks["执行"].noise, false, "夹具分差 100 不属噪声带");
+
+  // 文本模式烟测(此前仅测 --json,文本渲染路径零覆盖):基线/接管/审查席(base 合并)行均须出现
+  const textRun = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2"], { encoding: "utf8" });
+  assert.equal(textRun.status, 0, `文本模式退出码异常: ${textRun.stderr}`);
+  assert.match(textRun.stdout, /速度基线: /);
+  assert.match(textRun.stdout, /failover 接管\(from→to,仅观测\): slow-b→fast-a×1/);
+  assert.match(textRun.stdout, /审查席失败\(baseModel 合并,仅观测\): minimax-m4=/);
 
   // sessionsCapped 精度:LIMIT+1 探测——上限 1、窗口内 2 个会话 → 标截断且只取最近 1 个
   const one = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2", "--sessions", "1", "--json"], { encoding: "utf8" });
