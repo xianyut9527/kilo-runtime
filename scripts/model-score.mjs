@@ -20,6 +20,15 @@ const TAG = "model-score";
 
 // failover 事件按 action 的稳定扣分权重(hard=换模/耗尽,integrity=流完整性,retry=重试,cooldown=冷却跳过)
 const FAIL_WEIGHTS = { hard: 10, integrity: 4, askfail: 6, cancelled: 2, retry: 3, cooldown: 1 };
+// 已知非失败遥测动作:显式忽略,不计扣分/不报未分类;provider 新增动作未登记时会落入 eventUnclassified。
+const NON_FAILURE_EVENT_ACTIONS = new Set([
+  "gate_release",
+  "notice_dedup",
+  "reasoning_gate_applied",
+  "compaction_effort_near_miss",
+  "compaction_effort_clamped",
+  "single_lock",
+]);
 // 每模型步耗时采样上限(环形覆盖,防病态大库把全量 elapsed 数组撑爆内存;无序覆盖≈分布近似采样)
 const MAX_SAMPLES = 20000;
 // 单次运行总行数上限(step/error 行驻留内存的硬界)
@@ -343,7 +352,9 @@ export function classifyFailoverEvent(action, reason) {
   if (a === "ask_fail") return "askfail";
   if (a === "cancelled") return "cancelled";
   if (a === "skip_cooldown") return "cooldown";
-  if (a === "reasoning_gate_retry" && /raw_break|truncated/.test(r)) return "integrity";
+  // 已观测的流/工具参数完整性失败(均由 provider 转为可重试错误):此前漏分类会静默不计稳定性。
+  if (["sse_error_frame", "sse_guard_line_limit", "stream_break_rewrap", "reasoning_gate_toolhold_reject"].includes(a)) return "integrity";
+  if (a === "reasoning_gate_retry" && /raw_break|raw_hold_break|truncated/.test(r)) return "integrity";
   if (a === "retry" || a === "body_shrink_retry" || a === "reasoning_gate_retry") return "retry";
   return null;
 }
@@ -370,7 +381,11 @@ export function parseFailoverLines(text, sinceMs, state = { badLines: 0 }) {
     }
     if (ts < sinceMs) continue;
     const cls = classifyFailoverEvent(o.action, o.reason);
-    if (!cls) continue;
+    if (!cls) {
+      const action = String(o.action ?? "");
+      if (!NON_FAILURE_EVENT_ACTIONS.has(action)) state.unclassified = (state.unclassified ?? 0) + 1;
+      continue;
+    }
     events.push({ from: o.from ?? o.model ?? "unknown", cls, ts, line: line.trim() });
   }
   return events;
@@ -588,7 +603,7 @@ async function main() {
   let eventFiles = 0;
   let eventDuplicates = 0;
   let eventReadErrors = 0;
-  const eventState = { badLines: 0 };
+  const eventState = { badLines: 0, unclassified: 0 };
   // 单代轮转可能仍含窗口较早事件;按 .3→.2→.1→主文件顺序读取,行内 ts 决定最终窗口。
   // 只对相邻文件的重叠时间窗去重(见 dedupeRotatedBatch),不跨全文件误删合法同内容事件。
   // 每个文件独立 try/catch:existsSync→readFileSync 的删除竞态或单文件损坏不应丢弃其他文件。
@@ -631,12 +646,13 @@ async function main() {
       eventRows: failEvents.length,
       eventDuplicates,
       eventBadLines: eventState.badLines,
+      eventUnclassified: eventState.unclassified,
       eventReadErrors,
     },
     models,
     picks,
     hardConstraints: "picks 仅覆盖执行/子任务/规划三类岗位。复核必须异源、审查/moa 席不得落主执行模型(R9k)、视觉席位须核应答——这些硬约束优先于本表,不得用 composite 覆盖。",
-    note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/读取失败。",
+    note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败。",
   };
 
   if (jsonOut) {

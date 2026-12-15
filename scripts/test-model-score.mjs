@@ -85,8 +85,14 @@ assert.equal(classifyFailoverEvent("fallback"), "hard");
 assert.equal(classifyFailoverEvent("channel_fallback"), "hard");
 assert.equal(classifyFailoverEvent("exhausted"), "hard");
 assert.equal(classifyFailoverEvent("reasoning_gate_retry", "raw_break"), "integrity");
+assert.equal(classifyFailoverEvent("reasoning_gate_retry", "raw_hold_break"), "integrity");
 assert.equal(classifyFailoverEvent("reasoning_gate_retry", "hold_release"), "retry");
+assert.equal(classifyFailoverEvent("sse_error_frame"), "integrity");
+assert.equal(classifyFailoverEvent("sse_guard_line_limit"), "integrity");
+assert.equal(classifyFailoverEvent("stream_break_rewrap"), "integrity");
+assert.equal(classifyFailoverEvent("reasoning_gate_toolhold_reject", "hold_break"), "integrity");
 assert.equal(classifyFailoverEvent("gate_release", "reasoning_released"), null);
+assert.equal(classifyFailoverEvent("notice_dedup"), null);
 assert.equal(classifyFailoverEvent("ask_fail"), "askfail");
 assert.equal(classifyFailoverEvent("skip_cooldown"), "cooldown");
 
@@ -94,12 +100,16 @@ const evText = [
   JSON.stringify({ ts: new Date(NOW - day).toISOString(), action: "fallback", from: "slow-b", reason: "timeout" }),
   JSON.stringify({ ts: new Date(NOW - 365 * day).toISOString(), action: "fallback", from: "ancient" }),
   JSON.stringify({ ts: new Date(NOW).toISOString(), action: "gate_release", from: "x" }),
+  JSON.stringify({ ts: new Date(NOW).toISOString(), action: "future_new_action", from: "x" }),
   "{broken json",
   JSON.stringify({ ts: new Date(NOW - 2 * day).toISOString(), action: "reasoning_gate_retry", from: "slow-b", reason: "truncated_tool_args" }),
 ].join("\n");
-const evs = parseFailoverLines(evText, NOW - 30 * day);
+const evState = { badLines: 0, unclassified: 0 };
+const evs = parseFailoverLines(evText, NOW - 30 * day, evState);
 assert.equal(evs.length, 2);
 assert.deepEqual(evs.map((e) => e.cls).sort(), ["hard", "integrity"]);
+assert.equal(evState.badLines, 1);
+assert.equal(evState.unclassified, 1, "provider 新动作未登记时须留痕,不得静默忽略");
 // 轮转重叠段跨文件多重集去重:重复只抵消一次,同文件合法同内容事件保留;不重叠不误删。
 const dupLine = JSON.stringify({ ts: new Date(NOW - day).toISOString(), action: "fallback", from: "dup-model" });
 const rotationState = { badLines: 0 };
@@ -336,7 +346,7 @@ try {
 
   const evPath = path.join(tmp, "failover-events.jsonl");
   const slowEvent = JSON.stringify({ ts: new Date(now).toISOString(), action: "fallback", from: "slow-b" });
-  fs.writeFileSync(evPath, [slowEvent, JSON.stringify({ ts: new Date(now).toISOString(), action: "gate_release", from: "fast-a" })].join("\n"));
+  fs.writeFileSync(evPath, [slowEvent, JSON.stringify({ ts: new Date(now).toISOString(), action: "gate_release", from: "fast-a" }), JSON.stringify({ ts: new Date(now).toISOString(), action: "future_new_action", from: "fast-a" })].join("\n"));
   // 轮转副本含同一事件与坏行:跨文件去重且坏行留痕,不重复扣 slow-b 稳定分。
   fs.writeFileSync(`${evPath}.1`, `${slowEvent}\n{broken`);
 
@@ -353,6 +363,7 @@ try {
   assert.equal(j.coverage.eventRows, 1);
   assert.equal(j.coverage.eventDuplicates, 1);
   assert.equal(j.coverage.eventBadLines, 1);
+  assert.equal(j.coverage.eventUnclassified, 1);
   assert.equal(j.coverage.eventReadErrors, 0);
   const jm = Object.fromEntries(j.models.map((x) => [x.model, x]));
   assert.equal(jm["fast-a"].steps, 40);
