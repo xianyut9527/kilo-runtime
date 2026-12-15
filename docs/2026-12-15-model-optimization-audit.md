@@ -348,3 +348,30 @@ quality-gate 自动触发 `dual_review`（minimax-m4 正向 × glm-5.4 反向 ×
 ### 9.4 仍开放（政策/架构选择，未变）
 
 - 速度基线默认切中位数 / composite 权重调整（§6.2/§6.3）；运行时路由闭环（picks 仅建议）与接管结果入账 `takeover_from`（schema v2，§6.5）；质量真值（测试 exit/返工/任务成功与任务类型）、角色×任务类型×variant 分桶、成本数据、固定版本化基线标定（§8.4）。
+
+## 10. 第六轮查漏补缺（2026-12-15 11:5x，无归属失败溯源与原型安全）
+
+### 10.1 审计发现与修复
+
+| # | 发现 | 处理 |
+|---|---|---|
+| 1 | 真库 14d 有 **3 条** failover 失败事件无 `from` 模型，仅计入 `eventsWithoutModel` 计数（看不见是哪种动作/哪条链路）；抽样为 `sse_error_frame`——`provider/hx-failover/src/index.js:385` 的 `sseGuardStream(body,{url})` 只带 url，不带模型 | `coverage` 新增 additive 字段 `eventsWithoutModelByAction`（按动作拆分无归属计数），实测 `{ sse_error_frame: 3 }`（2 条 12-11 stub 夹具 + 1 条 12-15 真实 openllamas 流内 error 帧）；文本模式补 `未归属模型事件` 行。provider 侧给守卫补 `from` 需解析请求体模型字段，留作开放项 |
+| 2 | `parseFailoverLines` 的 `fromRaw = o.from ?? o.model`：当 `from` 是空串/纯空白时不会回退到 `o.model`，带 model 的事件被误记无归属丢弃 | 改为 `from` trim 后非空才算有效，否则回退 `o.model`；空归属时同时累加 `state.noModelActions[action]` |
+| 3 | `aggregateModelStats` 内部 `errors`/`failCounts` 用普通对象，错误名来自 DB 可含任意键（`__proto__` 会改原型而非计数）；与第三轮 reviewSeats 的 null 原型防护不一致 | 内部改 `Object.create(null)`，`computeScores` 输出时以 `{...}` 转为普通对象（JSON/测试形状不变）；新增 `__proto__` 错误名回归测试 |
+| 4 | 解析器在真库上的误判/漏判复核 | 14d 共 42 条真实 `dual_review` 输出：`cond 15 / fail 19 / unable 6 / pass 2`，`null`/无裁决节 **0**；6 条 unable 均为真实基础设施失败（`404 NO_ROUTE_CANDIDATE` ×5、kimi 裁决墙钟到期 ×1），无格式漂移样本被计分 |
+
+### 10.2 测试与部署
+
+- 单测（末次代码编辑后）：`node scripts/test-model-score.mjs` → `pure-fn + scoring passed`、`cli-smoke passed`（新增断言：`from` 空白回退 `o.model`、`noModelActions`、`__proto__` 错误名防护、CLI 无归属事件 coverage 与文本行）。
+- 部署：`./install.ps1` 写入 1 个差异（`scripts/model-score.mjs`），备份 `kilo.backup-20261215-195123.zip`；`./install.ps1 -Check` **34 未变化 / 0 差异**；仓库与部署副本哈希一致（`F8B4593A109A…`）。
+
+### 10.3 修复后 14d 实测快照（2026-12-15 11:51，对照 §9.3）
+
+- `picks`：执行 `deepseek-v4.1-flash-1017`（runnerUp `kimi-k3.1-pro`，spread 10，noise=false）；子任务 `1017`。`speedBaseline`/`failoverTakeovers` 不变。
+- 数据漂移：1214 步数 187→230，其余头部模型步数不变；`minimax-m4` 稳定 `routeWeight 40.85 / modelWeight 5.45` 不变。
+- `coverage`：`eventsWithoutModel=3`，`eventsWithoutModelByAction={sse_error_frame:3}`；`eventRows=62 / eventUnclassified=0 / eventBadLines=0 / eventReadErrors=0 / badTsRows=0 / outputAnomalies=0 / eventsWithoutLedger=[m×6]`。
+
+### 10.4 仍开放（新增一项）
+
+- `provider/hx-failover` SSE 守卫（`sse_error_frame`/`sse_guard_line_limit`）未带 `from` 模型：真实 1 条流内 error 帧因此未归因到模型稳定性；需在 provider 守卫 meta 注入模型（请求体解析或上游上下文传递），改动在 provider 层，未在本轮脚本范围内实施。
+- 其余同 §9.4（基线/权重政策、运行时路由闭环、`takeover_from` schema v2、质量真值等）。

@@ -143,11 +143,11 @@ export function aggregateModelStats(stepRows, errorRows, failEvents, verdictRows
         input: 0,
         cacheRead: 0,
         byAgent: new Map(),
-        errors: {},
+        errors: Object.create(null),
         failWeight: 0,
         routeWeight: 0,
         modelWeight: 0,
-        failCounts: {},
+        failCounts: Object.create(null),
         apiErrorWeight: 0,
         verdicts: { pass: 0, cond: 0, fail: 0, unable: 0 },
         effectiveVerdicts: 0,
@@ -320,8 +320,8 @@ export function computeScores(byModel, opts) {
       roles: [...g.byAgent.entries()].map(([agent, n]) => ({ agent, role: ROLE_OF_AGENT[agent] ?? agent, steps: n })),
       speed: { p50Ms: percentile(sorted, 0.5), p90Ms: percentile(sorted, 0.9), ewmaMs: ewmaElapsed },
       stability: {
-        errors: g.errors,
-        failCounts: g.failCounts,
+        errors: { ...g.errors },
+        failCounts: { ...g.failCounts },
         failWeight: g.failWeight,
         routeWeight: g.routeWeight,
         modelWeight: g.modelWeight,
@@ -495,11 +495,15 @@ export function parseFailoverLines(text, sinceMs, state = { badLines: 0 }) {
       continue;
     }
     // 入事件前统一 trim(第四轮审查):下游 norm/接管/未入账统计虽也归一,但源头带空格会拆桶
-    const fromRaw = o.from ?? o.model;
+    // from 为空串时回退 o.model(仅 trim 后非空才算有归属),避免 `from:""` 把带 model 的事件误判成无归属丢弃
+    const fromRaw = typeof o.from === "string" && o.from.trim() ? o.from : o.model;
     const from = typeof fromRaw === "string" ? fromRaw.trim() : "";
     if (!from) {
       // 失败事件缺模型归属:不塞进 "unknown" 假模型(0 步会被过滤=静默丢弃),单独计数留痕
       state.noModel = (state.noModel ?? 0) + 1;
+      if (!state.noModelActions) state.noModelActions = Object.create(null);
+      const act = String(o.action ?? "");
+      state.noModelActions[act] = (state.noModelActions[act] ?? 0) + 1;
       continue;
     }
     // 保留接管目标 to(此前丢弃):channel_fallback 等事件已带 to 模型,是接管统计与「from 归因」复核的唯一线索
@@ -918,6 +922,7 @@ async function main() {
       reviewSeatDuplicates,
       reviewSeatDropped: eventState.reviewSeatDropped ?? 0,
       eventsWithoutModel: eventState.noModel ?? 0,
+      eventsWithoutModelByAction: { ...(eventState.noModelActions ?? {}) },
       eventsWithoutLedger: eventsWithoutLedgerList,
     },
     models,
@@ -927,7 +932,7 @@ async function main() {
     reviewSeats,
     reviewSeatsByBase,
     hardConstraints: "picks 仅覆盖执行/子任务/规划三类岗位。复核必须异源、审查/moa 席不得落主执行模型(R9k)、视觉席位须核应答——这些硬约束优先于本表,不得用 composite 覆盖。",
-    note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2);stability.routeWeight(hard+cooldown,通道路由/冷却类)与 stability.modelWeight(askfail/integrity/retry/cancelled)按归因分列且 routeWeight+modelWeight=failWeight,默认稳定分仍取 failWeight+apiErrorWeight(分列仅供复核,不改择优)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;速度分以窗口内「步数达标且有 EWMA」的最快模型为 100 基线(该基线可能是质量缺失模型),故速度分随窗口成分漂移、跨窗口不可直接比较,输出 speedBaseline 与每模型 speed.baselineMs/baselineModel 供复核(speedBaseline 另含 eligibleModels/medianEwmaMs 作基线敏感性参考,不改变默认线性速度分);每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;effectiveBreakdown/degradedBreakdown 分列有效票与降级票的通过/有条件/不通过计数(满足 total=effective+degraded 且 effective=effectiveBreakdown 之和),rateEwma={weightSum,weightedValueSum} 使 rate=weightedValueSum/weightSum 可复核;quality.independent={effective,breakdown,rate,rateEwma} 只统计非降级且非作者自审的独立票,scores.qualityIndependent 同门槛但不入 composite/择优(默认口径不变),供跨模型比较复核;无裁决节的链路故障判定用结构锚点(`dual_review:` 行首注记中的两路/单路失败、无法裁决、席位失败、断路器跳过,或插件独有的 `X失败（已试 N 个模型）` 标记)归 unable(审查基础设施故障)而非 unparsed(格式漂移)——正文引用「边界失败/正向失败」等词不会误判;同源/降级复核与作者自审同样只认行首标注行(`> 降级复核：`/`> 同源复核：`、`> 会话执行模型同模（作者自审）`),正文提及不触发;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败,eventRowsCapped/reviewSeatDropped 表示事件行/审查席记录达到 200000 上限后的截断与丢弃计数;kind=hx-client 的 moa/dual_review 直连遥测(只有 model 无 from)不计入执行稳定性,单独汇总为 reviewSeats(按模型×动作×错误枚举,@variant 后缀单列,inLedger=false 表示该名字不在执行账本里,多为测试夹具污染)、reviewSeatsByBase(把同一 baseModel 的 variant 行合并聚合,避免同模型失败被拆散显得更健康);失败事件缺 from/model 时计入 coverage.eventsWithoutModel,不塞进 unknown 假模型;coverage.eventsWithoutLedger 列出「出现在 failover 事件但账本零步数」的模型名(测试夹具/历史残留,不参与评分,列出以便发现污染);reviewSeats 与 failover 事件同样按相邻轮转文件重叠窗去重,coverage.reviewSeatDuplicates 记录其重复行数;failoverTakeovers 按 from→to 汇总带 to 的接管事件(如 channel_fallback;仅观测,失败仍按 from 归因),接管后的执行步已计入 to 账本;coverage.eventsWithoutLedger 对账本做 exact/base(@variant) 双命中匹配。新增字段均为 additive+nullable,schemaVersion 保持 1,严格消费者应忽略未知键并容忍 null。",
+    note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2);stability.routeWeight(hard+cooldown,通道路由/冷却类)与 stability.modelWeight(askfail/integrity/retry/cancelled)按归因分列且 routeWeight+modelWeight=failWeight,默认稳定分仍取 failWeight+apiErrorWeight(分列仅供复核,不改择优)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;速度分以窗口内「步数达标且有 EWMA」的最快模型为 100 基线(该基线可能是质量缺失模型),故速度分随窗口成分漂移、跨窗口不可直接比较,输出 speedBaseline 与每模型 speed.baselineMs/baselineModel 供复核(speedBaseline 另含 eligibleModels/medianEwmaMs 作基线敏感性参考,不改变默认线性速度分);每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;effectiveBreakdown/degradedBreakdown 分列有效票与降级票的通过/有条件/不通过计数(满足 total=effective+degraded 且 effective=effectiveBreakdown 之和),rateEwma={weightSum,weightedValueSum} 使 rate=weightedValueSum/weightSum 可复核;quality.independent={effective,breakdown,rate,rateEwma} 只统计非降级且非作者自审的独立票,scores.qualityIndependent 同门槛但不入 composite/择优(默认口径不变),供跨模型比较复核;无裁决节的链路故障判定用结构锚点(`dual_review:` 行首注记中的两路/单路失败、无法裁决、席位失败、断路器跳过,或插件独有的 `X失败（已试 N 个模型）` 标记)归 unable(审查基础设施故障)而非 unparsed(格式漂移)——正文引用「边界失败/正向失败」等词不会误判;同源/降级复核与作者自审同样只认行首标注行(`> 降级复核：`/`> 同源复核：`、`> 会话执行模型同模（作者自审）`),正文提及不触发;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败,eventRowsCapped/reviewSeatDropped 表示事件行/审查席记录达到 200000 上限后的截断与丢弃计数;kind=hx-client 的 moa/dual_review 直连遥测(只有 model 无 from)不计入执行稳定性,单独汇总为 reviewSeats(按模型×动作×错误枚举,@variant 后缀单列,inLedger=false 表示该名字不在执行账本里,多为测试夹具污染)、reviewSeatsByBase(把同一 baseModel 的 variant 行合并聚合,避免同模型失败被拆散显得更健康);失败事件缺 from/model 时计入 coverage.eventsWithoutModel,不塞进 unknown 假模型,eventsWithoutModelByAction 按动作拆分该计数(诊断无归属失败来源);from 为空串时回退 o.model;coverage.eventsWithoutLedger 列出「出现在 failover 事件但账本零步数」的模型名(测试夹具/历史残留,不参与评分,列出以便发现污染);reviewSeats 与 failover 事件同样按相邻轮转文件重叠窗去重,coverage.reviewSeatDuplicates 记录其重复行数;failoverTakeovers 按 from→to 汇总带 to 的接管事件(如 channel_fallback;仅观测,失败仍按 from 归因),接管后的执行步已计入 to 账本;coverage.eventsWithoutLedger 对账本做 exact/base(@variant) 双命中匹配。新增字段均为 additive+nullable,schemaVersion 保持 1,严格消费者应忽略未知键并容忍 null。",
   };
 
   if (jsonOut) {
@@ -964,11 +969,15 @@ async function main() {
   const phantomNote = eventsWithoutLedgerList.length
     ? ["", `未入账事件模型(疑似测试/历史残留,不参与评分): ${eventsWithoutLedgerList.map((x) => `${x.model}×${x.count}`).join(", ")}`]
     : [];
+  const noModelActions = eventState.noModelActions ?? {};
+  const noModelLine = (eventState.noModel ?? 0) > 0
+    ? ["", `未归属模型事件(缺 from/model,不计入模型稳定性): ${eventState.noModel} (${Object.entries(noModelActions).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([a, c]) => `${a}×${c}`).join(", ")})`]
+    : [];
   const baselineLine = speedBaseline
     ? `速度基线: ${speedBaseline.model} ewma=${fmtMs(speedBaseline.ewmaMs)} steps=${speedBaseline.steps} selectable=${speedBaseline.selectable} eligible=${speedBaseline.eligibleModels ?? "-"} medianEwma=${fmtMs(speedBaseline.medianEwmaMs)}`
     : "速度基线: -";
   const takeoverLine = failoverTakeovers.length ? ["", `failover 接管(from→to,仅观测): ${failoverTakeovers.map((t) => `${t.from}→${t.to}×${t.count}`).join(", ")}`] : [];
-  console.log([`模型表现评定(最近 ${days} 天,tau=${tauDays}d)`, line(header), ...rows.map(line), "", baselineLine, "择优:", JSON.stringify(picks), ...takeoverLine, ...seatLines, ...seatBaseLines, ...phantomNote].join("\n"));
+  console.log([`模型表现评定(最近 ${days} 天,tau=${tauDays}d)`, line(header), ...rows.map(line), "", baselineLine, "择优:", JSON.stringify(picks), ...takeoverLine, ...seatLines, ...seatBaseLines, ...phantomNote, ...noModelLine].join("\n"));
 }
 
 // 入口守卫:被 test-model-score import 时不得执行 main();仅直接 `node model-score.mjs` 时运行。

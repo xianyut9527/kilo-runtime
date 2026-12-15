@@ -171,6 +171,21 @@ assert.equal(hxEvents.length, 1, "仅 provider 执行事件进执行稳定性");
 assert.equal(hxEvents[0].from, "slow-b");
 assert.equal(hxState.reviewSeat.length, 3);
 assert.equal(hxState.noModel, 1);
+assert.deepEqual({ ...hxState.noModelActions }, { sse_error_frame: 1 }, "无归属事件按动作留痕(诊断 sse 守卫漏 from)");
+// from 为空串/纯空白时回退 o.model;二者皆空才计入无归属
+const fromState = { badLines: 0, unclassified: 0 };
+const fromEvs = parseFailoverLines(
+  [
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "fallback", from: "  ", model: " fallback-m " }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "fallback", from: "" }),
+  ].join("\n"),
+  NOW - 30 * day,
+  fromState,
+);
+assert.equal(fromEvs.length, 1);
+assert.equal(fromEvs[0].from, "fallback-m");
+assert.equal(fromState.noModel, 1);
+assert.deepEqual({ ...fromState.noModelActions }, { fallback: 1 });
 const seats = summarizeReviewSeats(hxState.reviewSeat, { nowMs: NOW, tauDays: 7 });
 assert.equal(seats.length, 3);
 const seatM4 = seats.find((s) => s.baseModel === "minimax-m4");
@@ -520,6 +535,22 @@ assert.equal(cross.quality.independent.effective, 3);
 assert.deepEqual(cross.quality.effectiveBreakdown, { pass: 3, cond: 0, fail: 0 });
 assert.deepEqual(cross.quality.degradedBreakdown, { pass: 0, cond: 0, fail: 1 });
 
+// 原型污染防护:异常错误名/计数键不得改写原型,输出仍为普通对象
+const protoBy = aggregateModelStats(
+  stepRows("proto-x", "code", 5, 1000),
+  [{ ts: NOW, model: "proto-x", name: "__proto__" }],
+  [],
+  [],
+  { nowMs: NOW, tauDays: 7 },
+);
+const protoG = protoBy.get("proto-x");
+assert.equal(Object.getPrototypeOf(protoG.errors), null);
+assert.equal(protoG.errors["__proto__"], 1);
+const protoScored = computeScores(protoBy, { minSteps: 30, minVerdicts: 3 }).models.find((x) => x.model === "proto-x");
+assert.equal(Object.hasOwn(protoScored.stability.errors, "__proto__"), true);
+assert.equal(protoScored.stability.errors["__proto__"], 1);
+assert.equal({}.polluted, undefined);
+
 // 无合格基线(全部模型步数不足)时 baseline 字段必须显式 null,不得 undefined/NaN 泄漏进 JSON
 const noBaseBy = aggregateModelStats(stepRows("tiny", "code", 5, 1000), [], [], [], { nowMs: NOW, tauDays: 7 });
 const noBase = computeScores(noBaseBy, { minSteps: 30, minVerdicts: 3 });
@@ -571,7 +602,7 @@ try {
   const slowEvent = JSON.stringify({ ts: new Date(now).toISOString(), action: "fallback", from: "slow-b" });
   const takeoverEvent = JSON.stringify({ ts: new Date(now).toISOString(), action: "channel_fallback", from: "slow-b", to: "fast-a" });
   const seatEvent = JSON.stringify({ ts: new Date(now).toISOString(), kind: "hx-client", action: "ask_fail", model: "minimax-m4", status: 503, error: "http_503" });
-  fs.writeFileSync(evPath, [slowEvent, takeoverEvent, seatEvent, JSON.stringify({ ts: new Date(now).toISOString(), action: "gate_release", from: "fast-a" }), JSON.stringify({ ts: new Date(now).toISOString(), action: "future_new_action", from: "fast-a" })].join("\n"));
+  fs.writeFileSync(evPath, [slowEvent, takeoverEvent, seatEvent, JSON.stringify({ ts: new Date(now).toISOString(), action: "gate_release", from: "fast-a" }), JSON.stringify({ ts: new Date(now).toISOString(), action: "future_new_action", from: "fast-a" }), JSON.stringify({ ts: new Date(now).toISOString(), action: "sse_error_frame", via: "guard" })].join("\n"));
   // 轮转副本含同一事件(含 hx-client 遥测)与坏行:跨文件去重且坏行留痕,不重复扣 slow-b 稳定分。
   fs.writeFileSync(`${evPath}.1`, `${slowEvent}\n${seatEvent}\n{broken`);
 
@@ -592,6 +623,8 @@ try {
   assert.equal(j.coverage.eventReadErrors, 0);
   assert.equal(j.coverage.eventRowsCapped, false);
   assert.equal(j.coverage.reviewSeatDropped, 0);
+  assert.equal(j.coverage.eventsWithoutModel, 1);
+  assert.deepEqual(j.coverage.eventsWithoutModelByAction, { sse_error_frame: 1 });
   // hx-client 审查席遥测不进 eventRows,且同样做跨轮转去重
   assert.equal(j.coverage.reviewSeatEvents, 1);
   assert.equal(j.coverage.reviewSeatDuplicates, 1);
@@ -613,6 +646,7 @@ try {
   assert.match(textRun.stdout, /速度基线: /);
   assert.match(textRun.stdout, /failover 接管\(from→to,仅观测\): slow-b→fast-a×1/);
   assert.match(textRun.stdout, /审查席失败\(baseModel 合并,仅观测\): minimax-m4=/);
+  assert.match(textRun.stdout, /未归属模型事件\(缺 from\/model,不计入模型稳定性\): 1 \(sse_error_frame×1\)/);
 
   // sessionsCapped 精度:LIMIT+1 探测——上限 1、窗口内 2 个会话 → 标截断且只取最近 1 个
   const one = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2", "--sessions", "1", "--json"], { encoding: "utf8" });
