@@ -190,6 +190,21 @@ try {
   assert.doesNotMatch(missingVerify.stderr, /TypeError/);
   cfg.agent.verify = originalVerify;
 
+  // R15：运行时钉选不仅比对已知槽位，未知槽位与 providerID 覆盖同样必须拦截。
+  const stateDir = path.join(tmp, ".local", "state", "kilo");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const pinFile = path.join(stateDir, "model.json");
+  const codeModelId = String(cfg.agent.code.model).split("/").pop();
+  fs.writeFileSync(pinFile, JSON.stringify({ model: { ask: { providerID: "deepseek", modelID: "deepseek-v4-flash" } } }));
+  const unknownSlotPin = run();
+  assert.equal(unknownSlotPin.status, 1, unknownSlotPin.stdout);
+  assert.match(unknownSlotPin.stdout, /FAIL R15 .*ask=deepseek-v4-flash 不在 agent 配置中/);
+  fs.writeFileSync(pinFile, JSON.stringify({ model: { code: { providerID: "hx", modelID: codeModelId } } }));
+  const providerPin = run();
+  assert.equal(providerPin.status, 1, providerPin.stdout);
+  assert.match(providerPin.stdout, /FAIL R15 .*code=hx\/.* provider 覆盖配置 openllamas\//);
+  fs.rmSync(pinFile);
+
   // XDG/KILO_CONFIG_DIR 必须与运行时一致，不能审计到 HOME 下的另一份配置。
   const xdgRoot = path.join(tmp, "xdg");
   const xdgKilo = path.join(xdgRoot, "kilo");
