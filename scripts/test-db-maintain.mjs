@@ -596,12 +596,18 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   console.log("== 5) storage-maintain 路径转换 ==");
   const src = fs.readFileSync(DBMT, "utf8");
   t("源码经 cygpath -m 转换后调用", /STORAGE_SCRIPT="\$\(cygpath -m /.test(src) && /"\$NODE_BIN" "\$STORAGE_SCRIPT"/.test(src));
-  const convRes = spawnSync(CYGPATH, ["-m", path.join(here, "storage-maintain.mjs").replace(/\\/g, "/")], { encoding: "utf8" });
-  const conv = String(convRes.stdout ?? "").trim();
-  t("cygpath -m 产出 D:/ 形式", convRes.status === 0 && /^[A-Z]:\//.test(conv), conv || `cygpath 不可用（${CYGPATH}）`);
-  const good = spawnSync(process.execPath, [conv, "--status", "--data-dir", DATA], { encoding: "utf8" });
-  t("转换后的路径真能跑（非 MODULE_NOT_FOUND）", good.status === 0 && !/MODULE_NOT_FOUND/.test(good.stderr || ""),
-    `status=${good.status}`);
+  if (process.platform === "win32") {
+    const convRes = spawnSync(CYGPATH, ["-m", path.join(here, "storage-maintain.mjs").replace(/\\/g, "/")], { encoding: "utf8" });
+    const conv = String(convRes.stdout ?? "").trim();
+    t("cygpath -m 产出 D:/ 形式", convRes.status === 0 && /^[A-Z]:\//.test(conv), conv || `cygpath 不可用（${CYGPATH}）`);
+    const good = spawnSync(process.execPath, [conv, "--status", "--data-dir", DATA], { encoding: "utf8" });
+    t("转换后的路径真能跑（非 MODULE_NOT_FOUND）", good.status === 0 && !/MODULE_NOT_FOUND/.test(good.stderr || ""),
+      `status=${good.status}`);
+  } else {
+    // 非 MSYS 环境（macOS/Linux）没有 cygpath：脚本按原样使用仓库内路径，这条只在 Windows 有意义。
+    t("非 MSYS 环境原样使用 STORAGE_SCRIPT（无 cygpath 分支）",
+      /STORAGE_SCRIPT="\$SCRIPT_DIR\/scripts\/storage-maintain\.mjs"/.test(src));
+  }
   const bad = spawnSync(process.execPath, ["/d/work/kilo-runtime/scripts/storage-maintain.mjs", "--status"], { encoding: "utf8" });
   t("（反证）未转换的 /d/... 确实 MODULE_NOT_FOUND", /MODULE_NOT_FOUND|Cannot find module/.test(bad.stderr || ""));
 }
