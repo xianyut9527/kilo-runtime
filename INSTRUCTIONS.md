@@ -46,19 +46,32 @@
 - **预览只用于筛选，不替代细节证据**：小字 OCR、表格、印章、像素测量和细微缺陷判定必须回到定稿原图或原分辨率局部裁剪，不能用压缩预览下结论；中间旋转副本与联系表不进入交付目录。
 
 ## 模型使用口径（2026-10-26 实测分工 · 2026-12-14 加数据层）
-- **数据驱动的择优（档 1，先查表现再定）**：下面的固定分工是**冷启动种子**，不是终稿。派子任务 /
+- **数据驱动的按任务类型择优（2026-12-15 升级）**：下面的固定分工是**冷启动种子**，不是终稿。派子任务 /
   `agent_manager` 会话 / 规划类工作前，先跑
-  `node "$HOME/.config/kilo/scripts/model-score.mjs" --days 14 --json`，读 `picks`（执行/子任务/规划）
-  与各模型 `composite`+`selectable` 做择优：`selectable=true` 才可作执行候选；`picks[岗位].noise=true`
-  （即 `spread≤5`）视为统计不可区分，**维持既有分工不切换**（防 prompt 缓存失效，换模型≈整段上下文重算，
-  实测是最贵的隐性成本）；`coverage.sessionsCapped/rowsCapped=true` 说明窗口数据被截断，结论按偏样本看待；
-  表现漂移（如主执行模型 `stability` 骤降或某模型质量分持续领先）才据此调整。**model-score 只作执行类
-  岗位的裁判**——复核必须异源、审查/moa 席不得落主执行模型（R9k）、视觉席位须核应答，这些硬约束优先于
-  composite，不得用分数覆盖（详见下条与各专席规则）。工具是只读聚合（kilo.db 步耗时/错误 + failover 事件
-  + dual_review 裁决），不写库、不改执行路径，可用 `--days`/权重观察，随时停用不影响既有分工。
-- **日常执行只用 `deepseek-v4.1-flash-1214@high`**；高风险实现才由 `general@max` 升级。近 3 天 code 单步实测：
-  deepseek@high 16.6s，kimi-k3.1-pro@max 44.7s（近 24h 68.4s）。不要在 code 里换 kimi/glm 跑执行，
-  用户当场指定场景除外。
+  `node "$HOME/.config/kilo/scripts/model-score.mjs" --days 14 --json`（可带
+  `--current <模型>` 覆盖当前基准；缺省读 `kilo.json` 的 `agent[default_agent||code].model` 并合并 `variant` 字段保留
+  `@variant`；顶层 `currentModel` 仍输出 base 兼容，另给 `currentModelRef/currentModelSource/currentModelStatus` 诊断；读顶层
+  `taskTypes[任务类型]`（`代码实现/视觉/UI/方案/规划/审查/复核/调研/分析/其他`）、`picks` 与各模型
+  `composite`+`selectable` 做择优。路由顺序：**硬约束/可用性 → 当前模型护栏 → taskTypes[类型].picks.best
+  （仅可执行类型且 `pickStatus=可择优`、`keepCurrent=false`、`switchAllowed=true`）→ 岗位 picks → 配置冷启动默认**；
+  遇到 **审查/复核、其他、数据截断、无当前基准或 picks=null 时终止动态路由，不得回落岗位 picks**（审查/复核沿用既有异源/作者自审硬约束与专席路由）。
+  硬约束与证据门槛：`selectable=true` 才可作候选；类型内需同时满足
+  `steps≥min-steps`、速度 EWMA 存在、有效票 `quality.effective≥min-verdicts`、全局 `selectable=true`；
+  `picks.keepCurrent=true`（当前模型同类型无数据/维度不足、best=当前、或 `spreadVsCurrent≤5`）**维持当前模型不切**，
+  并看 `currentEvidence`/`keepCurrentReason`：`missing/insufficient` 时 `trialSuggested=true` 仅作人工/任务边界试用信号
+  （不自动切）；无当前基准时 `pickStatus=无当前基准`、`currentEvidence=no-baseline`、`keepCurrent=null`、`switchAllowed=false`，
+  不产出可切换建议；`currentAmbiguous=true`（账本 canonical 键碰撞）不任意选当前模型；
+  `picks.noise=true`（`spread≤5`）是政策边际、非统计置信区间；`coverage.sessionsCapped/rowsCapped/taskTypeFeatureCapped=true`
+  或 `taskTypesTruncated=true` 时 `picks=null`（`pickStatus=数据截断`）禁止切换；审查/复核与其他桶
+  `picks=null` 仅审计，不参与执行路由。**model-score 只作执行类岗位的裁判**——复核必须异源、审查/moa 席不得落
+  主执行模型（R9k）、视觉席位须核应答，这些硬约束优先于 composite，不得用分数覆盖（详见下条与各专席规则）。
+  任务类型切片样本更稀疏、多重比较未校正，**首周期 advisory-only**；工具是只读聚合（kilo.db 步耗时/错误 +
+  failover 事件 + dual_review 裁决），不写库、不改脚本执行路径、**不自动写 `kilo.json` 或 provider 配置**，可用 `--days`/权重观察，随时停用不影响既有分工。
+- **执行模型不写死：冷启动默认 + 实测切换**：`kilo.json` 的 `agent.code/general` 只是冷启动种子（当前
+  `deepseek-v4.1-flash-1214@high` / `@max`），高风险实现才由 `general@max` 升级。切换只在**任务边界**发生，
+  且须 `taskTypes[类型].picks.keepCurrent=false`（`switchAllowed=true`，更优候选分差 >5）并确认可用性/成本；同一会话中途不换模型
+  （prompt 缓存重算是最大隐性成本），用户当场指定模型除外。近 3 天 code 单步实测：deepseek@high 16.6s，
+  kimi-k3.1-pro@max 44.7s（近 24h 68.4s）；不要无依据换慢模型跑执行。
 - **后台轻任务不占执行模型**：`small_model` 与 `memory_model` 都钉 minimax-m3.1-flash
   （标题/摘要/原生记忆自动保存），压缩位钉 deepseek@low；不要把这三类后台活改回 code 主模型，
   否则每步延迟和成本都会被无谓拉高。
@@ -139,6 +152,17 @@
   配置/数据目录在工作区之外，会触发 external_directory 确认，破坏全自动语义。
 - **工具不可见时**：`kilo_memory_*` 工具按项目启用状态过滤——git 项目由 memory-bootstrap 插件自动启用；
   若当前是非 git 目录或工具缺席，提示用户跑一次 `/memory-setup`，不要反复重试调用不存在的工具。
+
+## 任务入口：复用门、轻方案与反膨胀（2026-12-15）
+- **复用门（中等及以上任务先查再建）**：动手前先查现有可用资产——可用 skill 列表、`command/`、`agent/`、
+  `scripts/` 与项目记忆（`kilo_memory_recall`/`mem_search`，先检索再推断）。已有 skill/工作流/脚本能覆盖的，
+  优先直接调用或**扩展既有资产**，不重复造轮子；只有确认无现成可复用、同类需求重复 ≥2 次且能量化收益时才新建。
+- **拒绝对巨无霸式膨胀**：资产默认 **0 新增**；单个任务最多新建 1 个资产且须用户确认；新资产先 `trial`，
+  连续 ≥2 次成功且无回归才升 `active`；90 天未使用、与既有重复或高频失败的资产归档（删除须用户确认）；
+  不要按模型划分 agent/skill，不新建 workflow/DAG/编排引擎，追踪只用日志/审计等已有事实。
+- **轻方案（中等及以上任务写码前）**：先在对话内联 ≤5 行方案（目标 / 复用资产 / 步骤 / 验收 / 风险），
+  并把 3-5 条**可验证**的验收清单作为第一个 todo；只有命中高风险口径或预判 ≥3 个代码文件改动才按下方
+  「图纸先审」调用完整 `dual_review`，其余不扩成流程审批。方案与验收随实现更新，不另建文档模板。
 
 ## 改代码前
 - 涉及既有代码的改动：若 gitnexus 工具可用（已索引且 MCP 已启用），先查 impact（谁依赖它、影响哪些流程）再动手；

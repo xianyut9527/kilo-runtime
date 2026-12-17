@@ -375,3 +375,88 @@ quality-gate 自动触发 `dual_review`（minimax-m4 正向 × glm-5.4 反向 ×
 
 - `provider/hx-failover` SSE 守卫（`sse_error_frame`/`sse_guard_line_limit`）未带 `from` 模型：真实 1 条流内 error 帧因此未归因到模型稳定性；需在 provider 守卫 meta 注入模型（请求体解析或上游上下文传递），改动在 provider 层，未在本轮脚本范围内实施。
 - 其余同 §9.4（基线/权重政策、运行时路由闭环、`takeover_from` schema v2、质量真值等）。
+
+## 11. 第七轮：任务类型分桶与动态选模（2026-12-15 13:0x）
+
+### 11.1 实现（schemaVersion 1 additive，不自动改配置/执行路径）
+
+| 文件 | 改动 |
+|---|---|
+| `scripts/model-score.mjs` | 新增 `TASK_TYPES`（`代码实现/视觉/UI/方案/规划/审查/复核/调研/分析/其他`）、`classifyTaskType`、`resolveSessionTaskTypes`、`summarizeTaskTypes`、`canonicalModelKey`；SQL 仅按工具名/part 类型/mime 元数据聚合每会话特征（只返回计数列，不输出/不落盘正文；特征按选中会话全量 part 聚合避免跨窗漏计）；特征会话硬顶 `TASK_FEATURE_CAP=4000`，超限整表截断并禁 picks；`--current MODEL` 或配置 `agent[default_agent||code].model` 统一归一化当前基准；顶层新增 `currentModel/taskTypes/taskTypeNote/routeOrder`，coverage 新增 `taskTypesTruncated/taskTypeFeatureCapped/taskTypeOrphans/taskTypeCycles/taskTypeInherited/taskTypeUnknownAgent`；旧 `hardConstraints` 内容保持兼容；文本视图补 `当前模型基准` 与 `任务类型择优` 段 |
+| 分类口径 | 显式 `plan`/`verify` 优先；其次有 `edit/write/apply_patch/multiedit` 等写工具、`patch` 或 `bash/shell` 内写文件命令（`shellEdits`）归代码实现（混合任务不被截图/浏览器自检抢主类）；无代码编辑且含图片/浏览器工具归视觉/UI；纯 `dual_review/moa` 归审查/复核；只读检索归调研/分析；无信号或未知归其他；agent 缺失不猜测 plan、计入 unknownAgent |
+| 子会话归属 | 仅窗口内父会话可继承；同类型同桶；`explore/general/无 agent` 的弱自身类型（调研/其他）继承非其他父类型；显式 plan/verify 或强异类信号独立；孤儿/自环/环路回退自身类型并计数，不静默丢样本 |
+| 类型内评分 | 只切该类型会话的 step/error/verdict 行；类型内 `stability=null`（failover 无会话归属，不重复摊入各类型）；仅以全局模型 `selectable` 为门槛（`globalSelectable/globalStability` 留痕）；类型内 `composite=(0.35*速度分+0.4*质量分)/0.75`，仍需步数≥min-steps 与有效票≥min-verdicts |
+| picks 护栏 | 审查/复核与其他桶 `picks=null` 仅审计，不参与执行路由且不回落岗位 picks；截断时 `picks=null`/`pickStatus=数据截断`；`keepCurrent` 以同类型综合分对比当前模型：当前无同口径数据/维度不足/best=当前/分差≤5（noise 为政策边际非统计置信区间）均为 true，仅更优候选高于当前 >5 才为 false；新增 `currentEvidence`（present/missing/insufficient/ambiguous）、`keepCurrentReason`、`currentAmbiguous`、`trialSuggested`（当前无同口径证据时给可审计试用信号，不自动切）；`modelIdentity/canonicalModelKey` 统一剥 provider 前缀/大小写并保留 `@variant` 做匹配消歧（当前无 variant 而账本只有 `@variant` 键时不误认 current，标 ambiguous 保守不切）；配置 `default_agent` 存在但该 agent 缺 model 时不回退 code 模型；保留旧 `hardConstraints` 兼容并新增 `routeOrder` 字段；路由顺序与首周期 advisory-only 写入输出与 `INSTRUCTIONS.md` |
+| `INSTRUCTIONS.md` | 动态模型策略改为「硬约束/可用性 → 当前模型护栏 → taskTypes[类型].picks.best → 岗位 picks → 配置冷启动默认」，删去“日常执行只用固定模型”；新增「任务入口：复用门、轻方案与反膨胀」：先查现有 skill/command/agent/script/记忆并优先扩展，资产默认 0 新增/单任务≤1 且须用户确认、trial→active ≥2 成功、90 天未用/重复/高失败归档（删除须用户确认）、不新建 workflow/DAG 引擎；中等+任务先内联 ≤5 行方案与 3-5 条可验证验收，仅高风险或≥3 代码文件才图纸先审 |
+| `scripts/test-model-score.mjs` | 新增纯函数与 CLI 回归：分类优先级/混合任务/原型安全、继承/显式 verify/孤儿/环路、类型内评分/噪声/keepCurrent/全局门槛/截断/审查与其他不参与；夹具扩展 `session(parent_id,agent)`、s1 增 edit 工具（混合任务归代码）、s2 增 image part 且无 agent（视觉+unknownAgent）；`KILO_CONFIG_DIR` 配置夹具、`--current` 归一化、文本视图新行、`--sessions 1` 截断 picks=null |
+
+### 11.2 方案审查与修复
+
+- 写码前 `dual_review`（minimax-m4 × glm-5.4 + qwen3.8-flash → kimi-k3.1-pro）裁决 **不通过**，必须修复项已全部吸收：分类优先级改为编辑优先、plan 缺失不猜；继承限定同任务/弱支撑并处理孤儿环路；failover 不重复摊入类型且类型 stability=null；审查/复核与其他不参与 picks；picks 增 `keepCurrent` 同口径比较并以 >5 为切换门槛；截断时 picks=null；路由优先级/缓存保护与主执行模型声明写入文档。
+- 交付前仍须再跑一次最终 diff `dual_review`，处理残余必须项。
+
+### 11.3 真实 14d 快照（2026-12-15 13:0x，`model-score --days 14 --json`）
+
+- `coverage`：65 会话，`taskTypesTruncated=false`，`taskTypeOrphans=0`、`taskTypeCycles=0`、`taskTypeInherited=0`、`taskTypeUnknownAgent=1`；事件 64 行、`eventsWithoutModel=3`（`sse_error_frame:3`）。
+- `代码实现`：50 会话 / 5618 步，`pickStatus=可择优`；best `deepseek-v4.1-flash-1017`（composite 50，4056 步，速度分 81，质量分 23，有效票 20），runnerUp `kimi-k3.1-pro`（34），spread 16，noise=false；当前 `deepseek-v4.1-flash-1214` 类型内维度不足/有效票 1（质量待观察、composite null）→ `currentComposite=null`, `spreadVsCurrent=null`, `currentEvidence=insufficient`, `keepCurrent=true`（`keepCurrentReason=current-insufficient-evidence`，保守不自动切），`trialSuggested=true`（可审计试用信号，仅人工/任务边界确认后试用，不自动改配置/路由）。`shellEdits` 修正后 11 个只走 shell 的编码会话中 1 个从「调研/分析」归回「代码实现」（49→50，调研 12→11）。
+- `视觉/UI`：2 会话 / 38 步，`pickStatus=待观察`（无模型同时满足步数+有效票）；`方案/规划`：0 会话，`无数据`；`审查/复核`：1 会话 / 2 步，`不参与择优`；`调研/分析`：11 会话 / 245 步，`待观察`；`其他`：1 会话，`不参与择优`。
+- top-level `currentModel=deepseek-v4.1-flash-1214`，全局 `picks` 与 §10.3 快照一致（旧字段未移除，schemaVersion=1）。
+
+### 11.4 交付前多模型审查与复核修复（2026-12-15 13:0x）
+
+- 最终 diff 再跑 `dual_review`（minimax-m4 × glm-5.4 + qwen3.8-flash → kimi-k3.1-pro）：裁决 **不通过**，必须修复项已全部处理：
+  1. **无类型证据/择优失效**：`keepCurrent` 不再只有布尔，新增 `currentEvidence`（present/missing/insufficient/ambiguous）、`keepCurrentReason`、`trialSuggested`；当前无同口径数据/维度不足时保守不自动切但给出可审计试用信号；真实库代码类型当前模型为 `insufficient` + `trialSuggested=true`。
+  2. **模型身份失配**：`canonicalModelKey` 在配置 `--current`/`agent.code.model` 与账本 model 键两侧统一剥 provider 前缀/`@variant`/大小写；全局门槛查询同样按 canonical 匹配；多个账本键碰撞时标记 `currentAmbiguous`（`currentEvidence=ambiguous`）不任意选一个；新增带前缀键与碰撞回归测试。
+  3. **审查硬约束/截断终止动态路由**：文档与 `routeOrder` 明确审查/复核、其他、截断、`picks=null` 时终止动态路由且不得回落岗位 picks；审查席沿用异源/作者自审硬约束与专席路由；保留旧 `hardConstraints` 字符串兼容；明确动态建议不自动写 `kilo.json`/provider 配置、不改脚本执行路径；审查/复核与其他仅审计。
+  4. **SQL 扫描上限/窗口口径**：新增特征会话硬顶 `TASK_FEATURE_CAP=4000`（超限 `taskTypeFeatureCapped=true` → `taskTypesTruncated=true` → picks 全禁，CLI 夹具 4001 会话回归）；特征聚合改为选中会话全量 part（不按 `time_created` 截断，避免跨窗会话早期编辑漏计误归）；措辞改为“仅聚合元数据、不输出/不落盘正文（SQLite json_extract 仍解析 data 列）”，不再声称不读 JSON 列；保留会话上限 1..100000 与行数上限 200000。
+- 交付层 3 自动审查再次不通过（minimax-m4 × glm-5.4 → kimi-k3.1-pro；边界席 120s 超时缺席），必须修复项已处理：
+  1. **shell/apply_patch 写任务错桶**：编辑工具名单扩为 `edit/write/apply_patch/multiedit/multi_edit/patch/str_replace_editor/create_file`，并对 `bash/shell` 完成态命令增加 `apply_patch/git apply/Set-Content/Out-File/Add-Content/New-Item/Remove-Item/Move-Item/Copy-Item/Rename-Item/sed -i/perl -i/writeFile` 等强写信号 `shellEdits`；真实 14d 快照 1 个 shell 编码会话从调研归回代码实现（49→50）。
+  2. **default_agent 缺 model 错锚**：`currentModelFromConfig` 只读 `agent[default_agent||code].model`，`default_agent` 存在但该 agent 缺 model 时返回 null（提示显式 `--current`），不再静默回退 `agent.code.model`；新增纯函数回归。
+  3. **变体误认 current**：新增 `modelIdentity` 保留 `@variant`；当前无 variant 而账本只有 `@variant` 键时标 `ambiguous` 保守维持，当前显式 `@variant` 精确匹配同名变体，多个键碰撞仍 ambiguous；补单一变体/精确变体/错 variant 回归与带前缀夹具调整。
+  4. **原始需求闭环证据**：`INSTRUCTIONS.md`「任务入口：复用门、轻方案与反膨胀」已落地先查现有资产/优先扩展、资产默认 0 新增/单任务≤1 须确认/trial→active≥2/90 天归档（删除须确认）、不按模型拆 agent/skill、不建 workflow/DAG 引擎，以及中等+内联 ≤5 行方案 + 3-5 条可验证验收；动态模型路由/审查硬约束/不自动写配置见 `INSTRUCTIONS.md` 模型使用口径与 `routeOrder/taskTypeNote`。多模型分析/方案审查/交付审查/复核记录见 §11.2、§11.4、§11.5；临时调查脚本 `inspect-db.mjs/inspect-sessions.mjs/inspect-verdicts.mjs` 只读打开 DB 且已从临时目录清理，不进入仓库。
+- 同步新增测试：`canonicalModelKey`、`modelIdentity`、`currentModelFromConfig`、shellEdits 分类、带 provider 前缀模型键匹配、canonical 碰撞/单一变体/精确变体、乱序父子继承、`currentEvidence/keepCurrentReason/trialSuggested`、4001 会话特征硬顶、`routeOrder` 字段。
+
+### 11.5 验证与部署
+
+- `node scripts/test-model-score.mjs`（Node 22.23.2 hermes）：`pure-fn + scoring passed`、`cli-smoke passed`（末次代码编辑后重跑通过）。
+- `node scripts/audit-config.mjs`：35 passed, 0 failed。
+- 层 3 复核修复后最终部署：`./install.ps1 -DryRun` 33 未变化 / 1 差异（`scripts/model-score.mjs`）；`./install.ps1` 部署并生成备份 `kilo.backup-20261215-214625.zip`（旧备份按保留 2 个策略清理）；`./install.ps1 -Check`：34 未变化 / 0 差异。
+- 全量离线测试（Node 22.23.2，`scripts/run-all-tests.mjs`）：层 3 复核修复后末次重跑 **27 passed, 0 failed, 0 skipped / 27 total**（含 `test-db-maintain` 136 passed、`test-model-score` 全绿、`provider/hx-failover` 四套件全绿）；首轮同样 27/27 EXIT=0。
+- 临时调查脚本 `inspect-db.mjs/inspect-sessions.mjs/inspect-verdicts.mjs`（只读打开 DB）及临时快照 `ms*.json` 已从 `C:\Users\hzhb\AppData\Local\Temp\kilo\` 删除，未写入仓库。
+
+### 11.6 二次审查查漏补缺（2026-12-16）
+
+对照层 3 残余建议与真实库复核，确认并修复 5 个遗漏；另 2 项经实证无需改：
+
+1. **variant 在归一化阶段被剥掉**：原 `normalizeCurrentModel` 复用 `canonicalModelKey`，导致 `--current slow-b@high` 与配置 `variant` 字段的 variant 消歧分支不可达。现保留 `@variant`（`normalizeCurrentModel`、`currentModelConfigInfo` 合并配置 `model` + 独立 `variant` 字段），顶层 `currentModel` 仍输出 base 兼容，新增 `currentModelRef/currentModelSource/currentModelStatus`（状态：`ok/agent-missing/agent-model-missing/model-invalid/explicit-empty/config-missing/config-unreadable`）；`picks` 同步输出 `currentModelRef`。
+2. **无当前基准仍可能被误读为可切换**：`currentId=null` 时现显式输出 `pickStatus=无当前基准`、`currentEvidence=no-baseline`、`keepCurrentReason=no-current-baseline`、`keepCurrent=null`、`switchAllowed=false`、`trialSuggested=false`；所有 picks 新增 `switchAllowed`（仅 `keepCurrent===false` 为 true）。`routeOrder`/`taskTypeNote`/`INSTRUCTIONS.md` 已同步要求 `pickStatus=可择优 && keepCurrent=false && switchAllowed=true`。
+3. **`shellEdits` 文本 LIKE 误报**：新增纯函数 `isShellWriteCommand`（按 `;`/`&&`/`||`/`|`/换行分段，命令位白名单识别 `apply_patch/git apply/sed -i/perl -i/PowerShell 写文件命令/tee/touch/cp/mv/rm/node·python 写文件/echo·printf·cat 重定向`，跳过 `grep apply_patch`、`echo "Set-Content"`、`git log --grep apply`、`New-Item -ItemType Directory` 等），并注册为只读 SQLite UDF `shell_write` 替换 LIKE 判断；新增正反例回归。
+4. **特征硬顶溢出会话污染「其他」桶**：`sessionMeta` 仅包含已取得特征的前 `TASK_FEATURE_CAP=4000` 个会话，超顶会话不再进入分桶（`sessions` 总数与截断标记仍保留）；CLI 4001 会话夹具回归断言 `代码实现.sessions=4000`、`其他.sessions=0`。
+5. **类型内 `badTsRows` 计数被丢弃**：`summarizeTaskTypes` 每个类型输出自身 `badTsRows` 留痕（真实快照全 0）。
+6. **`verdictRows` 归桶复核（无需改）**：真实库查询 `dual_review` 工具 part 分布在 14 个会话，全部 `agent=code`、`parent_id=null`，无 verify 子会话承载；按原会话 `sid` 归桶符合实际执行归属。另确认真实库模型键均无 `/` 前缀；`--days/tau/min-steps/min-verdicts/sessions` 越界校验与既有回归均已在位。
+
+- **二次审查后真实 14d 快照**：`currentModel=deepseek-v4.1-flash-1214`、`currentModelRef=deepseek-v4.1-flash-1214@high`、`currentModelSource=config`、`currentModelStatus=ok`；`coverage.sessions=66`、`badTsRows=0`、`taskTypeFeatureCapped=false`、`taskTypesTruncated=false`；`代码实现` 50 会话/5675 步，best `deepseek-v4.1-flash-1017`，`currentEvidence=insufficient`、`keepCurrent=true`、`keepCurrentReason=current-insufficient-evidence`、`switchAllowed=false`、`trialSuggested=true`；`视觉/UI` 2/38 `待观察`；`方案/规划` 0 `无数据`；`审查/复核` 1/2 `不参与择优`；`调研/分析` 12/276 `待观察`；`其他` 1 `不参与择优`；各类型 `badTsRows=0`。
+- **验证与部署**：`test-model-score.mjs` 纯函数+CLI 全绿（含新增 variant/无基准/shell 正反例/截断分桶断言）；`audit-config.mjs` `35 passed, 0 failed`；`git diff --check` 无输出。二次审查后的全量 `run-all-tests.mjs`（含 664s 级 `test-db-maintain`）被用户中止后，改以 `KILO_TEST_SKIP=test-db-maintain` 重跑其余 **26 passed, 0 failed, 1 skipped / 27 total（EXIT=0）**；`test-db-maintain` 本轮未重跑（上一版本全量 27/27 已通过，本轮未改其相关文件）。`install.ps1 -DryRun` 差异 2（`scripts/model-score.mjs`、`INSTRUCTIONS.md`）；`install.ps1` 部署并生成/保留备份 `kilo.backup-20261216-094326.zip`（清理旧备份 `kilo.backup-20261215-211256.zip`）；`install.ps1 -Check` 34 未变化 / 0 差异。
+
+### 11.7 三次审查查漏补缺（2026-12-16）
+
+对二次审查后的实现再做一轮独立复核：确认并修复 3 个遗漏（其中 1 个为真实崩溃风险），另 3 项经实证无需改、2 项登记为已知保守局限。
+
+1. **Node 22.6–22.12 崩溃风险（真实缺口）**：`DatabaseSync.function()` 官方文档标注 *Added in: v23.5.0, v22.13.0*，而脚本版本守卫是 Node ≥22.6；在 22.6–22.12 上 `db.function` 为 undefined，二次审查引入的 `shell_write` UDF 会直接 `TypeError` 崩栈。修复：能力探测 `typeof db.function === "function"`，无 UDF 时降级为 **JS 侧同口径命令位聚合**（按会话拉取完成态 bash/shell 命令后复用 `isShellWriteCommand`，SQL 侧 `shellEdits` 恒 0），**不回退 LIKE**（避免把误报带回来）；`KILO_MODEL_SCORE_NO_UDF=1` 作为回归缝可在支持的 Node 上强制走降级路径；新增 `coverage.shellWriteMode=sqlite-udf|js-fallback` 可观测。真实库双路径输出（各类型 sessions/steps/pickStatus/picks 与岗位 picks）逐字段比对 `identical: true`。
+2. **引号内分隔符仍会误判写命令**：二次审查的分段用 `text.split(/;|&&|\|\||\||\n/)`，`rg "x|Set-Content" file`、`echo "a; rm -rf b"`、`grep "apply_patch; Set-Content" file` 会被切成多段，段首 `Set-Content`/`rm` 命中白名单 → 只读命令被误计 `shellEdits`。修复：新增 `splitShellSegments` 引号感知分段（引号内 `;`/`|`/`&&`/换行不切分；单个 `&` 不切分，保留 `2>&1` 不被当成文件写出）；补 5 条反例 + 2 条正例（`Get-Content a.js | Set-Content b.js`、`git status --short && Set-Content a.js 'x'`）回归。
+3. **shell 判定 SQL 端到端零覆盖**：既有 CLI 夹具（主夹具 + 4001 会话硬顶夹具）均无 `bash/shell` part，UDF 注册与 SQL 语义实际未被执行验证。修复：新增 `shell.db` 夹具（完成态 `Set-Content` / 未完成态写命令 / `grep apply_patch` / `New-Item -ItemType Directory` / `echo "Set-Content a.js"`），对 UDF 与 JS 降级两条路径各跑一次，断言分类结果与 `coverage.shellWriteMode`。
+4. **无需改动（复核确认）**：① 多斜杠模型 ID 不会串号——`aggregateModelStats` 以原始小写键聚合（不剥 provider），canonical 折叠只出现在 `findGlobal` 且多命中返回 `null`（保守），`openrouter/anthropic/claude` 与 `openrouter/openai/claude` 不会合并计分；真实库模型键均无 `/`。② `verdictRows` 归桶：真实库 `dual_review` part 分布在 14 个会话（54 次调用），全部 `agent=code`、`parent_id=null`，无 verify 子会话承载，按原会话 `sid` 归桶符合实际执行归属。③ 参数越界校验、`schemaVersion:1` additive 兼容、截断分桶、类型内 `badTsRows` 均已在位并有回归。
+5. **已知保守局限（登记不改）**：heredoc 正文仍按换行分段（`cat <<EOF` 正文含 `rm ...` 会被计为写信号）；PowerShell here-string `@'...'@` 未解析。两者只会**多计**写信号、不会漏计真实写命令（`apply_patch <<'PATCH'`、`cat > file` 等段首/重定向仍命中），为避免引入脆弱解析本轮不改。
+
+- **三次审查后真实 14d 快照**（`shellWriteMode=sqlite-udf`）：`currentModel=deepseek-v4.1-flash-1214`、`currentModelRef=deepseek-v4.1-flash-1214@high`、`currentModelSource=config`、`currentModelStatus=ok`；`coverage.sessions=68`、`badTsRows=0`、`taskTypeFeatureCapped=false`、`taskTypesTruncated=false`、`taskTypeUnknownAgent=1`、orphans/cycles/inherited=0；`代码实现` 52 会话/6015 步 `可择优`，best `deepseek-v4.1-flash-1017`（composite 50，4056 步，qualityEffective 20），当前 `deepseek-v4.1-flash-1214` composite 44（700 步，qualityEffective 3＝恰好达 min-verdicts 门槛），`spreadVsCurrent=6>5` → `keepCurrent=false`、`keepCurrentReason=switch-candidate`、`switchAllowed=true`、`trialSuggested=false`；`视觉/UI` 2/38 `待观察`；`方案/规划` 0 `无数据`；`审查/复核` 1/2 `不参与择优`；`调研/分析` 12/250 `待观察`；`其他` 1/0 `不参与择优`；各类型 `badTsRows=0`。
+  - **切换建议须谨慎解读**：该 `switch-candidate` 是**只读建议**（首周期 advisory-only，不自动改 `kilo.json`/执行路径）；证据偏薄——当前模型质量有效票仅 3（恰达门槛）、分差 6 仅略高于噪声带 5、任务类型切片样本稀疏且多重比较未校正；按 `INSTRUCTIONS.md` 口径只在任务边界、确认可用性/成本与 prompt 缓存损失后才考虑切换，同一会话中途不换模型。
+
+- **验证与部署（三次审查）**：末次代码编辑后 `node scripts/test-model-score.mjs` 全绿（`pure-fn + scoring passed`、`cli-smoke passed`，含引号感知分段正反例与 UDF/JS 双路径夹具）；`node scripts/audit-config.mjs` `35 passed, 0 failed`；真实库 UDF 与 `KILO_MODEL_SCORE_NO_UDF=1` 降级路径输出逐字段一致（`identical: true`）；`git diff --check` exit 0。全量 `run-all-tests.mjs`：完整 27 项运行在 `test-db-maintain`（664s 级）阶段被用户两次中止等待后停止，改以 `KILO_TEST_SKIP=test-db-maintain` 重跑其余 **26 passed, 0 failed, 1 skipped / 27 total**；`test-db-maintain` 本轮未重跑（上一版本全量 27/27 已通过，本轮未改其相关文件）。`install.ps1 -DryRun` 33 未变化 / 1 差异（`scripts/model-score.mjs`）；`install.ps1` 部署并生成备份 `kilo.backup-20261216-114544.zip`（按保留 2 个策略清理 `kilo.backup-20261215-214625.zip`）；`install.ps1 -Check` 34 未变化 / 0 差异；部署副本实跑 `C:\Users\hzhb\.config\kilo\scripts\model-score.mjs --days 14 --json` exit 0（`shellWriteMode=sqlite-udf`）。临时快照 `ms3*/ms4/ms-deployed.json` 与历史轮次遗留 `ms-r*.json/ms-review.json` 已从 `C:\Users\hzhb\AppData\Local\Temp\kilo\` 删除，未写入仓库。
+
+### 11.8 交付自动审查后的分类加固（2026-12-16）
+
+quality-gate 层 3 自动审查（minimax-m4 正向 / glm-5.4 反向 / kimi-k3.1-pro 裁决，边界席超时缺席）给出「不通过」，其中采纳 1 条可立即修复的口径缺陷，其余多为审查素材被截断导致的「不可判定」（`INSTRUCTIONS.md` 复用门/轻方案/反膨胀与本文档未进入 diff 素材）或已登记权衡：
+
+1. **带图审查被视觉桶误收（已修）**：`classifyTaskType` 原顺序 `images/browser > reviews`，纯审查会话读取截图或浏览器页面会落入可产 picks 的 `视觉/UI`，违反「审查席不由本表选模」。修复：`reviews` 判定提前到 `images/browser` 之前（编辑信号仍最优先，混合编码任务仍归 `代码实现`）；新增 `{images:2,reviews:1}`、`{browser:2,reviews:1}` 两条回归断言。
+2. **保留的保守口径（登记不改）**：`cp/mv/rm/touch/tee` 计为 `shellEdits`——临时清理/搬运型调研可能被归入代码实现，但它们确实写文件系统，且 `shellEdits` 只是编辑信号之一；收窄会漏计真实的脚本级源码改写。任意重定向（如 `node x.js > log.txt`）仅对 `echo/printf/cat` 判定——避免把 `2>/dev/null`、`2>&1` 等高频只读重定向误计为编辑；shell 文本解析仅作工具事件（edit/write/patch）之外的兜底，规则冻结不再扩张。
+3. **验证与部署（分类加固后）**：末次代码编辑后 `node scripts/test-model-score.mjs` 全绿、`node scripts/audit-config.mjs` `35 passed, 0 failed`、`git diff --check` 无输出、`KILO_TEST_SKIP=test-db-maintain node scripts/run-all-tests.mjs` **26 passed, 0 failed, 1 skipped / 27 total**；`install.ps1 -DryRun` 33 未变化 / 1 差异（`scripts/model-score.mjs`），`install.ps1` 部署生成备份 `kilo.backup-20261216-115809.zip`（保留最近 2 个），`install.ps1 -Check` 34 未变化 / 0 差异。

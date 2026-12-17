@@ -20,6 +20,17 @@ import {
   computeScores,
   capRowsToBudget,
   dedupeRotatedBatch,
+  TASK_TYPES,
+  classifyTaskType,
+  resolveSessionTaskTypes,
+  summarizeTaskTypes,
+  canonicalModelKey,
+  modelIdentity,
+  normalizeCurrentModel,
+  currentModelConfigInfo,
+  currentModelFromConfig,
+  resolveCurrentModel,
+  isShellWriteCommand,
 } from "./model-score.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -558,6 +569,444 @@ assert.equal(noBase.speedBaseline, null);
 assert.equal(noBase.models[0].speed.baselineMs, null);
 assert.equal(noBase.models[0].speed.baselineModel, null);
 assert.ok(!JSON.stringify(noBase.models).includes("NaN"));
+
+// ── 任务类型分类与继承(纯函数)────────────────────────────────
+assert.deepEqual(TASK_TYPES, ["代码实现", "视觉/UI", "方案/规划", "审查/复核", "调研/分析", "其他"]);
+assert.equal(classifyTaskType({ agent: "plan", edits: 5, images: 2 }), "方案/规划", "显式 plan 优先");
+assert.equal(classifyTaskType({ agent: "verify", reviews: 2 }), "审查/复核", "显式 verify 优先");
+assert.equal(classifyTaskType({ agent: "code", edits: 1, patches: 1, images: 10, browser: 4, reviews: 2 }), "代码实现", "混合任务代码编辑优先");
+assert.equal(classifyTaskType({ agent: "code", shellEdits: 1 }), "代码实现", "shell 内写文件命令归代码实现");
+assert.equal(classifyTaskType({ agent: "code", reads: 5, shellEdits: 1 }), "代码实现", "只走 shell 的编码任务不被调研信号抢类");
+assert.equal(classifyTaskType({ agent: "code", images: 1 }), "视觉/UI");
+assert.equal(classifyTaskType({ agent: "code", browser: 2 }), "视觉/UI");
+assert.equal(classifyTaskType({ agent: "code", reviews: 1 }), "审查/复核");
+assert.equal(classifyTaskType({ agent: "code", images: 2, reviews: 1 }), "审查/复核", "带图审查归审查/复核，不被视觉桶可产 picks 误收");
+assert.equal(classifyTaskType({ agent: "code", browser: 2, reviews: 1 }), "审查/复核", "浏览器审查归审查/复核");
+assert.equal(classifyTaskType({ agent: "code", reads: 3 }), "调研/分析");
+assert.equal(classifyTaskType({ agent: "code", steps: 1 }), "调研/分析");
+assert.equal(classifyTaskType({ agent: "code" }), "其他");
+assert.equal(classifyTaskType({}), "其他");
+assert.equal(classifyTaskType(null), "其他");
+assert.equal(classifyTaskType({ edits: -1, images: "x", browser: NaN, reads: Infinity }), "其他", "非法数值按空特征处理");
+assert.equal(classifyTaskType({ agent: "__proto__", edits: 0 }), "其他", "原型键不触发误分类");
+
+const resolvedTypes = resolveSessionTaskTypes([
+  { id: "root", parentId: null, agent: "code", edits: 2 },
+  { id: "explore1", parentId: "root", agent: "explore", reads: 5 },
+  { id: "general1", parentId: "root", agent: "general", edits: 1 },
+  { id: "verify1", parentId: "root", agent: "verify", reads: 1 },
+  { id: "visual-root", parentId: null, agent: "code", images: 2 },
+  { id: "weak-child", parentId: "visual-root", agent: "general", reads: 2 },
+  { id: "strong-child", parentId: "visual-root", agent: "general", edits: 1 },
+  { id: "orphan", parentId: "missing", agent: "general", reads: 1 },
+  { id: "self", parentId: "self", agent: "general", reads: 1 },
+  { id: "cycle-a", parentId: "cycle-b", agent: "general", reads: 1 },
+  { id: "cycle-b", parentId: "cycle-a", agent: "general", reads: 1 },
+]);
+assert.equal(resolvedTypes.types.get("root"), "代码实现");
+assert.equal(resolvedTypes.types.get("explore1"), "代码实现", "explore 支撑子会话继承父任务类型");
+assert.equal(resolvedTypes.types.get("general1"), "代码实现", "同类子会话同桶");
+assert.equal(resolvedTypes.types.get("verify1"), "审查/复核", "显式 verify 子会话独立");
+assert.equal(resolvedTypes.types.get("visual-root"), "视觉/UI");
+assert.equal(resolvedTypes.types.get("weak-child"), "视觉/UI", "只读支撑子会话继承视觉父任务");
+assert.equal(resolvedTypes.types.get("strong-child"), "代码实现", "强异类编辑信号独立");
+assert.equal(resolvedTypes.types.get("orphan"), "调研/分析", "父出窗孤儿按自身类型归类");
+assert.equal(resolvedTypes.types.get("self"), "调研/分析", "自环保留自身类型");
+assert.equal(resolvedTypes.types.get("cycle-a"), "调研/分析");
+assert.equal(resolvedTypes.types.get("cycle-b"), "调研/分析");
+assert.equal(resolvedTypes.orphans, 1);
+assert.ok(resolvedTypes.cycles >= 1, "环路/自环计数留痕");
+assert.equal(resolvedTypes.inherited, 2, "explore1 与 weak-child 各继承一次");
+assert.equal(resolveSessionTaskTypes(null).types.size, 0);
+// 子会话先于父会话出现(乱序行):递归解析仍正确继承
+const reversedTypes = resolveSessionTaskTypes([
+  { id: "child-first", parentId: "parent-later", agent: "explore", reads: 1 },
+  { id: "parent-later", parentId: null, agent: "code", edits: 1 },
+]);
+assert.equal(reversedTypes.types.get("child-first"), "代码实现", "继承不依赖会话行顺序");
+assert.equal(canonicalModelKey("OpenLlamas/Fast-A@High"), "fast-a");
+assert.equal(canonicalModelKey("  "), null);
+assert.deepEqual(modelIdentity("OpenLlamas/Fast-A@High"), { base: "fast-a", variant: "high" });
+assert.deepEqual(modelIdentity("foo"), { base: "foo", variant: null });
+assert.equal(currentModelFromConfig({ default_agent: "code", agent: { code: { model: "openllamas/fast-a" } } }), "fast-a");
+assert.equal(currentModelFromConfig({ default_agent: "plan", agent: { code: { model: "openllamas/fast-a" } } }), null, "default_agent 缺 model 不回退 code 模型");
+assert.equal(currentModelFromConfig({ default_agent: "plan", agent: { plan: {}, code: { model: "fast-a" } } }), null);
+assert.equal(currentModelFromConfig({ agent: { code: { model: "openllamas/fast-a" } } }), "fast-a", "无 default_agent 时沿用 code 默认");
+assert.equal(currentModelFromConfig(null), null);
+assert.equal(currentModelFromConfig({ default_agent: "code", agent: { code: { model: "openllamas/fast-a", variant: "high" } } }), "fast-a@high", "独立 variant 字段必须保留");
+assert.equal(currentModelFromConfig({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@max", variant: "high" } } }), "fast-a@max", "model 自带 @variant 优先于独立字段");
+assert.equal(normalizeCurrentModel("OpenLlamas/Fast-A@High"), "fast-a@high");
+assert.equal(normalizeCurrentModel("  "), null);
+assert.deepEqual(currentModelConfigInfo({ default_agent: "plan", agent: { plan: {}, code: { model: "fast-a" } } }), { model: null, status: "agent-model-missing" });
+assert.deepEqual(currentModelConfigInfo({ default_agent: "verify", agent: { code: { model: "fast-a" } } }), { model: null, status: "agent-missing" });
+assert.deepEqual(resolveCurrentModel("openllamas/fast-a@high"), { model: "fast-a@high", source: "explicit", status: "ok" });
+assert.deepEqual(resolveCurrentModel("  "), { model: null, source: "explicit", status: "explicit-empty" });
+
+// shell 写命令判定:命令位白名单,只读/echo/建目录不误计
+for (const cmd of [
+  "apply_patch <<'PATCH'",
+  "git apply fix.patch",
+  "sed -i 's/a/b/' file.js",
+  "perl -i -pe 's/a/b/' file.js",
+  "Set-Content -Path a.js -Value 'x'",
+  "New-Item -Path a.js -ItemType File",
+  "Remove-Item temp.txt",
+  "$x = 1; Set-Content a.js 'x'",
+  "FOO=bar Out-File a.txt",
+  "echo hi > a.txt",
+  "node -e \"require('fs').writeFileSync('a.js','x')\"",
+  "python -c \"open('a.txt','w').write('x')\"",
+  "Get-Content a.js | Set-Content b.js",
+  "git status --short && Set-Content a.js 'x'",
+]) {
+  assert.equal(isShellWriteCommand(cmd), true, `应判定为写命令: ${cmd}`);
+}
+for (const cmd of [
+  "grep apply_patch scripts/model-score.mjs",
+  "echo \"Set-Content a.js\"",
+  "New-Item -ItemType Directory -Path tmpdir",
+  "git log --grep apply",
+  "cat a.txt",
+  "git status --short",
+  "node scripts/test-model-score.mjs",
+  "echo 'a > b'",
+  "rg \"x|Set-Content\" scripts/model-score.mjs",
+  "echo \"a; rm -rf b\"",
+  "echo \"a && rm -rf b\"",
+  "grep \"apply_patch; Set-Content\" file",
+  "echo hi 2>&1",
+]) {
+  assert.equal(isShellWriteCommand(cmd), false, `不应判定为写命令: ${cmd}`);
+}
+
+// ── summarizeTaskTypes(纯函数夹具)──────────────────────────
+const typeStep = (sid, model, count, elapsed) => stepRows(model, "code", count, elapsed).map((r) => ({ ...r, sid }));
+const typeVd = (sid, model, text) => ({ ts: NOW, sid, model, parsed: parseDualReviewOutput(text) });
+const typeSessions = [
+  { id: "s-code", agent: "code" },
+  { id: "s-vis", agent: "code" },
+  { id: "s-plan", agent: "plan" },
+  { id: "s-review", agent: "verify" },
+  { id: "s-other", agent: "code" },
+];
+const typeMap = new Map([
+  ["s-code", "代码实现"],
+  ["s-vis", "视觉/UI"],
+  ["s-plan", "方案/规划"],
+  ["s-review", "审查/复核"],
+  ["s-other", "其他"],
+]);
+const typeStepRows = [
+  ...typeStep("s-code", "fast-a", 40, 1200),
+  ...typeStep("s-code", "slow-b", 40, 6000),
+  ...typeStep("s-vis", "fast-a", 40, 1500),
+  ...typeStep("s-plan", "slow-b", 40, 1200),
+  ...typeStep("s-review", "fast-a", 40, 1200),
+  ...typeStep("s-other", "fast-a", 40, 1200),
+];
+const typeVerdictRows = [
+  ...Array.from({ length: 3 }, () => typeVd("s-code", "fast-a", "## 裁决\n通过")),
+  ...Array.from({ length: 3 }, () => typeVd("s-code", "slow-b", "## 裁决\n不通过")),
+  ...Array.from({ length: 3 }, () => typeVd("s-vis", "fast-a", "## 裁决\n通过")),
+  ...Array.from({ length: 3 }, () => typeVd("s-plan", "slow-b", "## 裁决\n通过")),
+  ...Array.from({ length: 3 }, () => typeVd("s-review", "fast-a", "## 裁决\n通过")),
+  ...Array.from({ length: 3 }, () => typeVd("s-other", "fast-a", "## 裁决\n通过")),
+];
+const typeGlobal = [
+  { model: "fast-a", selectable: true, scores: { stability: 90 } },
+  { model: "slow-b", selectable: true, scores: { stability: 80 } },
+];
+const typeSummary = summarizeTaskTypes({
+  sessions: typeSessions,
+  sessionTypes: typeMap,
+  stepRows: typeStepRows,
+  errorRows: [],
+  verdictRows: typeVerdictRows,
+  globalModels: typeGlobal,
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "fast-a",
+  truncated: false,
+});
+assert.equal(typeSummary["代码实现"].sessions, 1);
+assert.equal(typeSummary["代码实现"].picks.best, "fast-a");
+assert.equal(typeSummary["代码实现"].picks.noise, false, "分差远大于 5 非噪声");
+assert.equal(typeSummary["代码实现"].picks.currentModel, "fast-a");
+assert.equal(typeSummary["代码实现"].picks.currentEvidence, "present");
+assert.equal(typeSummary["代码实现"].picks.keepCurrent, true, "当前即最优不切换");
+assert.equal(typeSummary["代码实现"].picks.keepCurrentReason, "current-is-best");
+assert.equal(typeSummary["代码实现"].picks.trialSuggested, false);
+assert.equal(typeSummary["代码实现"].picks.spreadVsCurrent, 0);
+assert.equal(typeSummary["代码实现"].models.find((x) => x.model === "fast-a").stability, null, "类型内 stability 不可用");
+assert.equal(typeSummary["代码实现"].models.find((x) => x.model === "fast-a").globalStability, 90);
+assert.equal(typeSummary["视觉/UI"].picks.best, "fast-a");
+assert.equal(typeSummary["视觉/UI"].picks.currentComposite, typeSummary["视觉/UI"].models.find((x) => x.model === "fast-a").composite);
+assert.equal(typeSummary["方案/规划"].picks.best, "slow-b");
+assert.equal(typeSummary["方案/规划"].picks.currentComposite, null, "当前模型在该类型无数据");
+assert.equal(typeSummary["方案/规划"].picks.spreadVsCurrent, null);
+assert.equal(typeSummary["方案/规划"].picks.currentEvidence, "missing");
+assert.equal(typeSummary["方案/规划"].picks.keepCurrentReason, "current-missing-in-type");
+assert.equal(typeSummary["方案/规划"].picks.keepCurrent, true, "无同口径当前模型证据保守不切");
+assert.equal(typeSummary["方案/规划"].picks.trialSuggested, true, "无类型证据时给可审计试用信号");
+assert.equal(typeSummary["审查/复核"].picks, null, "审查/复核不参与执行择优");
+assert.equal(typeSummary["审查/复核"].pickStatus, "不参与择优");
+assert.equal(typeSummary["其他"].picks, null, "其他桶不参与择优");
+assert.equal(typeSummary["其他"].pickStatus, "不参与择优");
+
+const typeSwitchSummary = summarizeTaskTypes({
+  sessions: typeSessions,
+  sessionTypes: typeMap,
+  stepRows: typeStepRows,
+  errorRows: [],
+  verdictRows: typeVerdictRows,
+  globalModels: typeGlobal,
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "slow-b",
+  truncated: false,
+});
+assert.equal(typeSwitchSummary["代码实现"].picks.best, "fast-a");
+assert.equal(typeSwitchSummary["代码实现"].picks.currentModel, "slow-b");
+assert.equal(typeSwitchSummary["代码实现"].picks.currentEvidence, "present");
+assert.equal(typeSwitchSummary["代码实现"].picks.keepCurrent, false, "更优候选分差>5 才建议切换");
+assert.equal(typeSwitchSummary["代码实现"].picks.keepCurrentReason, "switch-candidate");
+assert.equal(typeSwitchSummary["代码实现"].picks.trialSuggested, false);
+assert.ok(typeSwitchSummary["代码实现"].picks.spreadVsCurrent > 5);
+
+// 噪声带内维持当前模型(分差≤5:政策边际,非统计置信区间)
+const nearStepRows = [
+  ...typeStep("s-code", "fast-a", 40, 1200),
+  ...typeStep("s-code", "near-c", 40, 1230),
+];
+const nearSummary = summarizeTaskTypes({
+  sessions: [{ id: "s-code", agent: "code" }],
+  sessionTypes: new Map([["s-code", "代码实现"]]),
+  stepRows: nearStepRows,
+  errorRows: [],
+  verdictRows: [
+    ...Array.from({ length: 3 }, () => typeVd("s-code", "fast-a", "## 裁决\n通过")),
+    ...Array.from({ length: 3 }, () => typeVd("s-code", "near-c", "## 裁决\n通过")),
+  ],
+  globalModels: [
+    { model: "fast-a", selectable: true, scores: { stability: 90 } },
+    { model: "near-c", selectable: true, scores: { stability: 90 } },
+  ],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "near-c",
+  truncated: false,
+});
+assert.equal(nearSummary["代码实现"].picks.noise, true, "分差≤5 标统计不可区分");
+assert.equal(nearSummary["代码实现"].picks.keepCurrent, true, "分差≤5 维持当前模型");
+assert.equal(nearSummary["代码实现"].picks.keepCurrentReason, "current-within-noise");
+assert.ok(nearSummary["代码实现"].picks.spreadVsCurrent <= 5);
+
+// 模型键带 provider 前缀/@variant:配置与账本两侧 canonical 匹配,不因身份格式失配恒保当前
+const prefixedSummary = summarizeTaskTypes({
+  sessions: [{ id: "s-prefixed", agent: "code" }],
+  sessionTypes: new Map([["s-prefixed", "代码实现"]]),
+  stepRows: typeStep("s-prefixed", "openllamas/wiz-a@high", 40, 1200),
+  errorRows: [],
+  verdictRows: Array.from({ length: 3 }, () => typeVd("s-prefixed", "openllamas/wiz-a@high", "## 裁决\n通过")),
+  globalModels: [{ model: "openllamas/wiz-a@high", selectable: true, scores: { stability: 90 } }],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "wiz-a@high",
+  truncated: false,
+});
+assert.equal(prefixedSummary["代码实现"].picks.currentEvidence, "present");
+assert.equal(prefixedSummary["代码实现"].picks.currentComposite != null, true);
+assert.equal(prefixedSummary["代码实现"].picks.keepCurrent, true);
+assert.equal(prefixedSummary["代码实现"].picks.keepCurrentReason, "current-is-best");
+assert.equal(prefixedSummary["代码实现"].models[0].selectable, true, "全局门槛查找同样 canonical 归一");
+
+// canonical 碰撞(foo@high / foo@low):显式 ambiguous,不任意挑一个当当前模型
+const collisionSummary = summarizeTaskTypes({
+  sessions: [{ id: "s-collide", agent: "code" }],
+  sessionTypes: new Map([["s-collide", "代码实现"]]),
+  stepRows: [...typeStep("s-collide", "foo@high", 40, 1200), ...typeStep("s-collide", "foo@low", 40, 1300)],
+  errorRows: [],
+  verdictRows: [
+    ...Array.from({ length: 3 }, () => typeVd("s-collide", "foo@high", "## 裁决\n通过")),
+    ...Array.from({ length: 3 }, () => typeVd("s-collide", "foo@low", "## 裁决\n通过")),
+  ],
+  globalModels: [
+    { model: "foo@high", selectable: true, scores: { stability: 90 } },
+    { model: "foo@low", selectable: true, scores: { stability: 90 } },
+  ],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "foo",
+  truncated: false,
+});
+assert.equal(collisionSummary["代码实现"].picks.currentEvidence, "ambiguous");
+assert.equal(collisionSummary["代码实现"].picks.currentAmbiguous, true);
+assert.equal(collisionSummary["代码实现"].picks.currentComposite, null);
+assert.equal(collisionSummary["代码实现"].picks.keepCurrent, true);
+assert.equal(collisionSummary["代码实现"].picks.keepCurrentReason, "current-ambiguous");
+assert.equal(collisionSummary["代码实现"].picks.trialSuggested, false);
+
+// 单一账本键带 @variant 而当前无 variant:保守不误认 current,标记 ambiguous 维持当前
+const singleVariantSummary = summarizeTaskTypes({
+  sessions: [{ id: "s-var", agent: "code" }],
+  sessionTypes: new Map([["s-var", "代码实现"]]),
+  stepRows: typeStep("s-var", "foo@high", 40, 1200),
+  errorRows: [],
+  verdictRows: Array.from({ length: 3 }, () => typeVd("s-var", "foo@high", "## 裁决\n通过")),
+  globalModels: [{ model: "foo@high", selectable: true, scores: { stability: 90 } }],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "foo",
+  truncated: false,
+});
+assert.equal(singleVariantSummary["代码实现"].picks.currentEvidence, "ambiguous");
+assert.equal(singleVariantSummary["代码实现"].picks.currentAmbiguous, true);
+assert.equal(singleVariantSummary["代码实现"].picks.keepCurrent, true);
+
+// 当前显式 @variant 可精确命中同名变体;无匹配时不应误配其它 variant
+const exactVariantSummary = summarizeTaskTypes({
+  sessions: [{ id: "s-var2", agent: "code" }],
+  sessionTypes: new Map([["s-var2", "代码实现"]]),
+  stepRows: [...typeStep("s-var2", "foo@high", 40, 1100), ...typeStep("s-var2", "foo@low", 40, 1300)],
+  errorRows: [],
+  verdictRows: [
+    ...Array.from({ length: 3 }, () => typeVd("s-var2", "foo@high", "## 裁决\n通过")),
+    ...Array.from({ length: 3 }, () => typeVd("s-var2", "foo@low", "## 裁决\n通过")),
+  ],
+  globalModels: [
+    { model: "foo@high", selectable: true, scores: { stability: 90 } },
+    { model: "foo@low", selectable: true, scores: { stability: 90 } },
+  ],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "foo@high",
+  truncated: false,
+});
+assert.equal(exactVariantSummary["代码实现"].picks.currentEvidence, "present");
+assert.equal(exactVariantSummary["代码实现"].picks.currentAmbiguous, false);
+assert.equal(exactVariantSummary["代码实现"].picks.currentComposite != null, true);
+
+const wrongVariantSummary = summarizeTaskTypes({
+  sessions: [{ id: "s-var3", agent: "code" }],
+  sessionTypes: new Map([["s-var3", "代码实现"]]),
+  stepRows: typeStep("s-var3", "foo@low", 40, 1200),
+  errorRows: [],
+  verdictRows: Array.from({ length: 3 }, () => typeVd("s-var3", "foo@low", "## 裁决\n通过")),
+  globalModels: [{ model: "foo@low", selectable: true, scores: { stability: 90 } }],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "foo@high",
+  truncated: false,
+});
+assert.equal(wrongVariantSummary["代码实现"].picks.currentEvidence, "missing");
+assert.equal(wrongVariantSummary["代码实现"].picks.keepCurrent, true);
+
+// 全局门槛:类型内维度齐备但全局不可择优 → 不给 picks
+const gatedSummary = summarizeTaskTypes({
+  sessions: typeSessions,
+  sessionTypes: typeMap,
+  stepRows: typeStepRows,
+  errorRows: [],
+  verdictRows: typeVerdictRows,
+  globalModels: [
+    { model: "fast-a", selectable: false, scores: { stability: 40 } },
+    { model: "slow-b", selectable: false, scores: { stability: 40 } },
+  ],
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "fast-a",
+  truncated: false,
+});
+assert.equal(gatedSummary["代码实现"].picks, null);
+assert.equal(gatedSummary["代码实现"].pickStatus, "全局门槛未通过");
+assert.equal(gatedSummary["代码实现"].models.find((x) => x.model === "fast-a").selectable, false);
+
+// 截断窗口:即使有可择优池也不给 picks
+const truncatedSummary = summarizeTaskTypes({
+  sessions: typeSessions,
+  sessionTypes: typeMap,
+  stepRows: typeStepRows,
+  errorRows: [],
+  verdictRows: typeVerdictRows,
+  globalModels: typeGlobal,
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "fast-a",
+  truncated: true,
+});
+for (const type of TASK_TYPES) {
+  assert.equal(truncatedSummary[type].picks, null, `截断时 ${type} 不产出 picks`);
+}
+assert.equal(truncatedSummary["代码实现"].pickStatus, "数据截断");
+assert.equal(truncatedSummary["审查/复核"].pickStatus, "不参与择优");
+
+// 无数据/样本不足/畸形输入安全
+const emptySummary = summarizeTaskTypes({ sessions: [], sessionTypes: new Map() });
+for (const type of TASK_TYPES) {
+  assert.equal(emptySummary[type].picks, null);
+  assert.equal(emptySummary[type].pickStatus, type === "审查/复核" || type === "其他" ? "不参与择优" : "无数据");
+}
+const sparseSummary = summarizeTaskTypes({
+  sessions: [{ id: "s1", agent: "code" }],
+  sessionTypes: new Map([["s1", "代码实现"]]),
+  stepRows: typeStep("s1", "fast-a", 2, 1000),
+  errorRows: [],
+  verdictRows: [],
+  globalModels: typeGlobal,
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: "fast-a",
+  truncated: false,
+});
+assert.equal(sparseSummary["代码实现"].picks, null);
+assert.equal(sparseSummary["代码实现"].pickStatus, "样本不足");
+// 无当前模型基准:不输出可切换建议,keepCurrent 保持 null 且显式标状态
+const noBaselineSummary = summarizeTaskTypes({
+  sessions: typeSessions.filter((s) => s.id === "s-code"),
+  sessionTypes: new Map([["s-code", "代码实现"]]),
+  stepRows: typeStep("s-code", "fast-a", 40, 1100),
+  errorRows: [],
+  verdictRows: Array.from({ length: 3 }, () => typeVd("s-code", "fast-a", "## 裁决\n通过")),
+  globalModels: typeGlobal,
+  nowMs: NOW,
+  tauDays: 7,
+  minSteps: 30,
+  minVerdicts: 3,
+  currentModel: null,
+  truncated: false,
+});
+assert.equal(noBaselineSummary["代码实现"].pickStatus, "无当前基准");
+assert.equal(noBaselineSummary["代码实现"].picks.keepCurrent, null);
+assert.equal(noBaselineSummary["代码实现"].picks.keepCurrentReason, "no-current-baseline");
+assert.equal(noBaselineSummary["代码实现"].picks.currentEvidence, "no-baseline");
+assert.equal(noBaselineSummary["代码实现"].picks.switchAllowed, false);
+assert.equal(noBaselineSummary["代码实现"].picks.trialSuggested, false);
+// 有基准时 switchAllowed 与 keepCurrent 一致
+assert.equal(typeSwitchSummary["代码实现"].picks.switchAllowed, true);
+assert.equal(typeSummary["代码实现"].picks.switchAllowed, false);
+assert.equal(typeSummary["代码实现"].badTsRows, 0, "类型内坏时间戳计数须输出");
 console.log("[test-model-score] pure-fn + scoring passed");
 
 // ── CLI 烟测(临时夹具库)────────────────────────────────────
@@ -565,12 +1014,18 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kilo-model-score-"));
 try {
   const dbPath = path.join(tmp, "kilo.db");
   const db = new DatabaseSync(dbPath);
-  db.exec(`CREATE TABLE session(id TEXT PRIMARY KEY, time_updated INTEGER);
+  db.exec(`CREATE TABLE session(id TEXT PRIMARY KEY, time_updated INTEGER, parent_id TEXT, agent TEXT);
            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
            CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);`);
   const now = Date.now();
-  db.prepare("INSERT INTO session VALUES (?,?)").run("s1", now);
-  db.prepare("INSERT INTO session VALUES (?,?)").run("s2", now - 1000); // 第二会话(无 parts):测 sessionsCapped 精度
+  db.prepare("INSERT INTO session VALUES (?,?,?,?)").run("s1", now, null, "code");
+  db.prepare("INSERT INTO session VALUES (?,?,?,?)").run("s2", now - 1000, null, null); // 第二会话(agent 缺失):测 sessionsCapped 精度与 taskTypeUnknownAgent
+  const cfgDir = path.join(tmp, "config");
+  fs.mkdirSync(cfgDir);
+  fs.writeFileSync(path.join(cfgDir, "kilo.json"), JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@high" } } }));
+  const baseEnv = { ...process.env, KILO_CONFIG_DIR: cfgDir };
+  const scriptPath = path.join(HERE, "model-score.mjs");
+  const runCli = (args) => spawnSync(process.execPath, [scriptPath, ...args], { encoding: "utf8", env: baseEnv });
   const insMsg = db.prepare("INSERT INTO message VALUES (?,?,?,?)");
   const insPart = db.prepare("INSERT INTO part VALUES (?,?,?,?,?)");
   let n = 0;
@@ -596,6 +1051,12 @@ try {
   n++;
   // 非字符串 output(schema 漂移)→ coverage.outputAnomalies 计数,不进质量均值
   insPart.run(`p-${n}`, msgFast, "s1", now, JSON.stringify({ type: "tool", tool: "dual_review", state: { status: "completed", output: 42 } }));
+  n++;
+  // 混合任务:同一会话同时有 dual_review 与 edit 工具 → 代码编辑优先,归「代码实现」
+  insPart.run(`p-${n}`, msgFast, "s1", now, JSON.stringify({ type: "tool", tool: "edit", state: { status: "completed" } }));
+  // s2 无 agent 且含图片 → 视觉/UI,并计入 unknownAgent 留痕
+  n++;
+  insPart.run(`p-${n}`, "m-s2", "s2", now - 1000, JSON.stringify({ type: "file", mime: "image/png" }));
   db.close();
 
   const evPath = path.join(tmp, "failover-events.jsonl");
@@ -606,12 +1067,34 @@ try {
   // 轮转副本含同一事件(含 hx-client 遥测)与坏行:跨文件去重且坏行留痕,不重复扣 slow-b 稳定分。
   fs.writeFileSync(`${evPath}.1`, `${slowEvent}\n${seatEvent}\n{broken`);
 
-  const run = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2", "--json"], { encoding: "utf8" });
+  const run = runCli(["--db", dbPath, "--events", evPath, "--days", "2", "--json"]);
   assert.equal(run.status, 0, `CLI 退出码异常: ${run.stderr}`);
   const j = JSON.parse(run.stdout);
   assert.ok(j.models.length >= 2);
   assert.equal(j.picks["执行"].best, "fast-a");
   assert.equal(j.schemaVersion, 1, "JSON 输出须带 schemaVersion");
+  assert.equal(j.currentModel, "fast-a", "缺省从 KILO_CONFIG_DIR 配置归一化读取当前模型");
+  assert.equal(j.currentModelRef, "fast-a@high", "保留配置中的 @variant 供同口径匹配");
+  assert.equal(j.currentModelSource, "config");
+  assert.equal(j.currentModelStatus, "ok");
+  assert.equal(j.coverage.taskTypesTruncated, false);
+  assert.equal(j.coverage.taskTypeOrphans, 0);
+  assert.equal(j.coverage.taskTypeCycles, 0);
+  assert.equal(j.coverage.taskTypeInherited, 0);
+  assert.equal(j.coverage.taskTypeUnknownAgent, 1, "s2 agent 缺失不猜测 plan,仅计数");
+  assert.equal(j.taskTypes["代码实现"].sessions, 1, "s1 混合 edit/dual_review 归代码实现");
+  assert.equal(j.taskTypes["代码实现"].picks.best, "fast-a");
+  assert.equal(j.taskTypes["代码实现"].picks.currentModel, "fast-a");
+  assert.equal(j.taskTypes["代码实现"].picks.currentEvidence, "present");
+  assert.equal(j.taskTypes["代码实现"].picks.currentModelRef, "fast-a@high");
+  assert.equal(j.taskTypes["代码实现"].picks.switchAllowed, false);
+  assert.equal(j.taskTypes["代码实现"].picks.keepCurrent, true);
+  assert.equal(j.coverage.taskTypeFeatureCapped, false);
+  assert.equal(j.routeOrder.includes("审查/复核"), true, "新增路由顺序字段(保留旧 hardConstraints 兼容)");
+  assert.equal(j.taskTypes["视觉/UI"].sessions, 1, "s2 图片无 agent 归视觉/UI");
+  assert.equal(j.taskTypes["审查/复核"].picks, null, "审查/复核不产出执行 picks");
+  assert.equal(j.taskTypes["其他"].picks, null);
+  assert.match(j.taskTypeNote, /taskTypes/);
   assert.equal(j.coverage.sessionsCapped, false, "夹具 2 个会话、上限 800 不应触发截断标记");
   assert.equal(j.coverage.sessions, 2);
   assert.equal(j.coverage.outputAnomalies, 1, "非字符串 dual_review 输出应计数留痕");
@@ -640,38 +1123,136 @@ try {
   assert.ok(jm["fast-a"].scores.composite > jm["slow-b"].scores.composite);
   assert.equal(j.picks["执行"].noise, false, "夹具分差 100 不属噪声带");
 
-  // 文本模式烟测(此前仅测 --json,文本渲染路径零覆盖):基线/接管/审查席(base 合并)行均须出现
-  const textRun = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2"], { encoding: "utf8" });
+  // --current 覆盖配置:slow-b 低于 fast-a >5 → keepCurrent=false
+  const switched = runCli(["--db", dbPath, "--events", evPath, "--days", "2", "--current", "openllamas/slow-b@high", "--json"]);
+  assert.equal(switched.status, 0, `--current 退出码异常: ${switched.stderr}`);
+  const js = JSON.parse(switched.stdout);
+  assert.equal(js.currentModel, "slow-b", "--current 归一化剥 provider/@variant");
+  assert.equal(js.taskTypes["代码实现"].picks.currentModel, "slow-b");
+  assert.equal(js.taskTypes["代码实现"].picks.currentEvidence, "present");
+  assert.equal(js.taskTypes["代码实现"].picks.keepCurrent, false, "更优候选分差>5 才建议切");
+  assert.equal(js.taskTypes["代码实现"].picks.keepCurrentReason, "switch-candidate");
+  assert.equal(js.currentModelRef, "slow-b@high", "显式 --current 的 variant 归一化保留");
+  assert.equal(js.taskTypes["代码实现"].picks.currentModelRef, "slow-b@high");
+  assert.equal(js.taskTypes["代码实现"].picks.switchAllowed, true);
+
+  // 无配置/配置缺失:currentModel=null,明确标无当前基准且禁止切换建议
+  const noCfg = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, KILO_CONFIG_DIR: path.join(tmp, "missing-config") },
+  });
+  assert.equal(noCfg.status, 0, `无配置夹具退出码异常: ${noCfg.stderr}`);
+  const jn = JSON.parse(noCfg.stdout);
+  assert.equal(jn.currentModel, null);
+  assert.equal(jn.currentModelRef, null);
+  assert.equal(jn.currentModelSource, "config");
+  assert.equal(jn.currentModelStatus, "config-missing");
+  assert.equal(jn.taskTypes["代码实现"].pickStatus, "无当前基准");
+  assert.equal(jn.taskTypes["代码实现"].picks.keepCurrent, null);
+  assert.equal(jn.taskTypes["代码实现"].picks.keepCurrentReason, "no-current-baseline");
+  assert.equal(jn.taskTypes["代码实现"].picks.currentEvidence, "no-baseline");
+  assert.equal(jn.taskTypes["代码实现"].picks.switchAllowed, false);
+  assert.equal(jn.taskTypes["代码实现"].picks.trialSuggested, false);
+
+  // 文本模式烟测(此前仅测 --json,文本渲染路径零覆盖):基线/接管/审查席(base 合并)/任务类型行均须出现
+  const textRun = runCli(["--db", dbPath, "--events", evPath, "--days", "2"]);
   assert.equal(textRun.status, 0, `文本模式退出码异常: ${textRun.stderr}`);
   assert.match(textRun.stdout, /速度基线: /);
+  assert.match(textRun.stdout, /当前模型基准: fast-a/);
+  assert.match(textRun.stdout, /任务类型择优\(只读建议,首周期 advisory-only\):/);
+  assert.match(textRun.stdout, /代码实现 \[可择优\] sessions=1/);
   assert.match(textRun.stdout, /failover 接管\(from→to,仅观测\): slow-b→fast-a×1/);
   assert.match(textRun.stdout, /审查席失败\(baseModel 合并,仅观测\): minimax-m4=/);
   assert.match(textRun.stdout, /未归属模型事件\(缺 from\/model,不计入模型稳定性\): 1 \(sse_error_frame×1\)/);
 
   // sessionsCapped 精度:LIMIT+1 探测——上限 1、窗口内 2 个会话 → 标截断且只取最近 1 个
-  const one = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "2", "--sessions", "1", "--json"], { encoding: "utf8" });
+  const one = runCli(["--db", dbPath, "--events", evPath, "--days", "2", "--sessions", "1", "--json"]);
   assert.equal(one.status, 0, `--sessions 1 退出码异常: ${one.stderr}`);
   const jo = JSON.parse(one.stdout);
   assert.equal(jo.coverage.sessions, 1);
   assert.equal(jo.coverage.sessionsCapped, true, "窗口内会话数超过上限才标截断");
+  assert.equal(jo.coverage.taskTypesTruncated, true);
+  assert.equal(jo.taskTypes["代码实现"].picks, null, "截断窗口不产出任务类型 picks");
+  assert.equal(jo.taskTypes["代码实现"].pickStatus, "数据截断");
 
   // 极小窗口(无活跃会话)→ 显式非零退出,不崩栈
-  const tiny = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--events", evPath, "--days", "0.000000001", "--json"], { encoding: "utf8" });
+  const tiny = runCli(["--db", dbPath, "--events", evPath, "--days", "0.000000001", "--json"]);
   assert.equal(tiny.status, 1);
   assert.match(tiny.stderr, /model-score/);
 
   // 参数越界 → 显式拒绝(非静默)
-  const badDays = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--days", "0", "--json"], { encoding: "utf8" });
+  const badDays = runCli(["--db", dbPath, "--days", "0", "--json"]);
   assert.equal(badDays.status, 1);
   assert.match(badDays.stderr, /--days/);
   // days 上限(防超大窗口全表扫)
-  const hugeDays = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--days", "4000", "--json"], { encoding: "utf8" });
+  const hugeDays = runCli(["--db", dbPath, "--days", "4000", "--json"]);
   assert.equal(hugeDays.status, 1);
   assert.match(hugeDays.stderr, /--days/);
   // 非整数门槛参数 → 显式拒绝
-  const badSteps = spawnSync(process.execPath, [path.join(HERE, "model-score.mjs"), "--db", dbPath, "--min-steps", "30.5", "--json"], { encoding: "utf8" });
+  const badSteps = runCli(["--db", dbPath, "--min-steps", "30.5", "--json"]);
   assert.equal(badSteps.status, 1);
   assert.match(badSteps.stderr, /--min-steps 必须为 ≥1 的整数/);
+
+  // 特征会话硬顶(4000):超过后标记 taskTypesTruncated / taskTypeFeatureCapped 且 picks 全禁
+  const capDbPath = path.join(tmp, "cap.db");
+  const capDb = new DatabaseSync(capDbPath);
+  capDb.exec(`CREATE TABLE session(id TEXT PRIMARY KEY, time_updated INTEGER, parent_id TEXT, agent TEXT);
+              CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+              CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);`);
+  const insCapSession = capDb.prepare("INSERT INTO session VALUES (?,?,?,?)");
+  const insCapPart = capDb.prepare("INSERT INTO part VALUES (?,?,?,?,?)");
+  const editData = JSON.stringify({ type: "tool", tool: "edit", state: { status: "completed" } });
+  capDb.exec("BEGIN");
+  for (let k = 0; k < 4001; k++) {
+    insCapSession.run(`cs-${k}`, now, null, "code");
+    insCapPart.run(`cp-${k}`, `cm-${k}`, `cs-${k}`, now, editData);
+  }
+  capDb.exec("COMMIT");
+  capDb.close();
+  const cappedTasks = runCli(["--db", capDbPath, "--events", evPath, "--days", "2", "--sessions", "5000", "--json"]);
+  assert.equal(cappedTasks.status, 0, `特征硬顶夹具退出码异常: ${cappedTasks.stderr}`);
+  const jtc = JSON.parse(cappedTasks.stdout);
+  assert.equal(jtc.coverage.sessions, 4001);
+  assert.equal(jtc.coverage.sessionsCapped, false);
+  assert.equal(jtc.coverage.taskTypeFeatureCapped, true);
+  assert.equal(jtc.coverage.taskTypesTruncated, true);
+  assert.equal(jtc.taskTypes["代码实现"].sessions, 4000, "超顶溢出会话不进入任务类型分桶");
+  assert.equal(jtc.taskTypes["其他"].sessions, 0, "溢出会话不得污染其他桶");
+  assert.equal(jtc.taskTypes["代码实现"].picks, null);
+  assert.equal(jtc.taskTypes["代码实现"].pickStatus, "数据截断");
+
+  // shell 写命令 SQL 端到端:UDF 路径与 Node<22.13 的 JS 降级路径必须同口径(只读/建目录/echo 文本不误计)
+  const shellDbPath = path.join(tmp, "shell.db");
+  const shellDb = new DatabaseSync(shellDbPath);
+  shellDb.exec(`CREATE TABLE session(id TEXT PRIMARY KEY, time_updated INTEGER, parent_id TEXT, agent TEXT);
+                CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);`);
+  const insShellSession = shellDb.prepare("INSERT INTO session VALUES (?,?,?,?)");
+  const insShellMsg = shellDb.prepare("INSERT INTO message VALUES (?,?,?,?)");
+  const insShellPart = shellDb.prepare("INSERT INTO part VALUES (?,?,?,?,?)");
+  insShellSession.run("sw", now, null, "code");
+  insShellSession.run("sr", now - 1, null, "code");
+  insShellMsg.run("mw", "sw", now, JSON.stringify({ modelID: "fast-a", agent: "code" }));
+  insShellMsg.run("mr", "sr", now, JSON.stringify({ modelID: "fast-a", agent: "code" }));
+  const bashPart = (id, sid, mid, status, command) =>
+    insShellPart.run(id, mid, sid, now, JSON.stringify({ type: "tool", tool: "bash", state: { status, input: { command } } }));
+  bashPart("sp1", "sw", "mw", "completed", "Set-Content -Path a.js -Value 'x'");
+  bashPart("sp2", "sw", "mw", "error", "Set-Content -Path b.js -Value 'y'"); // 未完成态不计
+  bashPart("sp3", "sr", "mr", "completed", "grep apply_patch scripts/model-score.mjs");
+  bashPart("sp4", "sr", "mr", "completed", "New-Item -ItemType Directory -Path tmpdir");
+  bashPart("sp5", "sr", "mr", "completed", "echo \"Set-Content a.js\"");
+  shellDb.close();
+  for (const noUdf of ["0", "1"]) {
+    const shellRun = spawnSync(process.execPath, [scriptPath, "--db", shellDbPath, "--events", evPath, "--days", "2", "--json"], {
+      encoding: "utf8",
+      env: { ...baseEnv, KILO_MODEL_SCORE_NO_UDF: noUdf },
+    });
+    assert.equal(shellRun.status, 0, `shell 夹具退出码异常(NO_UDF=${noUdf}): ${shellRun.stderr}`);
+    const jsh = JSON.parse(shellRun.stdout);
+    assert.equal(jsh.taskTypes["代码实现"].sessions, 1, `真实写命令会话归代码实现(NO_UDF=${noUdf})`);
+    assert.equal(jsh.taskTypes["其他"].sessions, 1, `只读/建目录/echo 文本会话不误计(NO_UDF=${noUdf})`);
+    assert.equal(jsh.coverage.shellWriteMode, noUdf === "1" ? "js-fallback" : "sqlite-udf", `shell 判定路径须可观测(NO_UDF=${noUdf})`);
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

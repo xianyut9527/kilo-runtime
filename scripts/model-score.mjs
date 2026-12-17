@@ -45,6 +45,135 @@ const ROLE_OF_AGENT = {
   explore: "子任务",
   verify: "复核",
 };
+// 任务类型分桶:让“类似任务”的实测速度/质量分开统计,不拿全岗位均值掩盖类型差异。
+// 确定性元数据口径(不读正文):显式 agent → 有 edit/write/patch 的代码任务 → 无代码编辑的图片/浏览器视觉任务
+// → verify/纯审查 → 只读调研 → 其他。代码任务即使夹带截图/浏览器自检也归代码实现(混合任务不让单特征抢主类)。
+export const TASK_TYPES = ["代码实现", "视觉/UI", "方案/规划", "审查/复核", "调研/分析", "其他"];
+// 审查/复核与“其他”只做审计统计,绝不产出执行路由 picks(审查席受异源/作者自审硬约束,不由本表选模)。
+const TASK_TYPE_NO_PICK = new Set(["审查/复核", "其他"]);
+// 任务类型特征查询只覆盖前 N 个会话(默认窗口 800 远小于此);超限整表标记截断,picks 一律置 null。
+const TASK_FEATURE_CAP = 4000;
+
+// 模型身份解析(配置 --current 与账本 model 键两侧共用):
+// trim/lower + 剥 provider 路径前缀(最后一个 / 之前),保留 @variant 供匹配消歧。
+export function modelIdentity(v) {
+  let s = String(v ?? "").trim().toLowerCase();
+  if (!s) return null;
+  const slash = s.lastIndexOf("/");
+  if (slash >= 0) s = s.slice(slash + 1);
+  const at = s.indexOf("@");
+  let base = s;
+  let variant = null;
+  if (at >= 0) {
+    base = s.slice(0, at);
+    variant = s.slice(at + 1) || null;
+  }
+  return base ? { base, variant } : null;
+}
+export function canonicalModelKey(v) {
+  return modelIdentity(v)?.base ?? null;
+}
+
+// 按 ; / 换行 / | / && 分段,但引号内的分隔符不算分段(避免 `rg "x|Set-Content"`、`echo "a; rm -rf b"` 误判为写命令)。
+// 单个 & 不切分:保留 `2>&1` 这类 fd 重定向在同一段内,避免被当成文件写出。
+function splitShellSegments(text) {
+  const out = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        cur += text[++i];
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      cur += ch + text[++i];
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "|") {
+      out.push(cur);
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && text[i + 1] === "&") {
+      out.push(cur);
+      cur = "";
+      i += 1;
+      continue;
+    }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+// shell 写文件识别(命令位白名单,避免 LIKE 全命令导致 grep/echo/建目录误报):
+// 仅把真正可能改文件的命令/重定向计为 shellEdits;只读命令与 echo 文本不触发。
+export function isShellWriteCommand(command) {
+  const text = String(command ?? "");
+  if (!text.trim()) return false;
+  const segments = splitShellSegments(text);
+  for (let raw of segments) {
+    let seg = raw.trim();
+    if (!seg) continue;
+    if (/^\$[A-Za-z_]\w*\s*=/.test(seg)) continue; // PowerShell 变量赋值段
+    while (/^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S+)\s+/.test(seg)) {
+      seg = seg.replace(/^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S+)\s+/, "").trim();
+    }
+    seg = seg.replace(/^&\s+/, "");
+    if (!seg) continue;
+    const unquoted = seg.replace(/"[^"]*"|'[^']*'/g, " ");
+    const tokens = seg.split(/\s+/);
+    const cmd = String(tokens[0] ?? "").replace(/^["']|["']$/g, "").toLowerCase();
+    const lower = seg.toLowerCase();
+    if (!cmd) continue;
+    if (cmd === "apply_patch") return true;
+    if (cmd === "git") {
+      let sub = null;
+      for (let k = 1; k < tokens.length; k++) {
+        const t = tokens[k];
+        if (["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"].includes(t)) {
+          k += 1;
+          continue;
+        }
+        if (t.startsWith("-")) continue;
+        sub = t.toLowerCase();
+        break;
+      }
+      if (sub === "apply") return true;
+      continue;
+    }
+    if (cmd === "sed" || cmd === "perl") {
+      if (tokens.slice(1).some((t) => /^-[a-z]*i/.test(t.toLowerCase()))) return true;
+      continue;
+    }
+    if (["set-content", "out-file", "add-content", "move-item", "copy-item", "rename-item", "remove-item", "tee", "touch", "cp", "mv", "rm"].includes(cmd)) return true;
+    if (cmd === "new-item") {
+      if (!/-itemtype\s+directory\b/i.test(lower)) return true;
+      continue;
+    }
+    if (cmd === "node" || cmd === "nodejs") {
+      if (/writefilesync|writefile|appendfilesync|createwritestream|fs\.write/i.test(seg)) return true;
+      continue;
+    }
+    if (/^python(?:\d+(?:\.\d+)?)?$/.test(cmd)) {
+      if (/write_text|write_bytes|open\([^)]*['"]w|shutil\.(?:copy|move)|os\.(?:remove|rename)/i.test(seg)) return true;
+      continue;
+    }
+    if (["echo", "printf", "cat"].includes(cmd) && /(?:^|\s|\d)>>?\s*(?![&])/.test(unquoted)) return true;
+  }
+  return false;
+}
 
 function usage() {
   return [
@@ -56,6 +185,7 @@ function usage() {
     "  --min-steps N  速度/稳定样本门槛(默认 30)",
     "  --min-verdicts N 质量裁决样本门槛(默认 3)",
     "  --sessions N   最多覆盖最近 N 个活跃会话(默认 800)",
+    "  --current MODEL 当前执行模型(缺省读配置 agent[default_agent||code].model;用于 taskTypes picks.keepCurrent)",
     "  --json         输出单个 JSON 对象(供 agent 读取)",
     "  --help         显示本帮助",
   ].join("\n");
@@ -68,6 +198,87 @@ function fail(msg) {
 }
 
 // ── 纯函数(供 test-model-score 直接断言)────────────────────
+
+// 单个会话的确定性任务类型主标签。未知/非法输入按空特征处理,不抛错、不猜测。
+export function classifyTaskType(features) {
+  const f = features && typeof features === "object" ? features : {};
+  const agent = String(f.agent ?? "").trim().toLowerCase();
+  const n = (v) => {
+    const x = Number(v);
+    return Number.isFinite(x) && x > 0 ? x : 0;
+  };
+  // 仅显式 agent=plan 才归方案/规划:agent 字段缺失时按行为信号保守归类,不臆测 plan。
+  if (agent === "plan") return "方案/规划";
+  if (agent === "verify") return "审查/复核";
+  // 编辑信号优先于视觉/审查标记:混合任务(改代码+截图/浏览器自检/顺带审查)归代码实现,
+  // 避免读一张截图或用浏览器自检的编码任务被单特征误分到视觉/UI。
+  // shellEdits 覆盖 bash/shell 内 apply_patch/写文件命令,避免只走 shell 的编码任务误入调研/其他。
+  if (n(f.edits) + n(f.patches) + n(f.shellEdits) > 0) return "代码实现";
+  // 审查信号优先于视觉标签:读截图/查页面的纯审查不得归入可产 picks 的视觉/UI,审查席不由本表选模。
+  if (n(f.reviews) > 0) return "审查/复核";
+  if (n(f.images) > 0 || n(f.browser) > 0) return "视觉/UI";
+  if (n(f.reads) > 0 || n(f.steps) > 0) return "调研/分析";
+  return "其他";
+}
+
+// 会话级任务类型归属:子会话仅在同任务支撑场景继承父类型;显式 plan/verify 或强异类信号独立记账。
+// 每个会话只记一次(session 唯一归属),父链出窗/孤儿与环路回退自身类型并计数,不静默丢样本。
+export function resolveSessionTaskTypes(sessions) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const byId = new Map();
+  for (const s of list) {
+    if (!s || s.id == null) continue;
+    const id = String(s.id);
+    if (id) byId.set(id, s);
+  }
+  const own = new Map();
+  for (const [id, s] of byId) own.set(id, classifyTaskType(s));
+  const types = new Map();
+  const visiting = new Set();
+  let orphans = 0;
+  let cycles = 0;
+  let inherited = 0;
+  const resolveOne = (id) => {
+    if (types.has(id)) return types.get(id);
+    if (visiting.has(id)) {
+      cycles += 1;
+      return own.get(id) ?? "其他";
+    }
+    visiting.add(id);
+    const s = byId.get(id);
+    const ownType = own.get(id) ?? "其他";
+    const agent = String(s?.agent ?? "").trim().toLowerCase();
+    const rawParent = s?.parentId;
+    const parentId = rawParent == null || String(rawParent).trim() === "" ? null : String(rawParent);
+    let type = ownType;
+    if (parentId) {
+      if (!byId.has(parentId)) {
+        orphans += 1; // 父会话出窗/孤儿:按自身信号归类,不猜测继承
+      } else if (parentId === id) {
+        cycles += 1; // 自环:保留自身类型
+      } else if (agent === "plan" || agent === "verify") {
+        // 显式规划/复核子会话独立归类,不被父会话任务类型吞并
+      } else {
+        const parentType = resolveOne(parentId);
+        // 同类型直接同桶;explore/general/无显式 agent 的只读或弱信号子会话视为同一任务的支撑子任务而继承;
+        // 子会话出现强异类信号(编辑→代码、图片→视觉、纯审查)时按自身类型独立记账。
+        const weakOwn = ownType === "调研/分析" || ownType === "其他";
+        const supportAgent = agent === "explore" || agent === "general" || agent === "";
+        if (ownType === parentType) {
+          type = ownType;
+        } else if (weakOwn && supportAgent && parentType !== "其他") {
+          type = parentType;
+          inherited += 1;
+        }
+      }
+    }
+    visiting.delete(id);
+    types.set(id, type);
+    return type;
+  };
+  for (const id of byId.keys()) resolveOne(id);
+  return { types, orphans, cycles, inherited };
+}
 
 export function parseDualReviewOutput(text) {
   if (typeof text !== "string" || !text) return null;
@@ -433,6 +644,214 @@ export function computeScores(byModel, opts) {
   return { models, picks, speedBaseline };
 }
 
+// 任务类型分流评分(纯函数,便于夹具回归):
+// - 类型内只切该类型会话的 step/error/verdict 行;failover 事件无会话归属,绝不重复摊入各类型。
+// - 类型内 stability=null(不可用);全局模型的 selectable 作为门槛,globalStability 仅留痕,不进类型 composite。
+// - 类型内 composite = 0.35*速度分 + 0.4*质量分(按 0.75 归一化),速度/质量仍用完整门槛。
+// - 截断/审查复核/其他 不给 picks;picks.keepCurrent 以同类型综合分对比当前模型,仅 >NOISE_SPREAD 才建议切换。
+export function summarizeTaskTypes(params) {
+  const p = params && typeof params === "object" ? params : {};
+  const sessions = Array.isArray(p.sessions) ? p.sessions : [];
+  const sessionTypes = p.sessionTypes instanceof Map ? p.sessionTypes : new Map();
+  const stepRows = Array.isArray(p.stepRows) ? p.stepRows : [];
+  const errorRows = Array.isArray(p.errorRows) ? p.errorRows : [];
+  const verdictRows = Array.isArray(p.verdictRows) ? p.verdictRows : [];
+  const globalList = (Array.isArray(p.globalModels) ? p.globalModels : []).filter((m) => m && m.model);
+  const globalByExact = new Map(globalList.map((m) => [String(m.model).trim().toLowerCase(), m]));
+  const globalByCanonical = new Map();
+  for (const m of globalList) {
+    const k = canonicalModelKey(m.model);
+    if (!k) continue;
+    if (!globalByCanonical.has(k)) globalByCanonical.set(k, []);
+    globalByCanonical.get(k).push(m);
+  }
+  const findGlobal = (model) => {
+    const exact = globalByExact.get(String(model ?? "").trim().toLowerCase());
+    if (exact) return exact;
+    const k = canonicalModelKey(model);
+    const list = k ? globalByCanonical.get(k) : null;
+    return list && list.length === 1 ? list[0] : null;
+  };
+  const currentId = modelIdentity(p.currentModel);
+  const currentKey = currentId?.base ?? null;
+  const currentRef = currentId ? (currentId.variant ? `${currentId.base}@${currentId.variant}` : currentId.base) : null;
+  const truncated = p.truncated === true;
+  const typeBuckets = new Map(TASK_TYPES.map((t) => [t, { ids: new Set(), steps: [], errors: [], verdicts: [] }]));
+  for (const s of sessions) {
+    if (!s || s.id == null) continue;
+    const sid = String(s.id);
+    const t = sessionTypes.get(sid);
+    const b = t ? typeBuckets.get(t) : null;
+    if (b) b.ids.add(sid);
+  }
+  const bucketRows = (rows, field) => {
+    for (const r of rows) {
+      if (!r || r.sid == null) continue;
+      const t = sessionTypes.get(String(r.sid));
+      const b = t ? typeBuckets.get(t) : null;
+      if (b) b[field].push(r);
+    }
+  };
+  bucketRows(stepRows, "steps");
+  bucketRows(errorRows, "errors");
+  bucketRows(verdictRows, "verdicts");
+
+  const out = {};
+  for (const type of TASK_TYPES) {
+    const b = typeBuckets.get(type);
+    const badTsCounters = { badTsRows: 0 };
+    // failEvents 传空数组:类型内稳定性不可用,避免把全局 failover 重复扣进每种任务类型
+    const byModel = aggregateModelStats(b.steps, b.errors, [], b.verdicts, {
+      nowMs: p.nowMs,
+      tauDays: p.tauDays,
+      counters: badTsCounters,
+    });
+    const scored = computeScores(byModel, { minSteps: p.minSteps, minVerdicts: p.minVerdicts });
+    const models = scored.models
+      .map((m) => {
+        const dimsOk =
+          m.steps >= p.minSteps &&
+          m.speed.ewmaMs != null &&
+          m.scores.speed != null &&
+          m.scores.quality != null &&
+          m.quality.effective >= p.minVerdicts;
+        const composite = dimsOk ? Math.round((0.35 * m.scores.speed + 0.4 * m.scores.quality) / 0.75) : null;
+        const global = findGlobal(m.model);
+        const globalSelectable = global?.selectable === true;
+        const selectable = dimsOk && globalSelectable;
+        let status;
+        if (m.steps < p.minSteps) status = "样本不足";
+        else if (!dimsOk) status = m.scores.quality == null ? "质量待观察" : "速度待观察";
+        else if (!globalSelectable) status = "全局门槛未通过";
+        else status = "可择优";
+        return {
+          model: m.model,
+          steps: m.steps,
+          speed: { p50Ms: m.speed.p50Ms, p90Ms: m.speed.p90Ms, ewmaMs: m.speed.ewmaMs },
+          speedScore: m.scores.speed,
+          qualityScore: m.scores.quality,
+          qualityEffective: m.quality.effective,
+          stability: null, // 类型内不可用(failover 无会话归属)
+          globalStability: global?.scores?.stability ?? null,
+          globalSelectable,
+          composite,
+          selectable,
+          status,
+        };
+      })
+      .sort((a, b2) => (b2.composite ?? -1) - (a.composite ?? -1) || b2.steps - a.steps || a.model.localeCompare(b2.model));
+
+    let pick = null;
+    let pickStatus;
+    if (TASK_TYPE_NO_PICK.has(type)) pickStatus = "不参与择优";
+    else if (truncated) pickStatus = "数据截断";
+    else if (!b.steps.length || !models.length) pickStatus = "无数据";
+    else {
+      const pool = models.filter((m) => m.selectable);
+      if (!pool.length) {
+        if (models.every((m) => m.steps < p.minSteps)) pickStatus = "样本不足";
+        else if (models.some((m) => m.composite != null) && models.every((m) => m.composite == null || !m.globalSelectable)) {
+          pickStatus = "全局门槛未通过";
+        } else pickStatus = "待观察";
+      } else {
+        const best = pool[0];
+        const second = pool[1] ?? null;
+        const spread = second ? best.composite - second.composite : null;
+        // 当前模型身份:先按 (base, variant) 精确匹配(provider 前缀/大小写归一),再保守处理变体：
+        // - 当前显式 @variant 时，允许回落到账本中唯一的无 variant 聚合键；
+        // - 当前无 variant 而账本只有 @variant 键时，不把同名变体误认 current，标记 ambiguous 保守维持；
+        // - 多个键仍命中同一身份时同样标记 ambiguous，不任意选一个。
+        const currentMatches = currentId ? models.filter((m) => {
+          const id = modelIdentity(m.model);
+          return id && id.base === currentId.base && id.variant === currentId.variant;
+        }) : [];
+        let current = null;
+        let currentAmbiguous = false;
+        if (currentId) {
+          if (currentMatches.length === 1) current = currentMatches[0];
+          else if (currentMatches.length > 1) currentAmbiguous = true;
+          else {
+            const sameBase = models.filter((m) => modelIdentity(m.model)?.base === currentId.base);
+            const variantless = sameBase.filter((m) => modelIdentity(m.model)?.variant == null);
+            if (currentId.variant != null) {
+              if (variantless.length === 1) current = variantless[0];
+              else if (variantless.length > 1) currentAmbiguous = true;
+            } else if (sameBase.length > 1) {
+              currentAmbiguous = true;
+            } else if (sameBase.length === 1) {
+              currentAmbiguous = true;
+            }
+          }
+        }
+        const spreadVsCurrent = current && current.composite != null ? best.composite - current.composite : null;
+        let currentEvidence;
+        if (!currentId) currentEvidence = "no-baseline";
+        else if (currentAmbiguous) currentEvidence = "ambiguous";
+        else if (!current) currentEvidence = "missing";
+        else if (current.composite == null) currentEvidence = "insufficient";
+        else currentEvidence = "present";
+        let keepCurrent = null;
+        let keepCurrentReason = null;
+        let trialSuggested = false;
+        if (!currentId) {
+          keepCurrent = null;
+          keepCurrentReason = "no-current-baseline";
+        } else {
+          if (currentAmbiguous) {
+            keepCurrent = true;
+            keepCurrentReason = "current-ambiguous";
+          } else if (!current) {
+            keepCurrent = true; // 当前模型在该类型无数据:无同口径证据,保守不自动切
+            keepCurrentReason = "current-missing-in-type";
+            trialSuggested = true; // 可审计试用信号:仅人工/任务边界确认后试用,不自动切
+          } else if (best.model === current.model) {
+            keepCurrent = true;
+            keepCurrentReason = "current-is-best";
+          } else if (spreadVsCurrent == null) {
+            keepCurrent = true; // 当前模型维度不足/质量待观察,不自动切
+            keepCurrentReason = "current-insufficient-evidence";
+            trialSuggested = true;
+          } else if (spreadVsCurrent <= NOISE_SPREAD) {
+            keepCurrent = true;
+            keepCurrentReason = "current-within-noise";
+          } else {
+            keepCurrent = false;
+            keepCurrentReason = "switch-candidate";
+          }
+        }
+        pick = {
+          best: best.model,
+          runnerUp: second?.model ?? null,
+          spread,
+          // noise 为分差≤5 的择优政策边际(非统计置信区间);keepCurrent 才是运行时的切换护栏
+          noise: spread != null && spread <= NOISE_SPREAD,
+          currentModel: currentKey,
+          currentModelRef: currentRef,
+          currentComposite: current?.composite ?? null,
+          spreadVsCurrent,
+          currentEvidence,
+          currentAmbiguous,
+          keepCurrent,
+          keepCurrentReason,
+          switchAllowed: keepCurrent === false,
+          trialSuggested,
+        };
+        pickStatus = !currentId ? "无当前基准" : pick.noise ? "统计不可区分" : "可择优";
+      }
+    }
+    out[type] = {
+      sessions: b.ids.size,
+      steps: b.steps.length,
+      truncated,
+      badTsRows: badTsCounters.badTsRows,
+      pickStatus,
+      picks: pick,
+      models,
+    };
+  }
+  return out;
+}
+
 export function classifyFailoverEvent(action, reason) {
   const a = String(action ?? "");
   const r = String(reason ?? "");
@@ -672,6 +1091,42 @@ function defaultDbPath() {
   return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "kilo", "kilo.db");
 }
 
+// 当前模型基准:显式 --current 优先;否则只读配置 agent[default_agent||code].model(冷启动默认)。
+// 保留 @variant(配置 variant 独立字段也拼接),避免 --current/配置显式 variant 在归一化时被剥掉而使消歧分支不可达。
+// default_agent 存在但该 agent 缺 model 时返回 null,不回退 code 模型;读不到配置/字段缺失返回 null 且给状态,不猜测当前模型。
+export function normalizeCurrentModel(v) {
+  const id = modelIdentity(v);
+  if (!id) return null;
+  return id.variant ? `${id.base}@${id.variant}` : id.base;
+}
+export function currentModelConfigInfo(raw) {
+  const agentName = raw?.default_agent || "code";
+  const agent = raw?.agent?.[agentName];
+  if (!agent || typeof agent !== "object") return { model: null, status: "agent-missing" };
+  if (typeof agent.model !== "string" || !agent.model.trim()) return { model: null, status: "agent-model-missing" };
+  const variant = typeof agent.variant === "string" ? agent.variant.trim() : "";
+  const combined = variant && !agent.model.includes("@") ? `${agent.model}@${variant}` : agent.model;
+  const model = normalizeCurrentModel(combined);
+  return { model, status: model ? "ok" : "model-invalid" };
+}
+export function currentModelFromConfig(raw) {
+  return currentModelConfigInfo(raw).model;
+}
+export function resolveCurrentModel(explicit) {
+  if (explicit != null) {
+    const model = normalizeCurrentModel(explicit);
+    return { model, source: "explicit", status: model ? "ok" : "explicit-empty" };
+  }
+  const cfgDir = process.env.KILO_CONFIG_DIR || path.join(os.homedir(), ".config", "kilo");
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(cfgDir, "kilo.json"), "utf8"));
+    const info = currentModelConfigInfo(raw);
+    return { model: info.model, source: "config", status: info.status };
+  } catch (e) {
+    return { model: null, source: "config", status: e?.code === "ENOENT" ? "config-missing" : "config-unreadable" };
+  }
+}
+
 async function main() {
   let days = 14;
   let dbPath = null;
@@ -680,6 +1135,7 @@ async function main() {
   let minSteps = 30;
   let minVerdicts = 3;
   let sessionsLimit = 800;
+  let currentModelArg = null;
   let jsonOut = false;
   const argv = process.argv.slice(2);
   let i = 0;
@@ -697,6 +1153,7 @@ async function main() {
     else if (arg === "--min-steps") minSteps = Number(val());
     else if (arg === "--min-verdicts") minVerdicts = Number(val());
     else if (arg === "--sessions") sessionsLimit = Number(val());
+    else if (arg === "--current") currentModelArg = val();
     else if (arg === "--json") jsonOut = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(usage());
@@ -731,6 +1188,12 @@ async function main() {
   const stepRows = [];
   const errorRows = [];
   const verdictRows = [];
+  let sessionMeta = [];
+  let sessionTypes = new Map();
+  let resolvedTaskTypes = { types: sessionTypes, orphans: 0, cycles: 0, inherited: 0 };
+  let taskTypeUnknownAgent = 0;
+  let taskTypeFeatureCapped = false;
+  let shellWriteMode = "unknown";
   let db;
   let sessionCount = 0;
   let sessionsCapped = false;
@@ -738,12 +1201,22 @@ async function main() {
   let outputAnomalies = 0;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    // shell 写文件判定下推为 SQLite 纯函数:按命令位白名单解析,避免 grep/echo/建目录等文本误计 shellEdits。
+    // DatabaseSync.function 自 Node 22.13/23.5 起提供;22.6-22.12 无此 API,降级为 JS 侧同口径聚合(不回退 LIKE)。
+    // KILO_MODEL_SCORE_NO_UDF=1 仅用于在支持的 Node 上强制走降级路径做回归。
+    const shellUdf = typeof db.function === "function" && process.env.KILO_MODEL_SCORE_NO_UDF !== "1";
+    shellWriteMode = shellUdf ? "sqlite-udf" : "js-fallback";
+    if (shellUdf) db.function("shell_write", (command) => (isShellWriteCommand(command) ? 1 : 0));
+    const shellWriteSql = shellUdf
+      ? "shell_write(COALESCE(json_extract(p.data,'$.state.input.command'),''))=1"
+      : "0";
     // LIMIT+1 探测:恰等于上限不算截断(消除 sessionsCapped 恰等误报),多取一行仅用于判定
     const sessRows = db
-      .prepare("SELECT id FROM session WHERE time_updated >= ? ORDER BY time_updated DESC LIMIT ?")
+      .prepare("SELECT id, parent_id AS parentId, agent FROM session WHERE time_updated >= ? ORDER BY time_updated DESC LIMIT ?")
       .all(sinceMs, sessionsLimit + 1);
     sessionsCapped = sessRows.length > sessionsLimit;
-    const sessions = sessRows.slice(0, sessionsLimit).map((r) => r.id);
+    const rawSessions = sessRows.slice(0, sessionsLimit);
+    const sessions = rawSessions.map((r) => r.id);
     sessionCount = sessions.length;
     if (!sessions.length) fail(`窗口内无活跃会话(days=${days})——扩大 --days`);
     // 分批 IN,避免参数上限;会话预筛选与 kilo-metrics 同策略(吃索引、不 SCAN 大表)
@@ -752,6 +1225,69 @@ async function main() {
       for (let k = 0; k < arr.length; k += n) out.push(arr.slice(k, k + n));
       return out;
     };
+    // 任务类型信号:仅用工具名/part 类型/mime 元数据聚合(不输出/不落盘正文,json_valid 仅防坏 JSON);
+    // 特征按会话全量 part 聚合(不按 time_created 截断),避免跨窗活跃会话的早期编辑被漏计而误归调研/其他。
+    // SQLite json_extract 仍需读取 data 列解析 JSON,但该查询只返回计数列且每个会话一行。
+    const featureSessions = sessions.slice(0, TASK_FEATURE_CAP);
+    taskTypeFeatureCapped = sessions.length > TASK_FEATURE_CAP;
+    const featureBySession = new Map();
+    for (const ids of chunk(featureSessions, 400)) {
+      const ph = ids.map(() => "?").join(",");
+      const feats = db
+        .prepare(
+          `SELECT p.session_id AS sid,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='tool' AND lower(COALESCE(json_extract(p.data,'$.tool'),'')) IN ('edit','write','apply_patch','multiedit','multi_edit','patch','str_replace_editor','create_file') THEN 1 ELSE 0 END) AS edits,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='patch' THEN 1 ELSE 0 END) AS patches,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='tool'
+                            AND lower(COALESCE(json_extract(p.data,'$.tool'),'')) IN ('bash','shell')
+                            AND json_extract(p.data,'$.state.status')='completed'
+                            AND ${shellWriteSql}
+                            THEN 1 ELSE 0 END) AS shellEdits,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='file' AND lower(COALESCE(json_extract(p.data,'$.mime'),'')) LIKE 'image/%' THEN 1 ELSE 0 END) AS images,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='tool' AND (lower(COALESCE(json_extract(p.data,'$.tool'),'')) LIKE '%playwright%' OR lower(COALESCE(json_extract(p.data,'$.tool'),'')) LIKE '%browser%') THEN 1 ELSE 0 END) AS browser,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='tool' AND json_extract(p.data,'$.tool') IN ('dual_review','moa') THEN 1 ELSE 0 END) AS reviews,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='tool' AND json_extract(p.data,'$.tool') IN ('read','grep','glob','webfetch','websearch') THEN 1 ELSE 0 END) AS reads,
+                  SUM(CASE WHEN json_extract(p.data,'$.type')='step-finish' THEN 1 ELSE 0 END) AS steps
+           FROM part p
+           WHERE p.session_id IN (${ph}) AND json_valid(p.data)
+           GROUP BY p.session_id`,
+        )
+        .all(...ids);
+      for (const r of feats) featureBySession.set(String(r.sid), r);
+    }
+    if (!shellUdf) {
+      // Node 22.6-22.12 无 DatabaseSync.function:同口径命令位判定改在 JS 侧按会话聚合,SQL 侧 shellEdits 恒 0
+      for (const ids of chunk(featureSessions, 400)) {
+        const ph = ids.map(() => "?").join(",");
+        const cmds = db
+          .prepare(
+            `SELECT p.session_id AS sid, json_extract(p.data,'$.state.input.command') AS cmd
+             FROM part p
+             WHERE p.session_id IN (${ph}) AND json_valid(p.data)
+               AND json_extract(p.data,'$.type')='tool'
+               AND lower(COALESCE(json_extract(p.data,'$.tool'),'')) IN ('bash','shell')
+               AND json_extract(p.data,'$.state.status')='completed'`,
+          )
+          .all(...ids);
+        for (const r of cmds) {
+          if (!isShellWriteCommand(r.cmd)) continue;
+          const sid = String(r.sid);
+          const f = featureBySession.get(sid) ?? { sid };
+          f.shellEdits = (Number(f.shellEdits) || 0) + 1;
+          featureBySession.set(sid, f);
+        }
+      }
+    }
+    // 特征会话超上限时,未取到特征的溢出会话不进入分桶(避免无特征被误归「其他」污染统计),truncated 已置真且 picks=null
+    sessionMeta = rawSessions.slice(0, featureSessions.length).map((r) => ({
+      id: r.id,
+      parentId: r.parentId ?? null,
+      agent: r.agent ?? null,
+      ...(featureBySession.get(String(r.id)) ?? {}),
+    }));
+    resolvedTaskTypes = resolveSessionTaskTypes(sessionMeta);
+    sessionTypes = resolvedTaskTypes.types;
+    taskTypeUnknownAgent = sessionMeta.filter((s) => !String(s.agent ?? "").trim()).length;
     const totalRowCount = () => stepRows.length + errorRows.length + verdictRows.length;
     sessionLoop: for (const ids of chunk(sessions, 400)) {
       // 每个查询都限制为 remaining+1:即使首个 400 会话块也不能突破总行数硬上限。
@@ -760,6 +1296,7 @@ async function main() {
       const steps = db
         .prepare(
           `SELECT p.time_created AS ts,
+                  p.session_id AS sid,
                   json_extract(p.data,'$.tokens.input') AS input,
                   json_extract(p.data,'$.tokens.cache.read') AS cacheRead,
                   json_extract(p.data,'$.time.elapsed') AS elapsed,
@@ -780,6 +1317,7 @@ async function main() {
       const errs = db
         .prepare(
           `SELECT time_created AS ts,
+                  session_id AS sid,
                   json_extract(data,'$.modelID') AS model,
                   json_extract(data,'$.error.name') AS name
            FROM message WHERE session_id IN (${ph}) AND json_valid(data)
@@ -796,6 +1334,7 @@ async function main() {
       const vds = db
         .prepare(
           `SELECT p.time_created AS ts,
+                  p.session_id AS sid,
                   json_extract(m.data,'$.modelID') AS model,
                   json_extract(p.data,'$.state.output') AS output
            FROM part p LEFT JOIN message m ON m.id = p.message_id
@@ -817,7 +1356,7 @@ async function main() {
           }
         }
         if (typeof out !== "string") outputAnomalies += 1; // schema 漂移:输出非字符串,计数留痕不静默丢弃
-        verdictRows.push({ ts: r.ts, model: r.model, parsed: parseDualReviewOutput(typeof out === "string" ? out : "") });
+        verdictRows.push({ ts: r.ts, sid: r.sid, model: r.model, parsed: parseDualReviewOutput(typeof out === "string" ? out : "") });
       }
       if (cappedVerdicts.capped) {
         rowsCapped = true;
@@ -883,6 +1422,24 @@ async function main() {
   const counters = { badTsRows: 0 };
   const byModel = aggregateModelStats(stepRows, errorRows, failEvents, verdictRows, { nowMs, tauDays, counters });
   const { models, picks, speedBaseline } = computeScores(byModel, { minSteps, minVerdicts });
+  const currentInfo = resolveCurrentModel(currentModelArg);
+  const currentModelRef = currentInfo.model;
+  const currentModel = canonicalModelKey(currentModelRef);
+  const datasetTruncated = sessionsCapped || rowsCapped || taskTypeFeatureCapped;
+  const taskTypes = summarizeTaskTypes({
+    sessions: sessionMeta,
+    sessionTypes,
+    stepRows,
+    errorRows,
+    verdictRows,
+    globalModels: models,
+    nowMs,
+    tauDays,
+    minSteps,
+    minVerdicts,
+    currentModel: currentModelRef,
+    truncated: datasetTruncated,
+  });
   // 审查席(moa/dual_review 直连)失败单独汇总:不进执行稳定性,仅供审查席可用性观测与择优复核
   const reviewSeats = summarizeReviewSeats(reviewSeatRecords, { nowMs, tauDays }).map((r) => {
     // exact/base 双命中:先按原始名(含 @variant)查账本,再按剥离 variant 的 baseModel 查
@@ -924,14 +1481,31 @@ async function main() {
       eventsWithoutModel: eventState.noModel ?? 0,
       eventsWithoutModelByAction: { ...(eventState.noModelActions ?? {}) },
       eventsWithoutLedger: eventsWithoutLedgerList,
+      taskTypesTruncated: datasetTruncated,
+      taskTypeFeatureCapped,
+      taskTypeOrphans: resolvedTaskTypes.orphans,
+      taskTypeCycles: resolvedTaskTypes.cycles,
+      taskTypeInherited: resolvedTaskTypes.inherited,
+      taskTypeUnknownAgent,
+      shellWriteMode,
     },
+    currentModel,
+    currentModelRef,
+    currentModelSource: currentInfo.source,
+    currentModelStatus: currentInfo.status,
     models,
     picks,
+    taskTypes,
     speedBaseline,
     failoverTakeovers,
     reviewSeats,
     reviewSeatsByBase,
-    hardConstraints: "picks 仅覆盖执行/子任务/规划三类岗位。复核必须异源、审查/moa 席不得落主执行模型(R9k)、视觉席位须核应答——这些硬约束优先于本表,不得用 composite 覆盖。",
+    taskTypeNote:
+      "taskTypes 按确定性元数据分桶(仅聚合工具名/part 类型/mime 计数,不输出/不落盘正文;SQLite json_extract 仍需解析 JSON data 列): 代码实现=有 edit/write/apply_patch/multiedit 等写工具、patch 或 bash/shell 内写文件命令(命令位白名单判定,只读 grep/echo 文本/建目录等不误计;混合任务优先代码,不被截图/浏览器自检抢类); 视觉/UI=无代码编辑且含图片/浏览器工具; 方案/规划=显式 plan agent; 审查/复核=verify/纯审查; 调研/分析=只读检索; 其他=无信号或未知。含 dual_review 的实现任务按主工作归代码,但审查席仍走硬约束面板,不由任务类型 picks 选择。explore/只读 general 等支撑子会话按同任务继承父类型,显式 plan/verify 或强异类信号(编辑/图片/纯审查)独立归类; 父出窗孤儿/环路按自身归类并计入 coverage.taskTypeOrphans/Cycles,继承次数计入 taskTypeInherited; agent 缺失不猜测 plan,计入 taskTypeUnknownAgent。类型内只用该类型会话的 step/error/verdict 行计算速度/质量,composite=(0.35*速度分+0.4*质量分)/0.75; 类型内 stability=null(不可用),failover 事件无会话归属不重复摊入各类型,仅以全局模型 selectable 作为门槛(globalSelectable/globalStability 留痕)。类型内仍需步数≥min-steps 且有效票≥min-verdicts; 「审查/复核」与「其他」picks=null 仅审计不参与执行路由且不得回落岗位 picks; 窗口会话/行数/特征会话(上限 4000;超顶溢出会话不进入分桶,避免污染「其他」)截断时 picks=null 且 pickStatus=数据截断。picks.keepCurrent 使用同类型综合分对比当前模型(--current 或配置 agent[default_agent||code].model; default_agent 存在但缺 model 时不回退 code; 配置 model 与独立 variant 字段合并并保留 @variant,顶层 currentModel 仍输出 base 兼容且另给 currentModelRef/currentModelSource/currentModelStatus,状态含 ok/agent-missing/agent-model-missing/model-invalid/explicit-empty/config-missing/config-unreadable; 两侧按 base+variant 精确归一化,provider 前缀/大小写容忍,当前无 variant 且账本只有 @variant 键时不误认 current,保守标 ambiguous): currentEvidence=present/missing/insufficient/ambiguous/no-baseline, keepCurrentReason 记录 no-current-baseline/current-is-best/current-within-noise/switch-candidate/current-missing-in-type/current-insufficient-evidence/current-ambiguous; 无当前基准时 pickStatus=无当前基准、keepCurrent=null、switchAllowed=false、trialSuggested=false; 当前无同口径数据或维度不足时保守 keepCurrent=true 并给 trialSuggested=true(仅人工/任务边界试用信号,不自动切), 多个账本键身份碰撞时标记 currentAmbiguous 不任意选; picks.switchAllowed 仅在 keepCurrent=false 时为 true,仅其他候选高于当前 >5 才 keepCurrent=false。类型内输出 badTsRows 留痕。是否切换还需任务边界且 prompt 缓存损失可接受,同一会话中途不切。任务类型切片样本更稀疏、多重比较未校正,仅作只读建议(首周期 advisory-only),不自动改配置或脚本/审查执行路径。",
+    routeOrder:
+      "硬约束/可用性 → 当前模型护栏 → taskTypes[任务类型].picks.best(仅可执行类型且 pickStatus=可择优且 keepCurrent=false、switchAllowed=true;无当前基准/数据截断终止) → 岗位 picks → 配置冷启动默认。任务类型为审查/复核、其他、数据截断或 picks=null 时终止动态路由(不回落岗位 picks),审查/复核沿用既有异源/作者自审硬约束与专席路由；任何建议不自动写 kilo.json 或改执行路径。",
+    hardConstraints:
+      "picks 仅覆盖执行/子任务/规划三类岗位。复核必须异源、审查/moa 席不得落主执行模型(R9k)、视觉席位须核应答——这些硬约束优先于本表,不得用 composite 覆盖。",
     note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2);stability.routeWeight(hard+cooldown,通道路由/冷却类)与 stability.modelWeight(askfail/integrity/retry/cancelled)按归因分列且 routeWeight+modelWeight=failWeight,默认稳定分仍取 failWeight+apiErrorWeight(分列仅供复核,不改择优)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;速度分以窗口内「步数达标且有 EWMA」的最快模型为 100 基线(该基线可能是质量缺失模型),故速度分随窗口成分漂移、跨窗口不可直接比较,输出 speedBaseline 与每模型 speed.baselineMs/baselineModel 供复核(speedBaseline 另含 eligibleModels/medianEwmaMs 作基线敏感性参考,不改变默认线性速度分);每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;effectiveBreakdown/degradedBreakdown 分列有效票与降级票的通过/有条件/不通过计数(满足 total=effective+degraded 且 effective=effectiveBreakdown 之和),rateEwma={weightSum,weightedValueSum} 使 rate=weightedValueSum/weightSum 可复核;quality.independent={effective,breakdown,rate,rateEwma} 只统计非降级且非作者自审的独立票,scores.qualityIndependent 同门槛但不入 composite/择优(默认口径不变),供跨模型比较复核;无裁决节的链路故障判定用结构锚点(`dual_review:` 行首注记中的两路/单路失败、无法裁决、席位失败、断路器跳过,或插件独有的 `X失败（已试 N 个模型）` 标记)归 unable(审查基础设施故障)而非 unparsed(格式漂移)——正文引用「边界失败/正向失败」等词不会误判;同源/降级复核与作者自审同样只认行首标注行(`> 降级复核：`/`> 同源复核：`、`> 会话执行模型同模（作者自审）`),正文提及不触发;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败,eventRowsCapped/reviewSeatDropped 表示事件行/审查席记录达到 200000 上限后的截断与丢弃计数;kind=hx-client 的 moa/dual_review 直连遥测(只有 model 无 from)不计入执行稳定性,单独汇总为 reviewSeats(按模型×动作×错误枚举,@variant 后缀单列,inLedger=false 表示该名字不在执行账本里,多为测试夹具污染)、reviewSeatsByBase(把同一 baseModel 的 variant 行合并聚合,避免同模型失败被拆散显得更健康);失败事件缺 from/model 时计入 coverage.eventsWithoutModel,不塞进 unknown 假模型,eventsWithoutModelByAction 按动作拆分该计数(诊断无归属失败来源);from 为空串时回退 o.model;coverage.eventsWithoutLedger 列出「出现在 failover 事件但账本零步数」的模型名(测试夹具/历史残留,不参与评分,列出以便发现污染);reviewSeats 与 failover 事件同样按相邻轮转文件重叠窗去重,coverage.reviewSeatDuplicates 记录其重复行数;failoverTakeovers 按 from→to 汇总带 to 的接管事件(如 channel_fallback;仅观测,失败仍按 from 归因),接管后的执行步已计入 to 账本;coverage.eventsWithoutLedger 对账本做 exact/base(@variant) 双命中匹配。新增字段均为 additive+nullable,schemaVersion 保持 1,严格消费者应忽略未知键并容忍 null。",
   };
 
@@ -976,8 +1550,30 @@ async function main() {
   const baselineLine = speedBaseline
     ? `速度基线: ${speedBaseline.model} ewma=${fmtMs(speedBaseline.ewmaMs)} steps=${speedBaseline.steps} selectable=${speedBaseline.selectable} eligible=${speedBaseline.eligibleModels ?? "-"} medianEwma=${fmtMs(speedBaseline.medianEwmaMs)}`
     : "速度基线: -";
+  const taskTypeLines = TASK_TYPES.map((type) => {
+    const t = taskTypes[type];
+    return `  ${type} [${t.pickStatus}] sessions=${t.sessions} steps=${t.steps} picks=${JSON.stringify(t.picks)}`;
+  });
   const takeoverLine = failoverTakeovers.length ? ["", `failover 接管(from→to,仅观测): ${failoverTakeovers.map((t) => `${t.from}→${t.to}×${t.count}`).join(", ")}`] : [];
-  console.log([`模型表现评定(最近 ${days} 天,tau=${tauDays}d)`, line(header), ...rows.map(line), "", baselineLine, "择优:", JSON.stringify(picks), ...takeoverLine, ...seatLines, ...seatBaseLines, ...phantomNote, ...noModelLine].join("\n"));
+  console.log(
+    [
+      `模型表现评定(最近 ${days} 天,tau=${tauDays}d)`,
+      line(header),
+      ...rows.map(line),
+      "",
+      baselineLine,
+      `当前模型基准: ${currentModel ?? "-"}`,
+      "择优:",
+      JSON.stringify(picks),
+      "任务类型择优(只读建议,首周期 advisory-only):",
+      ...taskTypeLines,
+      ...takeoverLine,
+      ...seatLines,
+      ...seatBaseLines,
+      ...phantomNote,
+      ...noModelLine,
+    ].join("\n"),
+  );
 }
 
 // 入口守卫:被 test-model-score import 时不得执行 main();仅直接 `node model-score.mjs` 时运行。
