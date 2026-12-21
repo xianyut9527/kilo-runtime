@@ -44,7 +44,13 @@ EXT="${KILO_EXE:-}"
 if [ -z "$EXT" ]; then
   # 仅未显式配置时自动发现最新扩展内嵌 CLI；显式 KILO_EXE 失效必须进入早失败记账，
   # 不得悄悄换成本机另一份二进制，否则故障注入与预定运行环境都会失真。
-  EXT="$(ls -d "$HOME"/.vscode/extensions/kilocode.kilo-code-*/bin/kilo.exe 2>/dev/null | sort -V | tail -1)"
+  # 平台差异（macOS 适配）：Windows Git Bash 内嵌 CLI 是 bin/kilo.exe，macOS/Linux 是 bin/kilo；
+  # 写死 kilo.exe 在 POSIX 上会让 ls 失败、set -e 下在第一条 SQL 前就静默 exit 1。
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*) KILO_BIN_NAME="kilo.exe" ;;
+    *) KILO_BIN_NAME="kilo" ;;
+  esac
+  EXT="$(ls -d "$HOME"/.vscode/extensions/kilocode.kilo-code-*/bin/"$KILO_BIN_NAME" 2>/dev/null | sort -V | tail -1 || true)"
 fi
 # KILO_DB 覆盖时视为「离线/副本」目标：不套用 VACUUM 写者门禁（便于演练与迁移）
 DB="${KILO_DB:-$HOME/.local/share/kilo/kilo.db}"
@@ -115,7 +121,29 @@ BATCH_PART=$((10#$BATCH_PART))
 IVAC_PAGES=$((10#$IVAC_PAGES))
 IVAC_ROUNDS=$((10#$IVAC_ROUNDS))
 
-# 清理前的运行环境失败也要留下新鲜失败证据（缺 kilo.exe / 缺 DB / 无法读 sqlite_master）。
+# 超时包装（macOS 适配）：GNU timeout 与 Homebrew coreutils 的 gtimeout 都可能缺失（macOS 默认
+# 两者皆无）；此前直接写 `timeout 600 ...`，缺命令时 rc=127、整轮维护在第一条 SQL 就失败。
+# 兜底用 perl alarm（macOS 自带）：exec 替换为本进程后由 alarm 发 SIGALRM，语义等价。
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN="timeout"
+elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN="gtimeout"
+fi
+run_timeout() {
+  local secs="$1"; shift
+  if [ -n "$TIMEOUT_BIN" ]; then command "$TIMEOUT_BIN" "$secs" "$@"
+  elif command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+  else "$@"; fi
+}
+
+# 文件字节数（macOS 适配）：GNU stat 用 -c %s，BSD/macOS stat 用 -f %z；二者不通用。
+size_bytes() {
+  local n
+  n="$(stat -c %s "$1" 2>/dev/null)" && { printf '%s' "$n"; return 0; }
+  n="$(stat -f %z "$1" 2>/dev/null)" && { printf '%s' "$n"; return 0; }
+  echo 0
+}
+
+# 清理前的运行环境失败也要留下新鲜失败证据（缺 kilo 二进制 / 缺 DB / 无法读 sqlite_master）。
 # 否则每日任务持续 exit 1，stats 却保留 lastResult=ok，心跳要等 7 天 stale 才发现。
 write_early_failure() {
   if [ "${KILO_MAINT_STATS:-0}" != "1" ] && [ "$IS_LIVE" != "1" ]; then return 0; fi
@@ -124,7 +152,7 @@ write_early_failure() {
   prev_streak=$(sed -n 's/^failStreak=//p' "$STATS_FILE" 2>/dev/null | tail -1 | tr -d '\r' || true)
   case "$prev_streak" in ''|*[!0-9]*) prev_streak=0 ;; esac
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  bytes=$(stat -c %s "$DB" 2>/dev/null || echo 0)
+  bytes=$(size_bytes "$DB")
   {
     printf 'updatedAt=%s\ndbBytes=%s\nfreeBytes=0\nfreePct=0\nautoVacuum=\nwriters=0\n' "$at" "$bytes"
     printf 'lastResult=failed\nfailStreak=%s\nfailedAt=%s\n' "$(( prev_streak + 1 ))" "$at"
@@ -136,13 +164,13 @@ write_early_failure_if_missing() {
 }
 write_early_failure_if_missing
 
-[ -x "$EXT" ] || { echo "FAIL: kilo.exe not found at $EXT" >&2; exit 1; }
+[ -x "$EXT" ] || { echo "FAIL: kilo 可执行文件未找到（${EXT}）" >&2; exit 1; }
 [ -f "$DB" ] || { echo "FAIL: $DB not found" >&2; exit 1; }
 
 # 预检：能打开且结构完好才继续（否则每条语句都会各报一次同样的底层错误）
-if ! timeout 600 "$EXT" db "SELECT COUNT(*) FROM sqlite_master" --format tsv --pure >/dev/null 2>&1; then
-  echo "FAIL: 无法读取 $DB（文件损坏/非 sqlite/被占用）。" >&2
-  timeout 600 "$EXT" db "SELECT COUNT(*) FROM sqlite_master" --format tsv --pure 2>&1 \
+if ! run_timeout 600 "$EXT" db "SELECT COUNT(*) FROM sqlite_master" --format tsv --pure >/dev/null 2>&1; then
+  echo "FAIL: 无法读取 ${DB}（文件损坏/非 sqlite/被占用）。" >&2
+  run_timeout 600 "$EXT" db "SELECT COUNT(*) FROM sqlite_master" --format tsv --pure 2>&1 \
     | grep -iE 'sqlite|not a database|locked|unable|Error' | sed 's/\x1b\[[0-9;]*m//g' | head -2 >&2
   write_early_failure
   exit 1
@@ -151,7 +179,7 @@ fi
 # 单条语句：退出码即真相（失败时把 CLI 的真实错误写到 stderr，去掉 ANSI 与 Bun 栈帧噪声）
 q() {
   local out rc=0
-  out="$(timeout 600 "$EXT" db "$1" --format tsv --pure 2>&1)" || rc=$?
+  out="$(run_timeout 600 "$EXT" db "$1" --format tsv --pure 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "  FAIL: $1" >&2
     printf '%s\n' "$out" \
@@ -234,7 +262,7 @@ qs() {
     return 3
   fi
   local out rc=0
-  out="$(timeout 600 "$SQLITE3_BIN" "$DB" "$1" 2>&1)" || rc=$?
+  out="$(run_timeout 600 "$SQLITE3_BIN" "$DB" "$1" 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "  FAIL(sqlite3): $1" >&2
     printf '%s\n' "$out" | head -3 >&2
@@ -243,7 +271,6 @@ qs() {
   printf '%s\n' "$out"
 }
 
-size_bytes() { stat -c %s "$1" 2>/dev/null || echo 0; }
 gb() { awk -v b="$1" 'BEGIN{printf "%.2f", b/1073741824}'; }
 
 # 写者检测：VACUUM 在 Kilo 存活时执行会长时间占锁、打断并发会话
@@ -401,10 +428,10 @@ consume_reclaim_intent() {
       # 自动模式：intent 只抬高下限（ROUND_LIMIT 后续再与按 freelist 算出的需求取 max），
       # 不得把更大的自动需求反向压低。
       if [ "$rounds" -gt "$IVAC_ROUNDS" ]; then IVAC_ROUNDS="$rounds"; fi
-      echo "  intent: 消费 reclaim-intent（rounds=$IVAC_ROUNDS，issuedAt=$issued）"
+      echo "  intent: 消费 reclaim-intent（rounds=${IVAC_ROUNDS}，issuedAt=${issued}）"
     else
       # 显式 --ivac-rounds 严格优先：intent 仍单次消费（不留原地），但绝不覆盖显式值。
-      echo "  intent: 消费 reclaim-intent（rounds=$rounds，保留显式 --ivac-rounds=$IVAC_ROUNDS）"
+      echo "  intent: 消费 reclaim-intent（rounds=${rounds}，保留显式 --ivac-rounds=${IVAC_ROUNDS}）"
     fi
   else
     echo "  intent: reclaim-intent 过期/非法已忽略（issuedAt=${issued:-?}）"
@@ -521,14 +548,14 @@ report_batch() {
 delete_batched() {
   local table="$1" where="$2" size="$3" label="$4" before after t0
   while :; do
-    before=$(cnt_where "$table" "$where") || { echo "    FAIL: 待删行计数失败（$table）" >&2; return 1; }
-    case "$before" in ''|*[!0-9]*) echo "    FAIL: 待删行计数无效（$table）: '$before'" >&2; return 1 ;; esac
+    before=$(cnt_where "$table" "$where") || { echo "    FAIL: 待删行计数失败（${table}）" >&2; return 1; }
+    case "$before" in ''|*[!0-9]*) echo "    FAIL: 待删行计数无效（${table}）: '$before'" >&2; return 1 ;; esac
     [ "$before" -eq 0 ] && return 0
     t0=$(date +%s%N)
     q "DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table WHERE $where LIMIT $size)" >/dev/null \
-      || { echo "    FAIL: 分批删除失败（$table）" >&2; return 1; }
-    after=$(cnt_where "$table" "$where") || { echo "    FAIL: 剩余行计数失败（$table）" >&2; return 1; }
-    case "$after" in ''|*[!0-9]*) echo "    FAIL: 剩余行计数无效（$table）: '$after'" >&2; return 1 ;; esac
+      || { echo "    FAIL: 分批删除失败（${table}）" >&2; return 1; }
+    after=$(cnt_where "$table" "$where") || { echo "    FAIL: 剩余行计数失败（${table}）" >&2; return 1; }
+    case "$after" in ''|*[!0-9]*) echo "    FAIL: 剩余行计数无效（${table}）: '$after'" >&2; return 1 ;; esac
     report_batch "$before" "$after" "$t0" "$label"
     # 并发写入可能抵消删除；待删行数不降即退出，避免死循环。
     # 返回 1=硬失败（查询/删除出错），2=仅并发未收敛（调用方可区分是否算失败）。
@@ -744,7 +771,7 @@ if [ "$CHECK_FAILED" = "0" ] && [ "$CHECK_OUT" = "ok" ]; then
   echo "  integrity: ok ($CHECK_TAG)"
 else
   if [ "$CHECK_FAILED" = "1" ]; then
-    echo "  ⚠ 校验命令失败（$CHECK_TAG），升级全量 integrity_check ..." >&2
+    echo "  ⚠ 校验命令失败（${CHECK_TAG}），升级全量 integrity_check ..." >&2
   else
     echo "  ⚠ 校验异常（${CHECK_OUT:-?}），升级全量 integrity_check ..." >&2
   fi
@@ -797,7 +824,7 @@ if [ -n "$NODE_BIN" ]; then
     # lastDb 不更新、每日重试却始终报失败）；保留 partial 警告供单独重跑。
     echo "  ⚠ storage-maintain partial（部分缓存删除失败，exit 2；DB 清理已完成，本轮不计失败，可单独重跑）" >&2
   else
-    echo "  ⚠ storage-maintain 失败（exit $STORAGE_RC；DB 清理已完成；本轮按失败上报，stats 将记 lastResult=failed，可单独重跑）" >&2
+    echo "  ⚠ storage-maintain 失败（exit ${STORAGE_RC}；DB 清理已完成；本轮按失败上报，stats 将记 lastResult=failed，可单独重跑）" >&2
     FAILED=1
   fi
 else

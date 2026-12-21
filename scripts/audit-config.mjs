@@ -274,9 +274,20 @@ for (const f of ["model.json", "vscode-model.json"]) {
   try {
     const j = JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, ""));
     for (const [slot, val] of Object.entries(j.model ?? {})) {
-      const mid = String(val?.modelID ?? val ?? "").split("/").pop();
-      const want = String(cfg.agent?.[slot]?.model ?? "").split("/").pop();
-      if (mid && want && mid !== want) pinIssues.push(`${f}:${slot}=${mid} 覆盖配置 ${want}`);
+      const raw = String(val?.modelID ?? val ?? "");
+      const mid = raw.split("/").pop();
+      const configured = String(cfg.agent?.[slot]?.model ?? "");
+      if (!configured) {
+        pinIssues.push(`${f}:${slot}=${mid || "(空)"} 不在 agent 配置中（未知槽位钉选）`);
+        continue;
+      }
+      const want = configured.split("/").pop();
+      const wantProvider = configured.includes("/") ? configured.split("/")[0] : "";
+      const gotProvider = String(val?.providerID ?? "");
+      if (gotProvider && wantProvider && gotProvider !== wantProvider) {
+        pinIssues.push(`${f}:${slot}=${gotProvider}/${mid} provider 覆盖配置 ${wantProvider}/${want}`);
+      }
+      if (mid && mid !== want) pinIssues.push(`${f}:${slot}=${mid} 覆盖配置 ${want}`);
     }
     const pref = j.preferred?.modelID;
     if (pref && !reg[pref]) pinIssues.push(`${f}:preferred=${pref} 不在注册表`);
