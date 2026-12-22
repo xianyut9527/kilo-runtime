@@ -372,8 +372,11 @@ try {
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
   fs.writeFileSync(pngPath, pngBytes);
   const drTool = (await drMod.DualReview({}))?.tool?.dual_review;
+  // 每个独立用例使用独立模拟会话，避免同 subject/图片连续调用触发手动审查预算。
+  let drSessionSeq = 0;
+  const drExecute = (args, ctx = {}) => drTool.execute(args, { ...ctx, sessionID: `mm-session-${++drSessionSeq}` });
   drSeen.length = 0;
-  const drFileOut = await drTool.execute({ subject, images: ["panel.png"] }, { directory: tmpData });
+  const drFileOut = await drExecute({ subject, images: ["panel.png"] }, { directory: tmpData });
   const expectedUri = `data:image/png;base64,${pngBytes.toString("base64")}`;
   t("dual_review.execute: 本地 png 路径读成 data:image/png;base64 并随三路发送", () => {
     if (!/## 裁决/.test(drFileOut) || drSeen.length !== 3) return false;
@@ -383,20 +386,20 @@ try {
   const bigPath = path.join(tmpData, "big.png");
   fs.writeFileSync(bigPath, Buffer.alloc(512 * 1024 + 1));
   const beforeBig = drSeen.length;
-  const bigOut = await drTool.execute({ subject, images: [bigPath] }, { directory: tmpData });
+  const bigOut = await drExecute({ subject, images: [bigPath] }, { directory: tmpData });
   t("dual_review.execute: 超 512KB 返回明确字符串错误且不发请求（网关 1MiB body 安全余量）",
     () => /0\.5MB/.test(bigOut) && drSeen.length === beforeBig);
 
   const badPath = path.join(tmpData, "note.gif");
   fs.writeFileSync(badPath, Buffer.from("GIF89a"));
-  const badOut = await drTool.execute({ subject, images: [badPath] }, {});
+  const badOut = await drExecute({ subject, images: [badPath] }, {});
   t("dual_review.execute: 不支持的扩展名返回明确错误（默认支持 png/jpg/jpeg/webp）",
     () => /不支持的图片类型/.test(badOut) && drSeen.length === beforeBig);
 
   const fakePng = path.join(tmpData, "fake.png");
   fs.writeFileSync(fakePng, Buffer.from("not an image"));
   const beforeFake = drSeen.length;
-  const fakeOut = await drTool.execute({ subject, images: [fakePng] }, { directory: tmpData });
+  const fakeOut = await drExecute({ subject, images: [fakePng] }, { directory: tmpData });
   t("dual_review.execute: 扩展名伪造但魔数不符时拒绝读取且不发请求",
     () => /魔数/.test(fakeOut) && drSeen.length === beforeFake);
 
@@ -409,10 +412,10 @@ try {
   fs.writeFileSync(outsidePng, pngBytes);
   const beforeContain = drSeen.length;
   const scopeErr = /图片路径超出允许范围/;
-  const escExisting = await drTool.execute({ subject, images: [outsidePng] }, { directory: tmpData });
+  const escExisting = await drExecute({ subject, images: [outsidePng] }, { directory: tmpData });
   // 不存在的越界路径：若实现先触碰文件系统，realpath 会报 ENOENT 而不是越界。
-  const escGhost = await drTool.execute({ subject, images: [path.join(outsideDir, "ghost.png")] }, { directory: tmpData });
-  const escRelative = await drTool.execute({ subject, images: [path.relative(tmpData, outsidePng)] }, { directory: tmpData });
+  const escGhost = await drExecute({ subject, images: [path.join(outsideDir, "ghost.png")] }, { directory: tmpData });
+  const escRelative = await drExecute({ subject, images: [path.relative(tmpData, outsidePng)] }, { directory: tmpData });
   t("dual_review.execute: 越界路径（绝对/不存在的绝对/../ 相对）一律拒绝且不发请求，越界判定不触碰文件系统", () =>
     [escExisting, escGhost, escRelative].every((o) => scopeErr.test(o)) && drSeen.length === beforeContain);
 
@@ -421,7 +424,7 @@ try {
   const kiloTmpDir = fs.mkdtempSync(path.join(kiloTmpRoot, "hx-multimodal-in-"));
   const tmpRootPng = path.join(kiloTmpDir, "ok.png");
   fs.writeFileSync(tmpRootPng, pngBytes);
-  const tmpRootOut = await drTool.execute({ subject, images: [tmpRootPng] }, { directory: tmpData });
+  const tmpRootOut = await drExecute({ subject, images: [tmpRootPng] }, { directory: tmpData });
   const tmpRootSeen = drSeen.length - beforeContain;
   fs.rmSync(kiloTmpDir, { recursive: true, force: true });
   t("dual_review.execute: Kilo 临时目录内的绝对路径照常读取并三路同发", () =>
@@ -430,10 +433,10 @@ try {
 
   const linkDir = path.join(tmpData, "ws-link");
   fs.symlinkSync(outsideDir, linkDir, "junction");
-  const escLink = await drTool.execute({ subject, images: ["ws-link/panel.png"] }, { directory: tmpData });
+  const escLink = await drExecute({ subject, images: ["ws-link/panel.png"] }, { directory: tmpData });
   let leafErr = "";
   try { fs.symlinkSync(outsidePng, path.join(tmpData, "leaf.png"), "file"); } catch (e) { leafErr = e.code ?? String(e); }
-  const escLeaf = leafErr ? "" : await drTool.execute({ subject, images: ["leaf.png"] }, { directory: tmpData });
+  const escLeaf = leafErr ? "" : await drExecute({ subject, images: ["leaf.png"] }, { directory: tmpData });
   if (leafErr) console.log(`  SKIP: 叶子符号链接不可创建（${leafErr}），叶子分支按跳过计`);
   t("dual_review.execute: 工作区内指向外部的目录联接/叶子符号链接在 realpath 后越界 → 拒绝且不发请求", () =>
     scopeErr.test(escLink) && (leafErr !== "" || scopeErr.test(escLeaf))
@@ -441,16 +444,16 @@ try {
   try { fs.rmSync(linkDir, { force: true }); } catch { /* 留给 finally 的整目录清理 */ }
 
   fs.writeFileSync(path.join(tmpData, "..shot.png"), pngBytes);
-  const dotdotOut = await drTool.execute({ subject, images: ["..shot.png"] }, { directory: tmpData });
+  const dotdotOut = await drExecute({ subject, images: ["..shot.png"] }, { directory: tmpData });
   const caseDir = process.platform === "win32" ? tmpData.toUpperCase() : tmpData;
-  const caseOut = await drTool.execute({ subject, images: [path.join(caseDir, "..shot.png")] }, { directory: caseDir });
-  const mixedOut = await drTool.execute({ subject, images: ["..shot.png", outsidePng, imgUri] }, { directory: tmpData });
+  const caseOut = await drExecute({ subject, images: [path.join(caseDir, "..shot.png")] }, { directory: caseDir });
+  const mixedOut = await drExecute({ subject, images: ["..shot.png", outsidePng, imgUri] }, { directory: tmpData });
   t("dual_review.execute: 工作区内以 .. 开头命名的图片不被误拒（含大小写变体），与越界图片混传则整体拒绝且零请求", () =>
     /## 裁决/.test(dotdotOut) && /## 裁决/.test(caseOut)
     && scopeErr.test(mixedOut) && drSeen.length === beforeContain + 9);
 
   const beforeMany = drSeen.length;
-  const manyOut = await drTool.execute({ subject, images: Array(9).fill(imgUri) }, {});
+  const manyOut = await drExecute({ subject, images: Array(9).fill(imgUri) }, {});
   t("dual_review.execute: 图片张数超过 8 张时明确拒绝",
     () => /最多 8 张/.test(manyOut) && drSeen.length === beforeMany);
 

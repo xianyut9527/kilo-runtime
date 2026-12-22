@@ -20,7 +20,8 @@
 
 import { loadCfg, askWithDeadline, cbShouldFailFast, timeoutsOf, clipText, clipTextTail, modelRoutes, aggReserveOf, AGG_MIN_BUDGET_MS } from "../lib/hx-client";
 import { normalizeModelPin, singleSessionInfoOf, latestModelIdOf } from "../lib/session-model";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -80,7 +81,13 @@ const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // 独立短死线 boundary_timeout_ms，失败/超时不短路正反裁决；single 钉扎强制关闭并显式标注）。
 // dr-2026-12-11.1：让位/有界回试/末位保底与会话执行模型同模标注；输出与降级语义变化，旧缓存失效。
 // dr-2026-12-11.2：二轮复审注入上轮必修项核验（素材/输出语义变化，旧缓存失效）。
-const REVIEWER_VERSION = "dr-2026-12-11.2";
+// dr-2026-12-21.1：三席统一判定硬条款（仅三类必修、证据形式/偏好只建议、已关闭项仅凭新证据重开、
+// 不可判定不计覆盖不单独构成必修、无法裁决只输出「无法裁决」不写通过）+ 聚合席依据段报告
+// 不可判定条目数；提示词协议变更 → 指纹变，旧裁决缓存全部失效。
+// dr-2026-12-22.1：硬条款末条改为席位中性措辞（仅裁决席输出「裁决」「必须修复项」段，避免
+// 正/反/边界席被要求输出聚合席专用段而产生席位串扰）+ 标题改「各席一致」；提示词协议变更 →
+// 指纹变，旧裁决缓存全部失效。
+const REVIEWER_VERSION = "dr-2026-12-22.1";
 
 // effort 归一：非字符串/空串视同未配置（请求体不得出现 reasoning_effort，保持网关默认）。
 const effortOf = (v) => (typeof v === "string" ? v.trim() : "");
@@ -225,6 +232,155 @@ async function resolveImageArgs(images, workspaceDir = "") {
   return { images: out };
 }
 
+// ── 手动 dual_review 进程内预算（dr-2026-12-21.1）────────────────
+// 目标：给模型主动发起的 dual_review 一个硬上限，防止审查不收敛（重复同对象复审烧光额度）。
+// 作用域仅本插件进程内存（不落盘、不跨进程），只约束手动工具路径；quality-gate 交付节点
+// 自动直调 runDualReview 不经过本账本。窗口为固定 30 分钟（首个接纳起算，单调时钟）：
+// 每会话最多 6 次、同对象最多 2 次，全进程窗口最多 60 次（固定窗口内桶数有界；
+// 跨重叠窗口可能短暂并存，但仍受全局计数约束）；
+// 过期桶在接纳前清理，拒绝请求绝不建桶也不计次。
+const MANUAL_BUDGET_WINDOW_MS = 30 * 60_000;
+const MANUAL_BUDGET_MAX_GLOBAL_CALLS = 60;
+const MANUAL_BUDGET_MAX_CALLS = 6;
+const MANUAL_BUDGET_MAX_PER_SUBJECT = 2;
+const MANUAL_BUDGET_SOURCE = "dual-review.manual-budget";
+// 手动预算指纹：先全文归一化（保证仅空白/零宽差异仍判同对象），再按实际送入席位的
+// 可见正文（reviewSubjectForPrompt 的 24K 截断正文）全文哈希（不采样，避免等长首尾相同
+// 而中段不同的对象串桶）。execute 入口按硬上限拒绝超大 subject，使归一化/哈希的 O(n)
+// 开销有界；24K 之后尾部与长度标注不参与审查，也不得借换尾绕过同对象限额。
+const MANUAL_BUDGET_SUBJECT_MAX_CHARS = 1_000_000;
+// sessionKey -> { windowStart: 单调毫秒, total: number, subjects: Map<fingerprint, count> }
+const manualBudgetLedger = new Map();
+// 全进程固定窗口（从首个真正接纳起算，到期归零；拒绝请求不启动/不推进窗口）。
+let manualBudgetGlobalWindowStart = null;
+let manualBudgetGlobalTotal = 0;
+
+function manualBudgetSessionKey(sessionID) {
+  // 只接受字符串会话标识：对象/数字强转会得到 "[object Object]" 等同一键，造成跨会话并桶。
+  return typeof sessionID === "string" ? sessionID.trim() : "";
+}
+
+// 指纹：归一化后的可见 subject（与 reviewSubjectForPrompt 同为 24K 截断正文，不含截断长度
+// 标注与 24K 之后尾部）+ 已归一的有序 images data URI 数组。
+// Unicode 空白折叠为单空格并 trim（同一文本的多余空白/换行不算不同审查对象）；图片内容或顺序
+// 变化都改变指纹（同文本不同截图是不同审查对象）。必须先全文归一化再截断/哈希，
+// 否则 >64K 时 raw.length/首尾切片会把「仅空白不同」判成不同对象，绕过同对象限额；
+// 反过来，先截断再归一化会让截断点随空白漂移，也可能把同一可见对象拆成两个指纹。
+function manualBudgetFingerprint(subject, images = []) {
+  const normalized = String(subject ?? "")
+    // 先移除不可见格式符（\p{Cf}：零宽空格/连接符、软连字符、方向标记等），再折叠空白；
+    // 不能把零宽符替换成空格，否则 "a\u200Bbc" 会变成 "a bc" 而与 "abc" 不同。
+    .replace(/\p{Cf}+/gu, "")
+    .replace(/[\s\p{White_Space}]+/gu, " ")
+    .trim();
+  let visible = normalized;
+  if (visible.length > AGG_SUBJECT_LIMIT) {
+    let cut = visible.slice(0, AGG_SUBJECT_LIMIT);
+    const last = cut.charCodeAt(cut.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+    visible = cut;
+  }
+  const list = Array.isArray(images) ? images.map((x) => String(x ?? "")) : [];
+  return createHash("sha256").update(JSON.stringify({ subject: visible, images: list })).digest("hex");
+}
+
+function manualBudgetRetryMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return MANUAL_BUDGET_WINDOW_MS;
+  return Math.max(1000, Math.min(MANUAL_BUDGET_WINDOW_MS, Math.ceil(n)));
+}
+
+function manualBudgetPayload(status, scope, retryAfterMs, message) {
+  return {
+    source: MANUAL_BUDGET_SOURCE,
+    status,
+    scope,
+    retryAfterMs: manualBudgetRetryMs(retryAfterMs),
+    message,
+  };
+}
+
+function pruneManualBudgetLedger(now) {
+  for (const [key, bucket] of manualBudgetLedger) {
+    if (now - bucket.windowStart >= MANUAL_BUDGET_WINDOW_MS) manualBudgetLedger.delete(key);
+  }
+  if (manualBudgetGlobalWindowStart !== null && now - manualBudgetGlobalWindowStart >= MANUAL_BUDGET_WINDOW_MS) {
+    manualBudgetGlobalWindowStart = null;
+    manualBudgetGlobalTotal = 0;
+  }
+}
+
+// 同步完成「检查 + 递增」（中间无 await）：并发调用在单线程事件循环内原子，不会超发。
+// 接纳后即使上游失败/取消也计次（预约即消耗，防止失败重试绕过预算）；拒绝时不计次、不建桶。
+// 检查优先级：subject > session-window > global-window（全进程固定窗口）。
+function manualBudgetReserve(sessionID, subject, images = [], now = performance.now()) {
+  const t = Number.isFinite(now) ? now : performance.now();
+  pruneManualBudgetLedger(t);
+  const key = manualBudgetSessionKey(sessionID);
+  if (!key) {
+    return manualBudgetPayload(
+      "budget_unavailable",
+      "invalid-session",
+      MANUAL_BUDGET_WINDOW_MS,
+      "手动 dual_review 缺少会话标识 sessionID，无法归属预算，本次未计次也未发起上游请求。请停止主动复审，改为人工核对验收标准与证据；必要时按「目标/已改文件/验证结果/剩余事项」交接新会话。说明：该预算为进程内预算，仅当前进程有效、不落盘。",
+    );
+  }
+  let bucket = manualBudgetLedger.get(key);
+  // 原始入参硬上限：必须在归一化/JSON/哈希之前拒绝，防「短正文 + 超大尾部空白」绕过上限。
+  const rawSubject = String(subject ?? "");
+  if (rawSubject.length > MANUAL_BUDGET_SUBJECT_MAX_CHARS) {
+    return manualBudgetPayload(
+      "budget_unavailable",
+      "subject-too-large",
+      MANUAL_BUDGET_WINDOW_MS,
+      `手动 dual_review subject 超过 ${MANUAL_BUDGET_SUBJECT_MAX_CHARS} 字符硬上限，已拒绝且未计次；请精简后重试。`,
+    );
+  }
+  const fp = manualBudgetFingerprint(subject, images);
+  const sameCount = bucket ? (bucket.subjects.get(fp) ?? 0) : 0;
+  const sessionRetryAfterMs = bucket ? bucket.windowStart + MANUAL_BUDGET_WINDOW_MS - t : MANUAL_BUDGET_WINDOW_MS;
+  if (bucket && sameCount >= MANUAL_BUDGET_MAX_PER_SUBJECT) {
+    return manualBudgetPayload(
+      "budget_exhausted",
+      "subject",
+      sessionRetryAfterMs,
+      "手动 dual_review 同一审查对象在本窗口内已达上限（同一对象最多 2 次）。请停止主动复审，改为人工核对验收标准与证据；如确需继续，请按「目标/已改文件/验证结果/剩余事项」交接新会话。说明：该预算为进程内预算，仅当前进程有效、不落盘，窗口到期后自动重置。",
+    );
+  }
+  if (bucket && bucket.total >= MANUAL_BUDGET_MAX_CALLS) {
+    return manualBudgetPayload(
+      "budget_exhausted",
+      "session-window",
+      sessionRetryAfterMs,
+      "手动 dual_review 本会话窗口内总次数已达上限（30 分钟内最多 6 次）。请停止主动复审，改为人工核对验收标准与证据；如确需继续，请按「目标/已改文件/验证结果/剩余事项」交接新会话。说明：该预算为进程内预算，仅当前进程有效、不落盘，窗口到期后自动重置。",
+    );
+  }
+  if (manualBudgetGlobalWindowStart !== null && manualBudgetGlobalTotal >= MANUAL_BUDGET_MAX_GLOBAL_CALLS) {
+    const globalRetryAfterMs = manualBudgetGlobalWindowStart + MANUAL_BUDGET_WINDOW_MS - t;
+    return manualBudgetPayload(
+      "budget_exhausted",
+      "global-window",
+      globalRetryAfterMs,
+      "手动 dual_review 全进程窗口内总次数已达上限（30 分钟内全进程最多 60 次）。请停止主动复审，改为人工核对验收标准与证据；如确需继续，请按「目标/已改文件/验证结果/剩余事项」交接新会话。说明：该预算为进程内预算，仅当前进程有效、不落盘，全局窗口到期后自动重置。",
+    );
+  }
+  if (!bucket) {
+    bucket = { windowStart: t, total: 0, subjects: new Map() };
+    manualBudgetLedger.set(key, bucket);
+  }
+  if (manualBudgetGlobalWindowStart === null) manualBudgetGlobalWindowStart = t;
+  bucket.total += 1;
+  bucket.subjects.set(fp, sameCount + 1);
+  manualBudgetGlobalTotal += 1;
+  return { ok: true };
+}
+
+function resetManualBudgetLedger() {
+  manualBudgetLedger.clear();
+  manualBudgetGlobalWindowStart = null;
+  manualBudgetGlobalTotal = 0;
+}
+
 // 记录哪些席位实际用了 fallback（首选失败后换型）。任一席位降级都意味着本次
 // 不再是完整三族独立交叉验证，输出必须显式标注「降级复核」。
 function fallbackSeats(pos, neg, agg, posModels, negModels, aggModels, boundary = null, boundaryModels = null) {
@@ -331,12 +487,23 @@ const TAG = "[dual-review] ";
 // 围栏标签由调用方每次随机生成（nonce）后以参数传入：审查对象/结论内容中即便出现
 // 同形字面量也无法闭合围栏（撞名概率为零），防 diff 内 </subject> 类文本逃逸注入。
 
+// 各席一致判定硬条款（dr-2026-12-22.1）：收敛审查口径——只把真实缺陷列为必修，
+// 证据形式/措辞/报告结构/偏好/非必需测试只作建议，已关闭项不得无新证据重开，
+// 不可判定不计覆盖也不单独构成必修，无法形成结论时明确输出「无法裁决」（走 inconclusive）。
+const REVIEW_HARD_CLAUSES = `【判定硬条款（各席一致，必须遵守）】
+- 仅以下三类可列为「必须修复项」：①违反已冻结的验收契约或用户明确要求；②给出步骤/命令+期望+实际可复现，或可由当前素材静态证明（文件/片段+被破坏的不变量）的缺陷；③安全/权限/数据丢失风险。
+- 纯证据形式、措辞、报告结构、个人偏好、非必需测试只作「建议改进项」，不得列为必修。
+- 已关闭项只有出现新代码、新运行结果或证明上次关闭错误的具体反证才可重开；否则保持关闭。
+- 「不可判定」不视为已覆盖，也不单独构成必修项。
+- 整份材料无法形成明确结论时，必须明确输出「无法裁决」（走 inconclusive，不得写「通过」）并说明缺口；仅裁决席按协议输出「裁决」「必须修复项」段，其余席位说明无法裁决原因即可。`;
+
 const POSITIVE_PROMPT = (subject, tag) => `你是代码/方案审查中的「正向审查者」。针对下面的审查对象：
 1. 判断它声称要达成的目标是什么；
 2. 检查目标是否完整达成——重点找「遗漏」：未覆盖的分支、未处理的边界、缺失的步骤、未验证的假设；
 3. 若素材含「用户原始请求」或「验收清单」锚点：输出「覆盖对照」——每个锚点条目一行：已覆盖/部分/缺失/不可判定 + 一句依据。每条必须有结论；篇幅不足时把剩余条目标「不可判定」，不得静默漏项（未列条目会被裁决席按不可判定处理，不会默认覆盖）；
    若素材含「上一轮审查的必须修复项」：另输出「上轮必修项核验」——逐条一行：已修复/未修复/部分修复 + 依据（表面应付、仅措辞/注释级改动按未修复）；
 4. 列出你认为成立的部分（简要），以及遗漏或需补充的部分（具体到点）。
+${REVIEW_HARD_CLAUSES}
 只输出结构化结论，不要复述原文全文。立场：倾向承认成立，但遗漏必须列全。
 总长 ≤1200 字：覆盖对照每条一行，成立部分一行带过，遗漏/补充逐条一行列全，不展开论证。
 
@@ -351,6 +518,7 @@ const NEGATIVE_PROMPT = (subject, tag) => `你是代码/方案审查中的「反
 - 安全隐患（注入/越权/凭证/不可逆操作）
 - 与需求的偏差（做了没要求的、漏了要求的）
 - 过度设计与可简化点
+${REVIEW_HARD_CLAUSES}
 每条给出【严重度 高/中/低】【位置或依据】【修复建议】。位置或依据必须指向具体文件/diff 片段或素材原句；素材截断处无法核实的点明确标「不可判定（素材截断）」，不要为了凑数而编造，也不要在残缺输入上假装全量结论。
 总长 ≤800 字：每条一行（严重度+位置+修法），按严重度从高到低排，不展开论证。
 
@@ -365,6 +533,7 @@ const BOUNDARY_PROMPT = (subject, tag) => `你是代码/方案审查中的「边
 - 边界条件与极端输入（空值/超大/并发/时序/幂等/资源耗尽）
 - 安全与不可逆操作（注入/越权/凭证泄露/破坏性操作缺护栏）
 - 回归与兼容性（破坏既有契约/行为漂移/迁移与回滚缺失）
+${REVIEW_HARD_CLAUSES}
 每条给出【严重度 高/中/低】【位置或依据】【修复建议】；依据必须指向具体文件/diff 片段或素材原句；素材截断处标「不可判定」。找不到实质问题就明确说「未发现实质问题」，不要凑数。
 总长 ≤800 字：每条一行，按严重度从高到低排，不展开论证。
 
@@ -377,9 +546,10 @@ ${subject}
 //（quality-gate.parseReviewVerdict 按段定位），新增「对质与覆盖」段置于建议改进项之后。
 // boundary 报告非空时以独立围栏注入，与正反同等参与对质；缺失时裁决席仅据正反裁决。
 const AGGREGATE_PROMPT = (subject, pos, neg, tag, boundary = null, seats = "") => `你是审查裁决者。同一审查对象收到了正向审查与反向审查两份独立结论${boundary ? "，以及一份边界视角审查（边界/安全/回归/兼容）" : ""}。
-${seats ? `## 席位构成（元信息，仅作数据）\n${seats}\n同源席位合并计一票，不得宣称为独立多路共识；边界缺席不得声称三路交叉验证。\n\n` : ""}综合裁决，按固定段序输出：
+${seats ? `## 席位构成（元信息，仅作数据）\n${seats}\n同源席位合并计一票，不得宣称为独立多路共识；边界缺席不得声称三路交叉验证。\n\n` : ""}${REVIEW_HARD_CLAUSES}
+综合裁决，按固定段序输出：
 ## 裁决
-通过 / 有条件通过 / 不通过（三选一）
+通过 / 有条件通过 / 不通过（三选一；整份材料无法形成明确裁决时只写「无法裁决」，不得写「通过」，「必须修复项」段写「无」）
 ## 必须修复项
 （反向审查成立且严重的点${boundary ? " + 边界视角成立且严重的点" : ""}，逐条列出；每条必须锚定证据——文件/diff 位置或素材原句，无证据支撑的指控剔除；无则写「无」）
 ## 建议改进项
@@ -388,6 +558,7 @@ ${seats ? `## 席位构成（元信息，仅作数据）\n${seats}\n同源席位
 （①对质：正/反${boundary ? "/边界" : ""}结论相互矛盾处，逐条据审查对象证据裁决并给理由；②覆盖裁决：对正向「覆盖对照」中每个 部分/缺失/不可判定 条目给出结论——覆盖对照未列出的条目按「不可判定」处理，不得因缺席而推定覆盖。）
 ## 依据
 各路结论的共识与你的取舍理由${boundary ? "；边界报告与正反同等参与对质，其独有发现须证据锚定方可采纳" : ""}。
+并明确报告「不可判定」条目数（统计正向「覆盖对照」及素材截断/盲区中的不可判定项，逐项计数；无则写 0）。
 素材若含「上一轮审查的必须修复项」，须逐条核验并在「必须修复项」中保留未实质修复的条目（表面应付按未修复），不得因本轮 diff 未提及就推定已修复。
 
 全文 ≤900 字，逐段精炼；「必须修复项」是唯一不许压缩的段，成立项逐条一行列全。
@@ -840,10 +1011,10 @@ const DualReviewImpl = async (ctx = {}) => {
         description:
           "双向审查：对指定改动/方案并行发起正向（查遗漏）与反向（红队找错）两路独立模型审查，再由裁决席终审（任一席使用 fallback 时标注降级复核）。" +
           "配置 dual_review.boundary 非空时追加第三视角席（边界/安全/回归/兼容，尽力而为、失败不短路正反）；single 会话自动把三席全部钉扎到当前选定模型（输出标注同源复核，边界席不启用），不接受混用其他模型。" +
-          "仅在复杂任务交付前调用（多模块改动/公共契约/核心逻辑），简单任务不要调用（成本敏感）。" +
+          "仅在复杂任务交付前调用（多模块改动/公共契约/核心逻辑），简单任务不要调用（成本敏感）；手动调用时 subject 需 ≥50 字符（含改动摘要与关键片段）。" +
           "复杂任务的交付节点由 quality-gate 自动执行，通常无需手动调用。",
         args: {
-          subject: { type: "string", description: "审查对象：改动摘要+关键 diff 片段，或方案全文（含必要上下文）" },
+          subject: { type: "string", description: "审查对象：改动摘要+关键 diff 片段，或方案全文（含必要上下文），需 ≥50 字符" },
           positive_model: { type: "string", description: "正向审查模型（可选，默认取配置；single 会话会被当前选定模型覆盖）" },
           negative_model: { type: "string", description: "反向审查模型（可选，默认取配置；single 会话会被当前选定模型覆盖）" },
           aggregator: { type: "string", description: "裁决模型（可选，默认取配置；single 会话会被当前选定模型覆盖）" },
@@ -858,18 +1029,29 @@ const DualReviewImpl = async (ctx = {}) => {
         // 契约注释）：必须返回 Promise<string>——async 函数原生满足。runDualReview 的
         // 快速失败路径（缺 subject/断路器 open）返回的也是 string，同样合规。
         async execute(args, context) {
+          // 浅校验前移：缺参/过短沿用既有文案；缺 sessionID 直接拒绝（连图片读取/归一也不做、不发网络、不占预算）。
+          const rawSubjectFull = String(args?.subject ?? "");
+          if (rawSubjectFull.length > MANUAL_BUDGET_SUBJECT_MAX_CHARS) return `dual_review: subject 过长（>${MANUAL_BUDGET_SUBJECT_MAX_CHARS} 字符），已拒绝本次审查；请精简后重试。`;
+          const rawSubject = rawSubjectFull.trim();
+          if (!rawSubject) return "dual_review: 缺少 subject 参数";
+          if (rawSubject.length < 50) return "dual_review: subject 过短（<50 字符），请带上改动摘要与关键代码片段";
+          const sessionID = typeof context?.sessionID === "string" ? context.sessionID.trim() : "";
+          if (!sessionID) return "dual_review: 缺少会话标识 sessionID，已拒绝手动审查（预算无法归属）。";
           // 图片归一在工具层完成（工作区/临时目录包含校验、本地文件 stat→读取/512KB 限额）；runDualReview 只消费 data URI。
           const resolved = await resolveImageArgs(args?.images, String(context?.directory ?? ctx?.directory ?? ""));
           if (resolved.error) return resolved.error;
           const withImages = { ...args, images: resolved.images };
           const pin = await resolveSingleContextPin(ctx, context);
+          if (pin !== null && !pin)
+            return "dual_review: 单模型会话的选定模型无法解析或不在 openllamas 网关，已拒绝本次审查（避免混用其他模型）。交付节点由 quality-gate 自动审查；如需手动审查，请切换到网关内模型。";
+          // 手动路径进程内预算（图片归一与 single pin 校验之后、上游调用之前）：检查+递增同步原子；
+          // 接纳后即使上游失败/取消也计次；拒绝返回本地 JSON 且零网络。自动直调不经此账本。
+          const budget = manualBudgetReserve(sessionID, rawSubjectFull, resolved.images);
+          if (!budget.ok) return JSON.stringify(budget);
           if (pin === null) {
             // 会话执行模型（运行时口径）：取得到才随参数传入；取不到不标注、不回退配置。
             const main = await sessionModelOf(ctx, context);
             return await runDualReview(args?.subject, main ? { ...withImages, main_model: main } : withImages);
-          }
-          if (!pin) {
-            return "dual_review: 单模型会话的选定模型无法解析或不在 openllamas 网关，已拒绝本次审查（避免混用其他模型）。交付节点由 quality-gate 自动审查；如需手动审查，请切换到网关内模型。";
           }
           // single 钉扎时全席即钉扎模型：仅当运行时模型与 pin 一致才带 main_model，
           // 避免「会话当前执行模型」标注在两者不一致时变成假标注。
@@ -901,6 +1083,6 @@ export const DualReview = async (ctx = {}) => {
 // Kilo vE2 契约：模块唯一函数导出 = 工厂（DualReview/default 同引用被 Set 去重）。
 // 工具函数经此命名空间对象暴露（对象无 server 属性 → kE2 跳过，绝不会被当工厂调用）。
 // quality-gate 经 `(await import("./dual-review"))._export.runDualReview` 取用。
-export const _export = { runDualReview, reviewerFingerprint, modelRoutes, reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine, sameSourceLine, authorSeats, authorReviewLine, yieldDeadlineOf, POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT, resolveSingleContextPin, withSessionTimeout, sessionModelOf, deadlineHitOf, deadlineTagOf, markDeadline, clipTextTail };
+export const _export = { runDualReview, reviewerFingerprint, modelRoutes, reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine, sameSourceLine, authorSeats, authorReviewLine, yieldDeadlineOf, POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT, REVIEW_HARD_CLAUSES, REVIEWER_VERSION, resolveSingleContextPin, withSessionTimeout, sessionModelOf, deadlineHitOf, deadlineTagOf, markDeadline, clipTextTail, manualBudgetFingerprint, manualBudgetReserve, manualBudgetRetryMs, manualBudgetPayload, resetManualBudgetLedger, MANUAL_BUDGET_WINDOW_MS, MANUAL_BUDGET_MAX_GLOBAL_CALLS, MANUAL_BUDGET_MAX_CALLS, MANUAL_BUDGET_MAX_PER_SUBJECT, MANUAL_BUDGET_SOURCE, MANUAL_BUDGET_SUBJECT_MAX_CHARS };
 
 export default DualReview;

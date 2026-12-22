@@ -38,10 +38,10 @@ try {
 }
 
 // 工具函数经 _export 命名空间暴露（非顶层导出——Kilo vE2 会把每个导出函数当工厂调用）
-const { parseReviewVerdict, VERIFY_CMD_RE, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
+const { parseReviewVerdict, VERIFY_CMD_RE, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks, mergeFixEntries, isPlaceholderFix,
     pendingChildrenOf, childUnsettledText, registerChildUnsettled, removeChildUnsettled, childAgeLabel,
     setFileCheck, addHighRisk, rememberCommand, MAX_FILE_CHECKS, MAX_HIGH_RISK, SLEEP_CMD_RE,
-    singleModelOf, singleSessionInfoOf, manualReviewOutcome } = mod._export ?? mod;
+    singleModelOf, singleSessionInfoOf, manualReviewOutcome, hasRealFixPending } = mod._export ?? mod;
 let pass = 0, fail = 0;
 const failed = [];
 // t 双模（层 3 必修项②）：cond 传函数则在其内部捕获异常记为 fail（含错误信息），
@@ -64,6 +64,19 @@ const t = (name, cond) => {
   if (ok) { pass++; }
   else { fail++; failed.push(name); console.error(`  FAIL: ${name}`); }
 };
+
+// ── INSTRUCTIONS 硬约束护栏（防常驻指令精简时误删关键条款）──
+{
+  const ins = fs.readFileSync(path.join(ROOT, "INSTRUCTIONS.md"), "utf8");
+  const required = [
+    "层2", "末次代码版本", "verify-skipped", "review-accepted",
+    "30分钟固定窗口", "同一对象最多2轮", "同会话所有对象合计6轮",
+    "自该会话首个接纳起算", "全进程合计60轮", "自进程首个接纳起算",
+    "手动预算账本仅窗口到期重置", "复核必须异源", "不新建编排引擎",
+  ];
+  t("INSTRUCTIONS 精简后仍保留关键硬约束",
+    () => required.every((s) => ins.includes(s)));
+}
 
 // ── singleModel 配置判定（与 provider 同源）──
 t("singleModel 字符串形态", singleModelOf({ singleModel: "kimi-k3.1-pro" }) === "kimi-k3.1-pro");
@@ -121,6 +134,12 @@ t("非 openllamas provider → isSingle 但 pin 空（调用方须显式阻断�
   ]);
   return r.isSingle === true && r.pin === "" && r.routable === false && r.blocked === true;
 })());
+t("跨插件预算 source 常量一致（dual-review 产生方 === quality-gate 消费方）", (() => {
+  const re = /const MANUAL_BUDGET_SOURCE\s*=\s*"([^"]+)"/;
+  const a = fs.readFileSync(path.join(ROOT, "plugin", "dual-review.ts"), "utf8").match(re)?.[1];
+  const b = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8").match(re)?.[1];
+  return a === "dual-review.manual-budget" && b === a;
+})());
 t("manualReviewOutcome：完整审查头 + 通过才计补审；拒绝/失败/不通过均不计", (() => {
   const ok = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" };
   const failed = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修 X" };
@@ -128,11 +147,27 @@ t("manualReviewOutcome：完整审查头 + 通过才计补审；拒绝/失败/�
   const refused = { output: "dual_review: 单模型会话的选定模型无法解析或不在 openllamas 网关，已拒绝本次审查。" };
   const oneWay = { output: "dual_review: 一路审查失败，无法裁决。幸存方原始结论：" };
   const noisy = { output: "前置噪音文本\n## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" };
+  const budgetExhausted = { output: JSON.stringify({ source: "dual-review.manual-budget", status: "budget_exhausted", scope: "subject", retryAfterMs: 1000, message: "停止主动复审" }) };
+  const budgetPrefixed = { output: `tool result:\n${JSON.stringify({ source: "dual-review.manual-budget", status: "budget_exhausted", scope: "session-window", retryAfterMs: 2000, message: "停止主动复审" })}\n` };
+  const budgetSuffix = { output: `prefix {noise}\n${JSON.stringify({ source: "dual-review.manual-budget", status: "budget_exhausted", scope: "global-window", retryAfterMs: 3000, message: "停止主动复审" })}\nend` };
+  const budgetUnavailable = { output: JSON.stringify({ source: "dual-review.manual-budget", status: "budget_unavailable", scope: "invalid-session", retryAfterMs: 1000, message: "缺少会话标识" }) };
+  const unknownJson = { output: JSON.stringify({ ok: true, status: "budget_exhausted" }) };
+  const reviewQuotingBudget = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无\n\n## 依据\n" + JSON.stringify({ source: "dual-review.manual-budget", status: "budget_exhausted", scope: "subject", retryAfterMs: 1000, message: "示例" }) };
+  const reviewQuotingBudgetFail = { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n\n## 必须修复项\n- 修 X\n\n" + JSON.stringify({ source: "dual-review.manual-budget", status: "budget_exhausted", scope: "subject", retryAfterMs: 1000, message: "示例" }) };
+  const reviewQuotingBudgetPrefixed = { output: "tool result:\n## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无\n\n" + JSON.stringify({ source: "dual-review.manual-budget", status: "budget_exhausted", scope: "subject", retryAfterMs: 1000, message: "示例" }) };
   return manualReviewOutcome(ok) === "pass" && manualReviewOutcome(failed) === "fail" &&
     manualReviewOutcome(inconclusive) === "inconclusive" &&
     manualReviewOutcome(refused) === "invalid" && manualReviewOutcome(oneWay) === "invalid" &&
     manualReviewOutcome(noisy) === "invalid" &&
-    manualReviewOutcome({ output: "" }) === "invalid";
+    manualReviewOutcome({ output: "" }) === "invalid" &&
+    manualReviewOutcome(budgetExhausted) === "budget" &&
+    manualReviewOutcome(budgetPrefixed) === "budget" &&
+    manualReviewOutcome(budgetSuffix) === "budget" &&
+    manualReviewOutcome(budgetUnavailable) === "invalid" &&
+    manualReviewOutcome(unknownJson) === "invalid" &&
+    manualReviewOutcome(reviewQuotingBudget) === "pass" &&
+    manualReviewOutcome(reviewQuotingBudgetFail) === "fail" &&
+    manualReviewOutcome(reviewQuotingBudgetPrefixed) === "invalid";
 })());
 
 // ── parseReviewVerdict ──
@@ -149,6 +184,13 @@ t("必须修复项「无（理由）」带括号说明 → 空段不误判 fail"
   const v = parseReviewVerdict("## 裁决\n通过\n\n## 必须修复项\n无（本次无必修项）");
   return v.fail === false && v.inconclusive === false;
 })());
+t("必须修复项占位变体（无必须修复项/暂无/（无）/N/A/无需修改）→ 通过不被误判 FAIL", (() => {
+  const variants = ["无必须修复项", "暂无必须修复项", "（无）", "N/A", "无需修改", "无新增必须修复项"];
+  return variants.every((body) => {
+    const v = parseReviewVerdict(`## 裁决\n通过\n\n## 必须修复项\n${body}`);
+    return v.fail === false && v.inconclusive === false;
+  });
+})());
 t("模板三选项整行回显 → 未作结论（inconclusive），不得默认 PASS", (() => {
   const v = parseReviewVerdict("## 裁决\n通过 / 有条件通过 / 不通过（三选一）\n\n## 必须修复项\n无");
   return v.fail === false && v.inconclusive === true;
@@ -160,6 +202,10 @@ t("明确写出「不通过」（即使带三选一字样）→ fail=true", (() 
 t("裁决段未作结论（无通过/不通过）→ inconclusive 而非静默通过", (() => {
   const v = parseReviewVerdict("## 裁决\n模型认为基本可接受，细节见下。\n\n## 必须修复项\n无");
   return v.inconclusive === true && v.undecided === true && v.fail === false;
+})());
+t("硬条款字面量「无法裁决」+ 必须修复项无 → inconclusive 且 fail=false", (() => {
+  const v = parseReviewVerdict("## 裁决\n无法裁决\n\n## 必须修复项\n无");
+  return v.inconclusive === true && v.fail === false;
 })());
 t("否定式通过（未/不能/不予/无法/条件不满足）均不得误判 PASS", () =>
   ["未通过", "不能通过", "不予通过", "无法通过", "通过条件不满足"].every((word) => {
@@ -465,6 +511,34 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   t("settleReviewError：无前轮残余 → 记账放行不抛",
     serr.dualReviewed === true && serr.reviewFailedCount === 1);
   t("settleReviewError：执行异常终态 outcome=fail（与 inconclusive 同点原子共写）", serr.reviewLastOutcome === "fail");
+  t("hasRealFixPending：仅普通 FAIL pending 的具体条目计残余；占位/unreviewed/review-budget/空不计",
+    hasRealFixPending({ reviewPending: { fixSection: "- 修 X" } }) === true &&
+    hasRealFixPending({ reviewPending: { kind: "fail", fixSection: "- 修 X" } }) === true &&
+    hasRealFixPending({ reviewPending: { kind: "unreviewed", fixSection: "- 修 X" } }) === false &&
+    hasRealFixPending({ reviewPending: { kind: "review-budget", fixSection: "- 预算耗尽" } }) === false &&
+    hasRealFixPending({ reviewPending: { fixIsPlaceholder: true, fixSection: "未提取到具体必须修复项" } }) === false &&
+    hasRealFixPending({ reviewPending: { fixSection: "", fixSectionFull: "- 完整清单" } }) === true &&
+    hasRealFixPending({ reviewPending: { fixSection: "  " } }) === false &&
+    hasRealFixPending({}) === false);
+  const sBudgetInc = mk([], 2);
+  sBudgetInc.reviewRounds = 1;
+  sBudgetInc.reviewPending = { kind: "review-budget", editVersion: 0, codeEditV: 2, fixSection: "预算耗尽" };
+  await settleReviewOutcome(sBudgetInc, "裁决不可解析", "key-budget-inc", null);
+  t("inconclusive 不把 review-budget 状态说明沉淀为前轮残余",
+    !(sBudgetInc.degradations ?? []).some((d) => String(d).includes("前轮残余未确认修复")));
+  const sBudgetErr = mk([], 3);
+  sBudgetErr.reviewRounds = 1;
+  sBudgetErr.reviewPending = { kind: "review-budget", editVersion: 0, codeEditV: 3, fixSection: "预算耗尽" };
+  await settleReviewError(sBudgetErr, new Error("boom"), null);
+  t("执行异常不把 review-budget 状态说明沉淀为前轮残余",
+    !(sBudgetErr.degradations ?? []).some((d) => String(d).includes("前轮残余必须修复项未确认修复")));
+  const sBudgetReq = mk([], 4);
+  sBudgetReq.reviewPending = { kind: "review-budget", editVersion: 0, codeEditV: 4, fixSection: "预算耗尽" };
+  const reqFb = [];
+  await mod._export.requireUnreviewedAcceptance(sBudgetReq, (t) => reqFb.push(t), 4, "测试未审");
+  t("requireUnreviewedAcceptance 覆盖 review-budget 时不计作覆盖前轮 FAIL",
+    !(sBudgetReq.degradations ?? []).some((d) => String(d).includes("覆盖前轮 FAIL")) &&
+    sBudgetReq.reviewPending?.kind === "unreviewed");
 }
 {
   // 2026-10-27 fail-open 收口：连续第 2 次不可解析/执行异常不再静默放行，
@@ -530,6 +604,33 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   t("FAIL 轮次达限放行三副作用齐备：残余沉淀 + 账本留痕（recordDegradation）",
     (smax2.degradations ?? []).some((d) => String(d).includes("按上限放行")) &&
     (smax2.degradations ?? []).some((d) => String(d).includes("残余")));
+  // 自动 FAIL 覆盖 pending 前保留旧真实残余（人工列出的必修项不得在下一轮自动审查后无痕丢失）
+  const sMergeAuto = mk([], 2);
+  sMergeAuto.reviewPending = { editVersion: 0, codeEditV: 2, verdictLine: "手动 FAIL", fixSection: "- 旧人工 A", fixSectionFull: "- 旧人工 A" };
+  await settleReviewOutcome(sMergeAuto, "## 裁决\n不通过\n\n## 必须修复项\n- 新自动 B", "kmerge", null, 2);
+  const mergedAuto = String(sMergeAuto.reviewPending?.fixSectionFull ?? "");
+  t("自动普通 FAIL 合并既有真实 pending：旧人工必修项不丢失且新项仍阻断",
+    mergedAuto.includes("旧人工 A") && mergedAuto.includes("新自动 B") &&
+    hasRealFixPending(sMergeAuto) === true && reviewPendingBlocks(sMergeAuto) === true);
+  // 达限放行：回注与残余沉淀使用 fixSectionFull 全文，不用 600 字截断稿；并保留旧 pending
+  const sLongMax = mk([], 2);
+  sLongMax.reviewRounds = 1;
+  sLongMax.reviewPending = { editVersion: 0, codeEditV: 2, verdictLine: "旧", fixSection: "- 旧残余 A", fixSectionFull: "- 旧残余 A" };
+  const longMaxOut = { output: "" };
+  await settleReviewOutcome(sLongMax, `## 裁决\n不通过\n\n## 必须修复项\n- ${"长".repeat(800)}尾部Z`, "klongmax", longMaxOut, 2);
+  t("上限放行回注保留超长清单全文尾部（fixSectionFull），并合并既有残余",
+    longMaxOut.output.includes("尾部Z") && longMaxOut.output.includes("旧残余 A") &&
+    longMaxOut.output.includes("长".repeat(800)));
+  const sMaxPlaceholder = mk([], 2);
+  sMaxPlaceholder.reviewRounds = 1;
+  sMaxPlaceholder.reviewPending = null;
+  sMaxPlaceholder.reviewCache = null;
+  const maxPlaceholderOut = { output: "" };
+  await settleReviewOutcome(sMaxPlaceholder, "## 裁决\n不通过\n\n## 必须修复项\n无", "kmaxplaceholder", maxPlaceholderOut, 2);
+  t("上限放行且必须修复项为占位：不以「无」冒充残余，回注人工复核提示",
+    maxPlaceholderOut.output.includes("未提供具体的「必须修复项」") &&
+    !/残余必须修复项[^\n]*\n无\s*$/.test(maxPlaceholderOut.output) &&
+    (sMaxPlaceholder.degradations ?? []).some((d) => String(d).includes("未提供具体的「必须修复项」")));
   t("consumedFailNeedsRerun：已结算 FAIL 裁决需重启下一轮", consumedFailNeedsRerun({ ok: true, v: vFail }) === true);
   t("consumedFailNeedsRerun：PASS 裁决不重启", consumedFailNeedsRerun({ ok: true, v: vPass }) === false);
   t("consumedFailNeedsRerun：执行异常不重启（fail-open 一次为限）", consumedFailNeedsRerun({ ok: false, e: new Error("x") }) === false);
@@ -803,11 +904,19 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   const base = { commands: [], edited: new Set([f]) };
   const first = await reviewSubject(tmp, { ...base, reviewRounds: 0 }, "a.ts");
   const second = await reviewSubject(tmp, { ...base, reviewRounds: 1, reviewPending: { fixSection: "- 修 A 的空指针" } }, "a.ts");
+  const manualFirst = await reviewSubject(tmp, { ...base, reviewRounds: 0, reviewPending: { fixSection: "- 手动 FAIL 必修项" } }, "a.ts");
+  const longPending = await reviewSubject(tmp, { ...base, reviewPending: { fixSection: "- 短摘要", fixSectionFull: `- ${"长".repeat(700)}\n- 完整尾部 Z` } }, "a.ts");
   const unreviewed = await reviewSubject(tmp, { ...base, reviewRounds: 1, reviewPending: { kind: "unreviewed", fixSection: "- 修 A" } }, "a.ts");
-  t("二轮 reviewSubject 注入上轮必修项；首轮与 unreviewed 标记不注入", () =>
+  const budgetPending = await reviewSubject(tmp, { ...base, reviewRounds: 1, reviewPending: { kind: "review-budget", fixSection: "预算耗尽" } }, "a.ts");
+  const placeholderPending = await reviewSubject(tmp, { ...base, reviewRounds: 1, reviewPending: { fixIsPlaceholder: true, fixSection: "未提取到具体必须修复项" } }, "a.ts");
+  t("具体 FAIL pending 注入（含手动 FAIL 重置轮次后与 full 长清单）；首轮与 unreviewed/review-budget/占位标记不注入", () =>
     !first.includes("上一轮审查的必须修复项") &&
     second.includes("上一轮审查的必须修复项") && second.includes("- 修 A 的空指针") &&
-    !unreviewed.includes("上一轮审查的必须修复项"));
+    manualFirst.includes("上一轮审查的必须修复项") && manualFirst.includes("- 手动 FAIL 必修项") &&
+    longPending.includes("完整尾部 Z") &&
+    !unreviewed.includes("上一轮审查的必须修复项") &&
+    !budgetPending.includes("上一轮审查的必须修复项") &&
+    !placeholderPending.includes("上一轮审查的必须修复项"));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -868,8 +977,8 @@ t("diagCovers：文档编辑不数（editVersion 变但 codeEditV 不变）→ �
   const fpCfg = (dual_review) => ({ options: { dual_review } });
   const fpA = await drT.reviewerFingerprint(fpCfg({ positive: "m-a", negative: "m-b", aggregator: "m-c" }));
   t("指纹含版本与模型路由（含 fallback 空位）", /^v=\S+\|p=m-a\|pf=\|n=m-b\|nf=\|a=m-c\|af=$/.test(fpA));
-  t("让位/回试/标注协议已递增审查器版本（旧协议缓存失效）",
-    fpA.startsWith("v=dr-2026-12-11.2|"));
+  t("提示词协议修订已递增审查器版本（旧协议缓存失效）",
+    fpA.startsWith("v=dr-2026-12-22.1|"));
   t("换任一模型 → 指纹变（缓存即失效）",
     fpA !== (await drT.reviewerFingerprint(fpCfg({ positive: "m-x", negative: "m-b", aggregator: "m-c" }))));
   t("换 fallback → 指纹变（兜底路由同样参与缓存键）",
@@ -976,8 +1085,12 @@ t("residualFixupLine：空残余项 → null（不沉淀）", residualFixupLine(
 t("residualFixupLine：纯空白残余项 → null", residualFixupLine("  \n \t ", "salt") === null);
 t("residualFixupLine：内容相同盐不同 → key 不同（不同轮次各留一行）",
   residualFixupLine("修 A", "s1") !== residualFixupLine("修 A", "s2"));
-t("residualFixupLine：超长残余截断 600（与 reviewPending 同口径）",
-  residualFixupLine("x".repeat(2000), "salt").length < 800);
+t("residualFixupLine：超长残余正文含截断标注 ≤600 码点并显式标注（与 reviewPending 同口径）", (() => {
+  const line = residualFixupLine("😀".repeat(2000), "salt");
+  const marker = "）:: ";
+  const body = line.slice(line.lastIndexOf(marker) + marker.length);
+  return Array.from(body).length <= 600 && line.includes("已截断") && line.includes("原文共 2000 字符");
+})());
 t("insertUnderHeading：Open Questions 段末追加（不进下一段）", (() => {
   const md = "# Project Memory\n\n## Facts\n\n## Open Questions\n\n## Constraints\n";
   const next = insertUnderHeading(md, "## Open Questions", "- review_residual_x :: 待跟进");
@@ -1171,9 +1284,55 @@ t("staleDeployOf：任一侧指纹不可得 → 恒 false（fail-open，检测�
 }
 
 // ── ⑧ persistResidualFixup 触达路径的纯函数前提（fixSection 形态不变，回归保护）──
-t("parseReviewVerdict：fixSection 截断 600（沉淀素材同口径）", (() => {
+t("parseReviewVerdict：fixSection 摘要截断 600，fixSectionFull 保留完整清单", (() => {
   const v = parseReviewVerdict(`## 裁决\n不通过\n\n## 必须修复项\n- ${"x".repeat(2000)}`);
-  return v.fixSection.length <= 600;
+  return v.fixSection.length <= 600 && v.fixSectionFull.length > 2000;
+})());
+t("mergeFixEntries：仅在判空用 trim，首尾空白原文保留且不误判相同", (() => {
+  const merged = mergeFixEntries("A", " A ");
+  const equal = mergeFixEntries("A", "A");
+  const onlyOld = mergeFixEntries("  B  ", "   ");
+  return merged.startsWith("【既有未闭环项】\nA\n") && merged.endsWith(" A ") &&
+    equal === "A" && onlyOld === "  B  ";
+})());
+t("isPlaceholderFix：编号/多行/复合否定占位识别，具体条目不被误判", (() => {
+  return isPlaceholderFix("1. 无需修复") &&
+    isPlaceholderFix("没有必须修复项") &&
+    isPlaceholderFix("无需任何修复") &&
+    isPlaceholderFix("无需修复\n无需修复") &&
+    isPlaceholderFix("无具体必修项") &&
+    isPlaceholderFix("无必须修复项") &&
+    isPlaceholderFix("暂无必须修复项") &&
+    isPlaceholderFix("（无）") &&
+    isPlaceholderFix("N/A") &&
+    isPlaceholderFix("无需修改") &&
+    isPlaceholderFix("无新增必须修复项") &&
+    isPlaceholderFix("无（本次无必修项）") &&
+    isPlaceholderFix("无（本次审查无必须修复项）") &&
+    isPlaceholderFix("无问题") &&
+    isPlaceholderFix("暂无问题") &&
+    isPlaceholderFix("没有需要修改") &&
+    isPlaceholderFix("无遗漏") &&
+    isPlaceholderFix("不适用") &&
+    isPlaceholderFix("无（审查通过）") &&
+    isPlaceholderFix("暂不需要修复") &&
+    isPlaceholderFix("暂无需要修改的项") &&
+    isPlaceholderFix("未发现必须修复项") &&
+    isPlaceholderFix("无待修复项") &&
+    !isPlaceholderFix("需要修复") &&
+    !isPlaceholderFix("须修改") &&
+    !isPlaceholderFix("暂无修复") &&
+    !isPlaceholderFix("没有修复") &&
+    !isPlaceholderFix("未发现修复方案") &&
+    !isPlaceholderFix("暂无需要修改的权限校验") &&
+    !isPlaceholderFix("无待修复方案") &&
+    !isPlaceholderFix("无（没通过）") &&
+    !isPlaceholderFix("修复 Parse 空指针") &&
+    !isPlaceholderFix("无需修复，但需补充权限校验") &&
+    !isPlaceholderFix("（修复 Parse 空指针）") &&
+    !isPlaceholderFix("无（但必须修复权限绕过）") &&
+    !isPlaceholderFix("无（无需修改X模块）") &&
+    !isPlaceholderFix("无（需补充权限校验）");
 })());
 t("insertUnderHeading：段前无空行（文件头紧贴）→ 追加不劈段", (() => {
   const md = "# P\n## Open Questions\n";
@@ -1244,6 +1403,29 @@ t("reviewEntryDue：缺标记回退等值启发（red 未带 outcome → failedA
   reviewEntryDue(red({})) === true && reviewEntryDue(red({ reviewFailedCount: 2 })) === false);
 t("reviewEntryDue：普通 FAIL 轮1 pending（未终态、未写 outcome）修复后新编辑 → true（C1 分流无条件重审）",
   reviewEntryDue({ codeEditV: 6, dualReviewed: false, dualReviewedAtCodeEditV: 3, reviewFailedAtCodeEditV: 0, reviewLastOutcome: null, reviewFailedCount: 0 }) === true);
+
+// ── 手动 dual_review 进程内预算终态（dr-2026-12-21.1）：纯函数矩阵 ──
+const budgetUntil = Date.now() + 60_000;
+const budgetState = (over) => ({ codeEditV: 2, reviewBudgetUntil: budgetUntil, reviewBudgetCodeEditV: 2, ...over });
+const reviewBudgetActiveFn = mod._export.reviewBudgetActive;
+t("reviewBudgetActive：until>now 且版本对齐 → true", reviewBudgetActiveFn(budgetState({})) === true);
+t("reviewBudgetActive：到期（until<=now）→ false", reviewBudgetActiveFn(budgetState({}), budgetUntil) === false);
+t("reviewBudgetActive：新代码编辑（codeEditV 前进）→ false", reviewBudgetActiveFn(budgetState({ codeEditV: 3 })) === false);
+t("reviewBudgetActive：null/缺字段/非法 until → false",
+  reviewBudgetActiveFn(null) === false && reviewBudgetActiveFn({}) === false &&
+  reviewBudgetActiveFn({ codeEditV: 1, reviewBudgetCodeEditV: 1, reviewBudgetUntil: "bad" }) === false);
+t("reviewEntryDue：预算 active → false（停止模型自动入口）",
+  reviewEntryDue({ dualReviewed: false, codeEditV: 2, reviewBudgetUntil: budgetUntil, reviewBudgetCodeEditV: 2 }) === false);
+t("reviewEntryDue：预算到期恢复原规则（未审 → true）",
+  reviewEntryDue({ dualReviewed: false, codeEditV: 2, reviewBudgetUntil: Date.now() - 1, reviewBudgetCodeEditV: 2 }) === true);
+t("reviewEntryDue：新代码编辑后预算失效恢复原规则（未审 → true）",
+  reviewEntryDue({ dualReviewed: false, codeEditV: 3, reviewBudgetUntil: budgetUntil, reviewBudgetCodeEditV: 2 }) === true);
+const bpState = (over) => ({ codeEditV: 2, reviewBudgetUntil: budgetUntil, reviewBudgetCodeEditV: 2, reviewPending: { kind: "review-budget", editVersion: 0, codeEditV: 2, verdictLine: "x", fixSection: "x" }, ...over });
+t("reviewPendingBlocks：review-budget active → true", reviewPendingBlocks(bpState({})) === true);
+t("reviewPendingBlocks：review-budget 到期 / 新代码编辑 → false（不误伤其它 pending 语义）",
+  reviewPendingBlocks(bpState({ reviewBudgetUntil: Date.now() - 1 })) === false &&
+  reviewPendingBlocks(bpState({ codeEditV: 3 })) === false &&
+  reviewPendingBlocks({ codeEditV: 2, reviewPending: { kind: "fail", editVersion: 0, codeEditV: 2 } }) === true);
 
 // ── 修复 F：unreviewedMarkerLine（连续失败达上限的持久留痕格式）──
 t("unreviewedMarkerLine：review_unreviewed_<date> 前缀 + 补审指引", (() => {
@@ -1536,6 +1718,9 @@ t("reviewFailPrefix：负数/NaN 非法值走判空分支", reviewFailPrefix({ r
   sManualFail.dualReviewed = true;
   sManualFail.dualReviewedAtCodeEditV = sManualFail.codeEditV;
   sManualFail.reviewLastOutcome = "pass";
+  sManualFail.reviewFailedCount = 2;
+  sManualFail.reviewFailedAtCodeEditV = sManualFail.codeEditV;
+  sManualFail.reviewFailedAtRound = 1;
   sManualFail.reviewCache = { key: "same-subject", verdict: "## 裁决\n通过\n\n## 必须修复项\n无" };
   sManualFail.reviewGen = 7;
   sManualFail.reviewInFlight = { key: "old", gen: 7, promise: Promise.resolve({ ok: true }), startedAt: Date.now() };
@@ -1543,9 +1728,12 @@ t("reviewFailPrefix：负数/NaN 非法值走判空分支", reviewFailPrefix({ r
     { tool: "dual_review", sessionID: "t-manual-fail-cache", args: { subject: "same diff" } },
     { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修复真实回归" },
   );
-  t("人工 FAIL 撤销旧自动 PASS：清缓存/在途并递增世代，允许同素材自动重审",
+  t("人工 FAIL 撤销旧自动 PASS/失败计数：清缓存/在途并递增世代，允许同素材自动重审",
     sManualFail.reviewCache === null && sManualFail.reviewInFlight === null && sManualFail.reviewGen === 8 &&
-    sManualFail.dualReviewed === false && reviewEntryDue(sManualFail) === true);
+    sManualFail.dualReviewed === false && sManualFail.reviewFailedCount === 0 &&
+    sManualFail.reviewFailedAtCodeEditV === 0 && sManualFail.reviewLastOutcome === null &&
+    sManualFail.reviewPending?.fixSection?.includes("修复真实回归") &&
+    reviewEntryDue(sManualFail) === true);
 
   const unknownSid = "t-unknown-single-isolation";
   await hooks["tool.execute.after"](
@@ -1587,6 +1775,8 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
   typeof mod._export?.unreviewedMarkerLine === "function" &&
   typeof mod._export?.driftCheckDue === "function" &&
   typeof mod._export?.eslintConfigIn === "function");
+t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
+  typeof mod._export?.reviewBudgetActive === "function");
 
 // ── C1 修复回归（2026-09-27 查漏补缺）：手动 dual_review 豁免绑定 dualReviewedAtCodeEditV ──
 // 漏洞：手动补审置 dualReviewed=true 后继续编辑代码，交付节点 !s.dualReviewed 已为 false →
@@ -1644,6 +1834,328 @@ t("vE2 契约：_export 含 F/B/C/G 修复新纯函数（reviewRetryAllowed/revi
   const sAfterFail = mod._export.bucketOf({ sessionID: sessC1 });
   t("C1：手动 FAIL 裁决撤销旧 dualReviewed，交付节点可重新自动审查",
     sAfterFail?.dualReviewed === false);
+  t("C1：手动 FAIL 写入当前版本 FAIL pending（具体必修项可被阻断文案展示）",
+    sAfterFail?.reviewPending?.codeEditV === sAfterFail?.codeEditV &&
+    String(sAfterFail?.reviewPending?.fixSection ?? "").includes("修 X") &&
+    reviewPendingBlocks(sAfterFail) === true);
+}
+
+// ── 手动 dual_review 进程内预算终态：钩子集成（dr-2026-12-21.1） ──
+{
+  const qgFactoryB = mod.QualityGate ?? mod.default;
+  const hooksB = await qgFactoryB({ directory: ROOT });
+  const budgetOut = (over = {}) => JSON.stringify({
+    source: "dual-review.manual-budget",
+    status: "budget_exhausted",
+    scope: "subject",
+    retryAfterMs: 60_000,
+    message: "停止主动复审",
+    ...over,
+  });
+
+  // fresh PASS 不被 budget 输出撤销（但记账）
+  const sidFresh = "t-budget-fresh-pass";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidFresh, args: { filePath: "src/auth/fresh.ts" } }, { output: "" });
+  const sFreshBudget = mod._export.bucketOf({ sessionID: sidFresh });
+  sFreshBudget.dualReviewed = true;
+  sFreshBudget.dualReviewedAtCodeEditV = sFreshBudget.codeEditV;
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidFresh, args: { subject: "budget" } }, { output: budgetOut() });
+  t("预算耗尽 fresh PASS 不撤销：dualReviewed/版本保持、无 budget pending、预算未激活",
+    sFreshBudget.dualReviewed === true && sFreshBudget.dualReviewedAtCodeEditV === sFreshBudget.codeEditV &&
+    !sFreshBudget.reviewPending && sFreshBudget.reviewBudgetUntil === 0 &&
+    reviewBudgetActiveFn(sFreshBudget) === false);
+  t("预算耗尽入降级账本（记账但不当 pass）",
+    (sFreshBudget.degradations ?? []).some((d) => String(d).includes("预算耗尽")));
+
+  // 非 fresh PASS：写终态 + budget pending
+  const sidTerm = "t-budget-terminal";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidTerm, args: { filePath: "src/auth/terminal.ts" } }, { output: "" });
+  const sTerm0 = mod._export.bucketOf({ sessionID: sidTerm });
+  sTerm0.reviewInFlight = { stale: true };
+  sTerm0.reviewCache = { key: "old", verdict: "old" };
+  const genBeforeTerm = sTerm0.reviewGen ?? 0;
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidTerm, args: { subject: "budget" } }, { output: budgetOut() });
+  const sTerm = mod._export.bucketOf({ sessionID: sidTerm });
+  const nowTerm = Date.now();
+  t("非 fresh PASS 收到 budget_exhausted：绑定版本写 reviewBudgetUntil + review-budget pending",
+    sTerm.reviewBudgetCodeEditV === sTerm.codeEditV && sTerm.reviewBudgetUntil > nowTerm &&
+    sTerm.reviewBudgetUntil <= nowTerm + 60_000 + 1000 &&
+    sTerm.reviewPending?.kind === "review-budget" && sTerm.reviewPending?.codeEditV === sTerm.codeEditV &&
+    /停止模型复审/.test(sTerm.reviewPending?.fixSection ?? "") &&
+    /review-accepted/.test(sTerm.reviewPending?.fixSection ?? ""));
+  t("预算终态取代在途自动审查：失效在途指针/缓存并递增世代",
+    sTerm.reviewInFlight === null && sTerm.reviewCache === null && (sTerm.reviewGen ?? 0) === genBeforeTerm + 1);
+  t("非 fresh budget 终态：reviewBudgetActive/reviewPendingBlocks=true、reviewEntryDue=false、不置 dualReviewed",
+    reviewBudgetActiveFn(sTerm) === true && reviewPendingBlocks(sTerm) === true &&
+    reviewEntryDue(sTerm) === false && sTerm.dualReviewed !== true);
+
+  // global-window 终态复用同一路径：记账 scope、阻断，retryAfterMs=1 钳到 1000ms 下限。
+  const sidGlobal = "t-budget-global-window";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidGlobal, args: { filePath: "src/auth/global-window.ts" } }, { output: "" });
+  const beforeGlobal = Date.now();
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidGlobal, args: { subject: "budget" } },
+    { output: budgetOut({ scope: "global-window", retryAfterMs: 1 }) });
+  const afterGlobal = Date.now();
+  const sGlobal = mod._export.bucketOf({ sessionID: sidGlobal });
+  t("global-window budget 终态：review-budget pending/阻断生效、记账 scope=global-window、retryAfterMs=1 钳到 1000ms 下限",
+    reviewBudgetActiveFn(sGlobal) === true && reviewPendingBlocks(sGlobal) === true &&
+    sGlobal.reviewPending?.kind === "review-budget" && sGlobal.dualReviewed !== true &&
+    sGlobal.reviewBudgetUntil >= beforeGlobal + 1000 && sGlobal.reviewBudgetUntil <= afterGlobal + 1000 &&
+    (sGlobal.degradations ?? []).some((d) => String(d).includes("scope=global-window")));
+
+  // retryAfterMs 钳位：超大 → 30min；1ms → 1000ms 下限；非正/非法/缺省 → 30min
+  const sidClampBig = "t-budget-clamp-big";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidClampBig, args: { filePath: "src/auth/clamp-big.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidClampBig, args: { subject: "budget" } }, { output: budgetOut({ retryAfterMs: 24 * 60 * 60 * 1000 }) });
+  const sClampBig = mod._export.bucketOf({ sessionID: sidClampBig });
+  t("retryAfterMs 超大钳到 30min 上限",
+    sClampBig.reviewBudgetUntil <= Date.now() + 30 * 60_000 + 1000 && sClampBig.reviewBudgetUntil > Date.now() + 29 * 60_000);
+  const sidClampBad = "t-budget-clamp-bad";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidClampBad, args: { filePath: "src/auth/clamp-bad.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidClampBad, args: { subject: "budget" } }, { output: budgetOut({ retryAfterMs: "bad" }) });
+  const sClampBad = mod._export.bucketOf({ sessionID: sidClampBad });
+  t("retryAfterMs 缺省/非法 → 最多 30min 兜底",
+    sClampBad.reviewBudgetUntil <= Date.now() + 30 * 60_000 + 1000 && sClampBad.reviewBudgetUntil > Date.now() + 29 * 60_000);
+  // 非正/缺省 retryAfterMs 一律走 30min 兜底（0、负数、字段缺失）。
+  let clampFallbackOk = true;
+  for (const [label, retry] of [["zero", 0], ["neg", -5], ["missing", undefined]]) {
+    const sid = `t-budget-clamp-fallback-${label}`;
+    await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sid, args: { filePath: `src/auth/clamp-${label}.ts` } }, { output: "" });
+    const before = Date.now();
+    await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sid, args: { subject: "budget" } }, { output: budgetOut({ retryAfterMs: retry }) });
+    const after = Date.now();
+    const s = mod._export.bucketOf({ sessionID: sid });
+    if (!(s.reviewBudgetUntil >= before + 30 * 60_000 && s.reviewBudgetUntil <= after + 30 * 60_000)) clampFallbackOk = false;
+  }
+  t("retryAfterMs 非正/缺省 → 30min 兜底（0/-5/缺失字段）", clampFallbackOk);
+
+  // 已有其它 pending 保留，预算终态独立置位；before 保持原 pending 文案
+  const sidKeep = "t-budget-keep-pending";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidKeep, args: { filePath: "src/auth/keep-pending.ts" } }, { output: "" });
+  const sKeep = mod._export.bucketOf({ sessionID: sidKeep });
+  sKeep.reviewPending = { kind: "unreviewed", editVersion: 0, codeEditV: 0, verdictLine: "旧未审", fixSection: "旧的未审处置" };
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidKeep, args: { subject: "budget" } }, { output: budgetOut() });
+  t("已有其它 reviewPending 保留原语义（不被 budget pending 覆盖），预算终态独立置位",
+    sKeep.reviewPending.kind === "unreviewed" && sKeep.reviewPending.fixSection === "旧的未审处置" &&
+    reviewBudgetActiveFn(sKeep) === true && reviewEntryDue(sKeep) === false);
+  let keepErr = "";
+  try {
+    await hooksB["tool.execute.before"]({ tool: "todowrite", sessionID: sidKeep, args: { todos: [{ content: "done", status: "completed" }] } }, {});
+  } catch (e) { keepErr = String(e?.message ?? e); }
+  t("before 预算与其它 pending 并存：保留原 pending 阻断语义（非预算终态文案）",
+    keepErr.includes("层 3 闭环") && !keepErr.includes("审查预算终态"));
+
+  // 到期恢复
+  const sidExpire = "t-budget-expire";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidExpire, args: { filePath: "src/auth/expire.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidExpire, args: { subject: "budget" } }, { output: budgetOut() });
+  const sExpire = mod._export.bucketOf({ sessionID: sidExpire });
+  const expireWasActive = reviewBudgetActiveFn(sExpire);
+  sExpire.reviewBudgetUntil = Date.now() - 1;
+  t("预算窗口到期：终态失效，reviewEntryDue/reviewPendingBlocks 按原规则恢复",
+    expireWasActive === true && reviewBudgetActiveFn(sExpire) === false &&
+    reviewPendingBlocks(sExpire) === false && reviewEntryDue(sExpire) === true);
+
+  // 新代码编辑恢复
+  const sidNewEdit = "t-budget-new-edit";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidNewEdit, args: { filePath: "src/auth/new-edit.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidNewEdit, args: { subject: "budget" } }, { output: budgetOut() });
+  const sNewEdit = mod._export.bucketOf({ sessionID: sidNewEdit });
+  const prevV = sNewEdit.codeEditV;
+  const activeBeforeEdit = reviewBudgetActiveFn(sNewEdit);
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidNewEdit, args: { filePath: "src/auth/new-edit2.ts" } }, { output: "" });
+  t("新代码编辑后预算终态失效：reviewBudgetActive/reviewPendingBlocks=false、reviewEntryDue 恢复 true",
+    activeBeforeEdit === true && sNewEdit.codeEditV === prevV + 1 &&
+    reviewBudgetActiveFn(sNewEdit) === false && reviewPendingBlocks(sNewEdit) === false && reviewEntryDue(sNewEdit) === true);
+
+  // before 复杂交付阻断 + 文案 + 当前版本 review-accepted 出口
+  const sidBefore = "t-budget-before";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidBefore, args: { filePath: "src/auth/before.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "bash", sessionID: sidBefore, args: { command: "npm test" } }, { output: "", exitCode: 0 });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidBefore, args: { subject: "budget" } }, { output: budgetOut() });
+  const sBefore = mod._export.bucketOf({ sessionID: sidBefore });
+  t("before 前置：预算终态 active", reviewBudgetActiveFn(sBefore) === true);
+  const beforeInput = { tool: "todowrite", sessionID: sidBefore, args: { todos: [{ content: "完成复杂交付", status: "completed" }] } };
+  let beforeErr = "";
+  try { await hooksB["tool.execute.before"](beforeInput, {}); } catch (e) { beforeErr = String(e?.message ?? e); }
+  t("before 复杂交付遇 active budget pending 且无当前版本 review-accepted → 阻断；文案给人工复核/review-accepted 且不误导自动重审",
+    beforeErr.includes("[quality-gate]") && beforeErr.includes("预算") && beforeErr.includes("人工复核") &&
+    beforeErr.includes("review-accepted") && !/将自动触发第/.test(beforeErr) && !/立即自动/.test(beforeErr));
+  await hooksB["tool.execute.after"]({ tool: "bash", sessionID: sidBefore, args: { command: 'echo "review-accepted: 接受残余风险"' } }, { output: "", exitCode: 0 });
+  let afterAcceptErr = "";
+  try { await hooksB["tool.execute.before"](beforeInput, {}); } catch (e) { afterAcceptErr = String(e?.message ?? e); }
+  t("before 预算阻断：当前代码版本 echo review-accepted 后放行（hasAcceptMarker 出口不变）",
+    afterAcceptErr === "");
+
+  // 手动有效 PASS 清预算终态
+  const sidPassClear = "t-budget-pass-clear";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidPassClear, args: { filePath: "src/auth/pass-clear.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidPassClear, args: { subject: "budget" } }, { output: budgetOut() });
+  const sPassClear = mod._export.bucketOf({ sessionID: sidPassClear });
+  sPassClear.reviewRounds = 1;
+  const budgetWasActive = reviewBudgetActiveFn(sPassClear);
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidPassClear, args: { subject: "pass" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n\n## 必须修复项\n无" });
+  t("手动有效 PASS 清 reviewBudgetUntil=0、预算终态解除、reviewRounds 复位",
+    budgetWasActive === true && sPassClear.reviewBudgetUntil === 0 &&
+    reviewBudgetActiveFn(sPassClear) === false && sPassClear.reviewPending === null &&
+    sPassClear.reviewRounds === 0 && sPassClear.reviewBudgetCodeEditV === 0);
+
+  // 预算终态后手动 FAIL：必须落具体 FAIL pending 并解除预算终态，不能只给「预算耗尽」提示
+  const sidBudgetFail = "t-budget-manual-fail";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidBudgetFail, args: { filePath: "src/auth/manual-fail.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidBudgetFail, args: { subject: "budget" } }, { output: budgetOut() });
+  const sBudgetFail0 = mod._export.bucketOf({ sessionID: sidBudgetFail });
+  const wasBudgetActive = reviewBudgetActiveFn(sBudgetFail0);
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidBudgetFail, args: { subject: "manual fail" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修具体 X" });
+  const sBudgetFail = mod._export.bucketOf({ sessionID: sidBudgetFail });
+  t("预算终态后手动 FAIL：写入含具体必修项的普通 FAIL pending，清除预算终态",
+    wasBudgetActive === true && sBudgetFail.reviewBudgetUntil === 0 &&
+    reviewBudgetActiveFn(sBudgetFail) === false &&
+    sBudgetFail.reviewPending?.kind !== "review-budget" &&
+    String(sBudgetFail.reviewPending?.fixSection ?? "").includes("修具体 X") &&
+    sBudgetFail.reviewPending?.codeEditV === sBudgetFail.codeEditV &&
+    sBudgetFail.dualReviewed === false);
+  let budgetFailErr = "";
+  try {
+    await hooksB["tool.execute.before"](
+      { tool: "todowrite", sessionID: sidBudgetFail, args: { todos: [{ content: "完成复杂交付", status: "completed" }] } }, {});
+  } catch (e) { budgetFailErr = String(e?.message ?? e); }
+  t("手动 FAIL pending 阻断文案给出具体必修项，而非预算耗尽提示",
+    budgetFailErr.includes("层 3 闭环") && budgetFailErr.includes("修具体 X") && !budgetFailErr.includes("审查预算终态"));
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidBudgetFail, args: { filePath: "src/auth/manual-fail2.ts" } }, { output: "" });
+  t("手动 FAIL 后修复新代码版本：pending 与预算均失效，恢复自动重审资格",
+    reviewPendingBlocks(sBudgetFail) === false && reviewBudgetActiveFn(sBudgetFail) === false &&
+    reviewEntryDue(sBudgetFail) === true);
+
+  // 手动 FAIL 但「必须修复项」为无/缺段：仍阻断当前版本，但占位不冒充真实残余
+  const sidFailPlaceholder = "t-manual-fail-placeholder";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidFailPlaceholder, args: { filePath: "src/auth/manual-fail-placeholder.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidFailPlaceholder, args: { subject: "manual fail no fix" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n无" });
+  const sFailPlaceholder = mod._export.bucketOf({ sessionID: sidFailPlaceholder });
+  t("手动 FAIL 缺具体必修项：pending 阻断当前版本但标占位，不计真实残余",
+    reviewPendingBlocks(sFailPlaceholder) === true &&
+    sFailPlaceholder.reviewPending?.fixIsPlaceholder === true &&
+    hasRealFixPending(sFailPlaceholder) === false);
+
+  // 已有真实 FAIL pending：新手动 FAIL 占位不得覆盖旧项；新具体清单与旧项合并
+  const sidPreserve = "t-manual-fail-preserve";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidPreserve, args: { filePath: "src/auth/preserve.ts" } }, { output: "" });
+  const sPreserve = mod._export.bucketOf({ sessionID: sidPreserve });
+  sPreserve.reviewPending = { editVersion: 0, codeEditV: sPreserve.codeEditV, verdictLine: "旧 FAIL", fixSection: "- 旧必修 A", fixSectionFull: "- 旧必修 A" };
+  sPreserve.reviewRounds = 1;
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidPreserve, args: { subject: "manual fail no fix" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n无" });
+  t("手动 FAIL 占位保留既有真实 pending，不把旧必修项清零或标占位",
+    sPreserve.reviewPending?.fixIsPlaceholder !== true &&
+    String(sPreserve.reviewPending?.fixSectionFull ?? "").includes("旧必修 A") &&
+    hasRealFixPending(sPreserve) === true);
+
+  // 同一代码版本：手动 FAIL 真实项后紧跟手动 PASS，不得清掉未修的真实 FAIL
+  const sidPassPreserve = "t-manual-pass-preserve-real-fail";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidPassPreserve, args: { filePath: "src/auth/pass-preserve.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidPassPreserve, args: { subject: "manual fail real" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修具体 X" });
+  const sPassPreserve = mod._export.bucketOf({ sessionID: sidPassPreserve });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidPassPreserve, args: { subject: "manual pass same version" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n通过\n## 必须修复项\n无" });
+  t("同代码版本手动 FAIL 真实项后手动 PASS：保留 pending 阻断，不静默清掉未修残余",
+    sPassPreserve.reviewPending !== null && reviewPendingBlocks(sPassPreserve) === true &&
+    hasRealFixPending(sPassPreserve) === true &&
+    String(sPassPreserve.reviewPending?.fixSectionFull ?? "").includes("修具体 X"));
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidPassPreserve, args: { filePath: "src/auth/pass-preserve-fixed.ts" } }, { output: "" });
+  t("保留 pending 后修改代码：pending 失效并恢复自动重审资格",
+    reviewPendingBlocks(sPassPreserve) === false && reviewEntryDue(sPassPreserve) === true);
+
+  // 手动 FAIL 真实项（reviewRounds 清零）后自动审查不可判：仍须沉淀前轮真实残余
+  const sidManualInc = "t-manual-fail-then-inconclusive";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidManualInc, args: { filePath: "src/auth/manual-inc.ts" } }, { output: "" });
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidManualInc, args: { subject: "manual fail then inconclusive" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修具体 X" });
+  const sManualInc = mod._export.bucketOf({ sessionID: sidManualInc });
+  await mod._export.settleReviewOutcome(sManualInc, "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n聚合输出无裁决段", "key-manual-inc", null, sManualInc.codeEditV);
+  t("手动 FAIL 真实项（reviewRounds=0）后自动审查不可判：前轮真实残余不静默丢失",
+    sManualInc.degradations.some((d) => String(d).includes("前轮残余未确认修复") && String(d).includes("修具体 X")));
+
+  const sidMerge = "t-manual-fail-merge";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidMerge, args: { filePath: "src/auth/merge.ts" } }, { output: "" });
+  const sMerge = mod._export.bucketOf({ sessionID: sidMerge });
+  sMerge.reviewPending = { editVersion: 0, codeEditV: sMerge.codeEditV, verdictLine: "旧 FAIL", fixSection: "- 旧必修 A", fixSectionFull: "- 旧必修 A" };
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidMerge, args: { subject: "manual fail new fix" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 新必修 B" });
+  const mergedFix = String(sMerge.reviewPending?.fixSectionFull ?? "");
+  t("手动 FAIL 新具体清单与既有真实 pending 合并，旧项不丢失",
+    mergedFix.includes("旧必修 A") && mergedFix.includes("新必修 B") && hasRealFixPending(sMerge) === true);
+
+  const sidNegCtx = "t-manual-fail-negation";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidNegCtx, args: { filePath: "src/auth/negation.ts" } }, { output: "" });
+  const sNegCtx = mod._export.bucketOf({ sessionID: sidNegCtx });
+  sNegCtx.reviewPending = { editVersion: 0, codeEditV: sNegCtx.codeEditV, verdictLine: "旧 FAIL", fixSection: "补充权限校验", fixSectionFull: "补充权限校验" };
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidNegCtx, args: { subject: "manual fail negation context" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 不要补充权限校验，改为记录告警" });
+  const negFix = String(sNegCtx.reviewPending?.fixSectionFull ?? "");
+  t("手动 FAIL 否定语境子串包含旧项时仍保留旧项与新项（不按子串去重）",
+    negFix.includes("补充权限校验") && negFix.includes("不要补充权限校验") && negFix.includes("改为记录告警"));
+
+  // 无损合并：跨行语境重复行、内部空白、大小写标识符、小数编号均不得被规范化误并
+  const sidLossless = "t-manual-fail-lossless-merge";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidLossless, args: { filePath: "src/auth/lossless.ts" } }, { output: "" });
+  const sLossless = mod._export.bucketOf({ sessionID: sidLossless });
+  const losslessOld = "禁止：\n删除日志\n必须：\n删除日志";
+  sLossless.reviewPending = { editVersion: 0, codeEditV: sLossless.codeEditV, verdictLine: "旧 FAIL", fixSection: losslessOld, fixSectionFull: losslessOld };
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidLossless, args: { subject: "manual fail lossless cross-line" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 记录告警" });
+  const losslessFix = String(sLossless.reviewPending?.fixSectionFull ?? "");
+  t("手动 FAIL 无损合并：跨行语境同名行不丢（删除日志保留两次，禁止/必须/记录告警齐全）",
+    (losslessFix.match(/删除日志/g) ?? []).length === 2 &&
+    losslessFix.includes("禁止：") && losslessFix.includes("必须：") && losslessFix.includes("记录告警"));
+
+  const sidLossless2 = "t-manual-fail-lossless-literals";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidLossless2, args: { filePath: "src/auth/lossless2.ts" } }, { output: "" });
+  const sLossless2 = mod._export.bucketOf({ sessionID: sidLossless2 });
+  const literalOld = '保留 "A B"\n修复 `Parse` 空指针\n3.5 秒超时需调大';
+  sLossless2.reviewPending = { editVersion: 0, codeEditV: sLossless2.codeEditV, verdictLine: "旧 FAIL", fixSection: literalOld, fixSectionFull: literalOld };
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidLossless2, args: { subject: "manual fail lossless literals" } },
+    { output: '## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n保留 "A  B"\n修复 `parse` 空指针\n5 秒超时需调大' });
+  const literalFix = String(sLossless2.reviewPending?.fixSectionFull ?? "");
+  t("手动 FAIL 无损合并：内部空白/大小写标识符/3.5 秒数字前缀碰撞均完整保留",
+    literalFix.includes('保留 "A B"') && literalFix.includes('保留 "A  B"') &&
+    literalFix.includes("修复 `Parse` 空指针") && literalFix.includes("修复 `parse` 空指针") &&
+    literalFix.includes("3.5 秒超时需调大") && literalFix.includes("5 秒超时需调大"));
+
+  const sidNoFixVariants = "t-manual-fail-no-fix-variants";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidNoFixVariants, args: { filePath: "src/auth/no-fix-variants.ts" } }, { output: "" });
+  const sNoFixVariants = mod._export.bucketOf({ sessionID: sidNoFixVariants });
+  let allNoFixPlaceholder = true;
+  for (const label of ["无需修复", "无须修复", "不用修复", "不需要修复", "无需修复项", "暂不需要修复", "暂无需要修改的项", "未发现必须修复项", "无待修复项"]) {
+    sNoFixVariants.reviewPending = null;
+    await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidNoFixVariants, args: { subject: `manual fail ${label}` } },
+      { output: `## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n${label}` });
+    if (sNoFixVariants.reviewPending?.fixIsPlaceholder !== true) allNoFixPlaceholder = false;
+  }
+  t("手动 FAIL 否定占位变体（无需/无须/不用/不需要修复）均按占位处理", allNoFixPlaceholder === true);
+
+  const sidDedupe = "t-manual-fail-dedupe";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidDedupe, args: { filePath: "src/auth/dedupe.ts" } }, { output: "" });
+  const sDedupe = mod._export.bucketOf({ sessionID: sidDedupe });
+  sDedupe.reviewPending = { editVersion: 0, codeEditV: sDedupe.codeEditV, verdictLine: "旧 FAIL", fixSection: "- 修复 A", fixSectionFull: "- 修复 A" };
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidDedupe, args: { subject: "manual fail dedupe exact entry" } },
+    { output: "## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n- 修复 A" });
+  const dedupeLines = String(sDedupe.reviewPending?.fixSectionFull ?? "").split("\n").filter((x) => x.trim() === "- 修复 A");
+  t("手动 FAIL 完全相同条目按规范化条目去重，不重复注入", dedupeLines.length === 1);
+
+  const sidLongFix = "t-manual-fail-long-fix";
+  await hooksB["tool.execute.after"]({ tool: "edit", sessionID: sidLongFix, args: { filePath: "src/auth/long-fix.ts" } }, { output: "" });
+  const longFixText = `- ${"长".repeat(800)}尾部Z`;
+  await hooksB["tool.execute.after"]({ tool: "dual_review", sessionID: sidLongFix, args: { subject: "manual fail long" } },
+    { output: `## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n## 裁决\n不通过\n## 必须修复项\n${longFixText}` });
+  const sLongFix = mod._export.bucketOf({ sessionID: sidLongFix });
+  t("手动 FAIL 长清单：摘要 ≤600、full 完整保留（含尾部 Z），不静默丢项",
+    sLongFix.reviewPending?.fixSection?.length <= 600 &&
+    String(sLongFix.reviewPending?.fixSectionFull ?? "").includes("尾部Z") &&
+    hasRealFixPending(sLongFix) === true);
 }
 
 // ── 回合出口门禁（2026-10-03 收口审计专项）：纯函数矩阵 + 假 client 集成 ──

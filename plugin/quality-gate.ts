@@ -183,7 +183,7 @@ function bucketOf(input) {
     sessions.set(id, s);
     return s;
   }
-  s = { commands: [], reads: [], lastTodos: [], edited: new Set(), fileChecks: new Map(), highRisk: new Set(), dualReviewed: false, dualReviewedAtCodeEditV: 0, planReviewed: false, reviewPending: null, reviewRounds: 0, editVersion: 0, codeEditV: 0, exitContractWarned: false, sleepWarned: false, pendingDiags: new Set(), diagTimer: null, diagBusy: false, diagNotes: new Map(), reviewCache: null, reviewInFlight: null, reviewStarting: false, reviewGen: 0, reviewFailedAtCodeEditV: 0, reviewFailedAtRound: 0, reviewFailedCount: 0, reviewLastOutcome: null, driftChecked: false, highRiskDelegated: false, delegated: [], degradations: [], lastStaleCheck: 0, exitNudges: 0, exitNudgeAt: 0, exitNudgeFp: "", exitGateCapped: false, exitGateInFlight: false, noListNudged: false, lastStatus: "", exitCheckTimer: null, childUnsettled: new Map(), childReg: "", parentIDCache: undefined };
+  s = { commands: [], reads: [], lastTodos: [], edited: new Set(), fileChecks: new Map(), highRisk: new Set(), dualReviewed: false, dualReviewedAtCodeEditV: 0, planReviewed: false, reviewPending: null, reviewRounds: 0, editVersion: 0, codeEditV: 0, reviewBudgetUntil: 0, reviewBudgetCodeEditV: 0, exitContractWarned: false, sleepWarned: false, pendingDiags: new Set(), diagTimer: null, diagBusy: false, diagNotes: new Map(), reviewCache: null, reviewInFlight: null, reviewStarting: false, reviewGen: 0, reviewFailedAtCodeEditV: 0, reviewFailedAtRound: 0, reviewFailedCount: 0, reviewLastOutcome: null, driftChecked: false, highRiskDelegated: false, delegated: [], degradations: [], lastStaleCheck: 0, exitNudges: 0, exitNudgeAt: 0, exitNudgeFp: "", exitGateCapped: false, exitGateInFlight: false, noListNudged: false, lastStatus: "", exitCheckTimer: null, childUnsettled: new Map(), childReg: "", parentIDCache: undefined };
   sessions.set(id, s);
   if (sessions.size > MAX_SESSIONS) {
     // LRU 驱逐前清理挂起的定时器：否则回调会在已脱离 Map 的会话对象上空跑 tsc / 空注入门禁
@@ -579,9 +579,14 @@ function residualFixupLine(fixSection, salt) {
     .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, "").trim())
     .filter(Boolean)
     .join("；");
-  // 按码点截断（UTF-16 slice 会劈裂 surrogate pair → 记忆文件乱码）
-  const body = Array.from(raw).slice(0, 600).join("");
-  if (!body) return null;
+  // 按码点截断（UTF-16 slice 会劈裂 surrogate pair → 记忆文件乱码）；正文含截断标注
+  // 总量 ≤600 码点（与 reviewPending 的 clipFixText 同口径）。
+  const cp = Array.from(raw);
+  if (cp.length === 0) return null;
+  const clipped = cp.length > 600;
+  const note = clipped ? `…（已截断，原文共 ${cp.length} 字符）` : "";
+  const keep = Math.max(1, 600 - Array.from(note).length);
+  const body = (clipped ? cp.slice(0, keep).join("") + note : cp.join(""));
   const date = new Date().toISOString().slice(0, 10);
   const h = createHash("sha1").update(`${salt}\n${body}`).digest("hex").slice(0, 8);
   return `- review_residual_${date}_${h} :: 审查残余必须修复项（层 3 轮次上限放行/显式接受，待跟进）:: ${body}`;
@@ -728,15 +733,71 @@ function invalidateReviewWork(s) {
   s.reviewCache = null;
 }
 
+// 待处理必修项全文：fixSectionFull 保存完整清单（fixSection 保留 ≤600 的兼容摘要/展示），
+// 下轮注入与残余沉淀读全文，避免较长清单被静默截断丢项。
+function pendingFixText(s) {
+  const p = s?.reviewPending;
+  const full = p?.fixSectionFull;
+  if (typeof full === "string" && full.trim()) return full;
+  return String(p?.fixSection ?? "");
+}
+
+function clipCodePoints(text, max) {
+  return Array.from(String(text ?? "")).slice(0, max).join("");
+}
+
+function clipFixText(text, max = 600) {
+  const cp = Array.from(String(text ?? ""));
+  if (cp.length <= max) return cp.join("");
+  const note = "…（已截断）";
+  const keep = Math.max(1, max - Array.from(note).length);
+  return cp.slice(0, keep).join("") + note;
+}
+
+const PLACEHOLDER_TAIL = String.raw`(?:(?:本次|当前|本轮|审查|复核|经?核对|检查)\s*)*(?:(?:暂?无|没(?:有)?|n\/a|none|不适用|暂?不(?:需要?|要|用|必))(?:任何|新增|必须|具体|必修|修改|修复|项|内容|问题|缺陷|遗漏|适用|需|须|\s)*|未发现(?:新增|必须|具体|任何|\s)*(?:问题|缺陷|遗漏|风险|隐患|修复|必修|修改)(?:项|内容)?|(?:审查|复核|检查|核对)\s*通过)`;
+const PLACEHOLDER_LINE_RE = new RegExp(
+  String.raw`^(?:(?:[-*•]|\d{1,3}[.)、])\s*)*(?:无|暂无|none|n\/a|no\s+(?:must[- ]?fix|required|necessary|blocking)\s*(?:items?|issues?|fixes?)?|不适用|无(?:新增|任何)*(?:问题|缺陷|遗漏|风险|隐患)|暂无(?:新增|任何)*(?:问题|缺陷|遗漏|风险|隐患)|没有(?:新增|任何)*(?:问题|缺陷|遗漏|风险|隐患)|未发现(?:新增|必须|具体|任何)*(?:问题|缺陷|遗漏|风险|隐患|修复|必修|修改)(?:项|内容)?|没有(?:任何)?(?:需要?|须)(?:修复|修改)(?:的)?(?:任何)?(?:内容|项)?|暂无(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:项|内容)?|暂?无(?:需|须|用)(?:要|任何)?(?:修复|修改)(?:任何)?(?:的)?(?:项|内容)?|暂?不(?:需要?|要|用|必)(?:修复|修改)(?:任何)?(?:的)?(?:项|内容)?|无待(?:修复|修改|必修)(?:项|内容)?|暂无待(?:修复|修改|必修)(?:项|内容)?|没有待(?:修复|修改|必修)(?:项|内容)?|没有(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:项|内容)?|无(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:项|内容)?)(?:\s*(?:[（(]` + PLACEHOLDER_TAIL + String.raw`[）)]|[.。]))*$`,
+  "i"
+);
+function isPlaceholderFix(text) {
+  const lines = String(text ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return true;
+  return lines.every((line) => {
+    const wrapped = line.match(/^[（(]([\s\S]*)[）)]$/);
+    return PLACEHOLDER_LINE_RE.test(wrapped ? wrapped[1].trim() : line);
+  });
+}
+
+// 合并旧/新必修清单：无法可靠识别多行语境/代码字面量/标识符大小写/小数前缀的条目边界时
+// 保守完整保留双方原文，仅整段完全一致时去重；不做逐行、大小写、空白或编号规范化，
+// 避免跨行否定语境、字符串空白、标识符大小写、3.5 秒等被误并丢项。判空才用 trim，
+// 比较/合并/存储均保留原始首尾空白。
+function mergeFixEntries(oldFix, rawFix) {
+  const oldText = String(oldFix ?? "");
+  const newText = String(rawFix ?? "");
+  if (!oldText.trim()) return newText;
+  if (!newText.trim()) return oldText;
+  if (oldText === newText) return oldText;
+  return `【既有未闭环项】\n${oldText}\n\n【本次手动复审清单】\n${newText}`;
+}
+
+// reviewPending 中的 fixSection 只有普通 FAIL 裁决的具体条目才是可核验残余；
+// unreviewed / review-budget / 占位提示不是可执行必修项，不得注入或沉淀为残余。
+function hasRealFixPending(s) {
+  const p = s?.reviewPending;
+  if (!p || p.kind === "unreviewed" || p.kind === "review-budget") return false;
+  if (p.fixIsPlaceholder === true) return false;
+  const text = pendingFixText(s);
+  return text.trim().length > 0 && !isPlaceholderFix(text);
+}
+
 // 连续审查失败（不可解析/执行异常）达到上限后的收口：不再静默放行。
 // 置 reviewPending 让 before 钩子阻断交付，直到用户显式 review-accepted 或人工补审；
 // dualReviewed 仍置位，避免同一素材继续自动重烧。
 async function requireUnreviewedAcceptance(s, fb, bv, why = "审查连续失败，未能获得可解析裁决") {
   // 单模型不可路由等分支会由 FAIL pending 转为 unreviewed pending。覆盖前先持久化旧的
   // 具体必修项，避免通用“未审”文案抹掉真正需要跟进的 X/Y 残余。
-  const previousFix = s.reviewPending?.kind !== "unreviewed"
-    ? String(s.reviewPending?.fixSection ?? "").trim()
-    : "";
+  const previousFix = hasRealFixPending(s) ? pendingFixText(s) : "";
   if (previousFix) {
     const persisted = await persistResidualSafe(previousFix);
     recordDegradation(
@@ -799,14 +860,18 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
     recordDegradation(s, "双审使用 fallback，按降级复核处理", "至少一席非首选模型；结论不计为完整三族独立交叉验证");
   }
   if (v.inconclusive) {
+    if (reviewStale(s, expectedGen)) return;
     // 上游失败/一路阵亡：首次不阻断（fail-open），连续达上限则阻断到显式接受。
     // ⑧：第 2 轮起 inconclusive 意味着前轮必须修复项未被确认修复——
     // 随放行丢失前先沉淀（轮次上限放行路径同构，只是触发者不同）
-    if (s.reviewRounds > 0 && s.reviewPending?.fixSection) {
-      const persisted = await persistResidualSafe(s.reviewPending.fixSection);
+    if (hasRealFixPending(s)) {
+      const prevFix = pendingFixText(s);
       if (reviewStale(s, expectedGen)) return;
-      recordDegradation(s, `审查第 ${s.reviewRounds + 1} 轮结论不可判或失败，前轮残余未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, s.reviewPending.fixSection);
+      const persisted = await persistResidualSafe(prevFix);
+      if (reviewStale(s, expectedGen)) return;
+      recordDegradation(s, `审查第 ${s.reviewRounds + 1} 轮结论不可判或失败，前轮残余未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, prevFix);
     }
+    if (reviewStale(s, expectedGen)) return;
     s.reviewPending = null; // 无条件清（空 fixSection 防御性清理，防 before 钩子按旧裁决误拦）
     s.dualReviewed = true;
     s.dualReviewedAtCodeEditV = bv; // C1 修复：inconclusive 放行绑定审查启动时版本
@@ -834,11 +899,17 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
       // 查漏补缺二轮（2026-10-16）：放行即解除 before 阻断——reviewPending 残留会让
       // 「已放行」交付仍被旧裁决挡住（todo 未变时只能靠 review-accepted 逃生，与放行
       // 语义矛盾）；残余项已沉淀 Open Questions，可见性由账本回注保证
+      const prevFull = hasRealFixPending(s) ? pendingFixText(s) : "";
       s.reviewPending = null;
+      const newFull = String(v.fixSectionFull ?? v.fixSection ?? "");
+      const concreteNew = newFull.trim().length > 0 && !isPlaceholderFix(newFull);
+      const residualFull = concreteNew
+        ? (prevFull ? mergeFixEntries(prevFull, newFull) : newFull)
+        : (prevFull || "审查未通过，但未提供具体的「必须修复项」；请人工复核裁决输出。");
       // ⑤ 残余项沉淀进项目记忆 Open Questions（fail-open，关闭即忘 → 持久可见）
-      const persisted = await persistResidualSafe(v.fixSection);
+      const persisted = await persistResidualSafe(residualFull);
       if (reviewStale(s, expectedGen)) return;
-      recordDegradation(s, `审查 ${s.reviewRounds} 轮未过按上限放行${persisted ? "（残余项已沉淀项目记忆 Open Questions）" : "（残余项沉淀失败，人工须记录）"}`, v.fixSection);
+      recordDegradation(s, `审查 ${s.reviewRounds} 轮未过按上限放行${persisted ? "（残余项已沉淀项目记忆 Open Questions）" : "（残余项沉淀失败，人工须记录）"}`, residualFull);
       // F 修复：轮次上限放行也是「有未闭环残余的放行」——记失败版本，新编辑后可再试；
       // 连续 MAX_REVIEW_FAILURES 次 → 达上限放行 + unreviewed 留痕持久可见
       s.reviewFailedAtCodeEditV = bv;
@@ -854,14 +925,28 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
       }
       fb(
         `\n${TAG} ⚠️ 已连续 ${s.reviewRounds} 轮审查未通过，达到自动审查上限，放行交付。\n` +
-          `残余必须修复项（交付前请人工确认${persisted ? "，已沉淀进项目记忆 Open Questions 待后续会话跟进" : ""}）：\n${v.fixSection}`
+          `残余必须修复项（交付前请人工确认${persisted ? "，已沉淀进项目记忆 Open Questions 待后续会话跟进" : ""}）：\n${residualFull}`
       );
     } else {
       // 普通 FAIL 裁决（未达轮次上限）：pending 阻断交付，**非终态**——不写 reviewLastOutcome
       // （写了会把「修复→重审」闭环错误路由到 count 闸：outcome="fail" 时 reviewEntryDue
       // 走 reviewRetryAllowed，旧失败计数误伤本该无条件重审的修复闭环）；修复后由
       // reviewEntryDue 的 C1/未审分支送审（其时 dualReviewed 为 false 或豁免版本过期）。
-      s.reviewPending = { editVersion: s.editVersion, codeEditV: bv, verdictLine: v.verdictLine, fixSection: v.fixSection };
+      const prevFull = hasRealFixPending(s) ? pendingFixText(s) : "";
+      const newFull = String(v.fixSectionFull ?? v.fixSection ?? "");
+      const concreteNew = newFull.trim().length > 0 && !isPlaceholderFix(newFull);
+      const mergedFix = concreteNew
+        ? (prevFull ? mergeFixEntries(prevFull, newFull) : newFull)
+        : (prevFull || newFull);
+      const failPlaceholder = !concreteNew && !prevFull;
+      s.reviewPending = {
+        editVersion: s.editVersion,
+        codeEditV: bv,
+        verdictLine: v.verdictLine,
+        fixSection: clipFixText(mergedFix, 600),
+        fixSectionFull: mergedFix,
+        ...(failPlaceholder ? { fixIsPlaceholder: true } : {}),
+      };
       fb(
         `\n${TAG} ❌ 审查未通过，交付已阻断：必须修复项未处理。修改代码后重新标记全部完成将自动再审（第 ${s.reviewRounds + 1}/${MAX_REVIEW_ROUNDS} 轮）；` +
           `只改文档/配置不会解除阻断；确认接受残余风险则 echo "review-accepted: <原因>"。`
@@ -891,10 +976,11 @@ async function settleReviewError(s, e, output, bindCodeEditV, expectedGen = null
   const bv = typeof bindCodeEditV === "number" ? bindCodeEditV : (s.codeEditV ?? 0);
   console.error(TAG, "auto dual review failed:", e?.message ?? e);
   // ⑧：runDualReview 抛错且前轮有未确认修复的残余项 → 不能随 throw 丢失
-  if (s.reviewPending?.fixSection) {
-    const persisted = await persistResidualSafe(s.reviewPending.fixSection);
+  if (hasRealFixPending(s)) {
+    const prevFix = pendingFixText(s);
+    const persisted = await persistResidualSafe(prevFix);
     if (reviewStale(s, expectedGen)) return;
-    recordDegradation(s, `审查执行异常，前轮残余必须修复项未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, s.reviewPending.fixSection);
+    recordDegradation(s, `审查执行异常，前轮残余必须修复项未确认修复${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`, prevFix);
     s.reviewPending = null; // 已沉淀持久层，会话内状态清掉防二次入账
   } else {
     recordDegradation(s, "审查执行异常（本次按未审查交付）", String(e?.message ?? e).slice(0, 120));
@@ -999,6 +1085,20 @@ function reviewRetryAllowed(s) {
   }
 }
 
+// 手动 dual_review 进程内预算终态（dr-2026-12-21.1）：dual-review 手动工具返回
+// budget_exhausted 后进入「停止模型自动复审」状态——仅当前代码版本有效（新代码编辑后
+// 恢复原自动重审规则），窗口到期自动失效；解除出口仅人工复核或当前代码版本
+// echo review-accepted（沿用 hasAcceptMarker）。状态只在该会话内存桶，不新增持久化。
+function reviewBudgetActive(s, now = Date.now()) {
+  try {
+    const until = Number(s?.reviewBudgetUntil);
+    if (!Number.isFinite(until) || until <= now) return false;
+    return (s?.reviewBudgetCodeEditV ?? -1) === (s?.codeEditV ?? 0);
+  } catch {
+    return false;
+  }
+}
+
 // 查漏补缺三轮（2026-10-27）：reviewEntryDue——交付节点自动审查的启动资格。
 // 原 `(!dualReviewedFresh || reviewRetryAllowed(s))` 的 OR 存在旁路：连续失败达上限后
 // 任何新代码编辑都会让 dualReviewedFresh 变 false，OR 左支直接放行重烧，
@@ -1019,6 +1119,7 @@ function reviewRetryAllowed(s) {
 function reviewEntryDue(s) {
   try {
     const s0 = s ?? {};
+    if (reviewBudgetActive(s0)) return false;
     const fresh = !!s0.dualReviewed && (s0.codeEditV ?? 0) === (s0.dualReviewedAtCodeEditV ?? 0);
     if (!fresh) {
       const fV = s0.reviewFailedAtCodeEditV ?? 0;
@@ -1049,6 +1150,7 @@ function reviewPendingBlocks(s) {
   const p = s?.reviewPending;
   if (!p) return false;
   if (p.kind === "unreviewed") return true;
+  if (p.kind === "review-budget") return reviewBudgetActive(s);
   if (typeof p.codeEditV !== "number") return true;
   return (s.codeEditV ?? 0) === p.codeEditV;
 }
@@ -1143,15 +1245,9 @@ function parseReviewVerdict(text) {
   const verdictSection = sectionAfter("## 裁决");
   const fixSectionRaw = sectionAfter("## 必须修复项");
   const fixSection = fixSectionRaw ?? "";
-  // 「必须修复项」段剥掉「无/none」与列表符号后仍有实质内容 → 有必须修复项；
-  // 先剥行首列表符号再剥「无/none」——「- 无」这类列表形态的空段不得误判为有修复项。
-  const stripped = fixSection
-    .replace(/^[-*•\s]+/, "")
-    // 「无（本次无必修）」这类带括号说明的空段：括号内容属理由，不构成修复项
-    .replace(/^(无|none)\s*[（(][^）)]*[）)]?/i, "")
-    .replace(/^(无|none)[.。]?/i, "")
-    .replace(/[-*•\s]+/g, "");
-  const mustFixEmpty = stripped.length === 0;
+  // 空段判定与手动 FAIL 的占位判定统一走 isPlaceholderFix：避免「无必须修复项」「（无）」
+  // 「N/A」「无需修改」等占位在自动路径被当成真实残余误判 FAIL。
+  const mustFixEmpty = isPlaceholderFix(fixSection);
   // 只剥离真正同时含正/反选项的模板行；明确「不通过（三选一）」仍是有效否决。
   // 多行回显在剥离标题后若仍同时含正/反选项，同样按未裁决；只信首个非空行。
   const failRe = /(?:不|未|无法|不能|不予|不可)通过|未获通过|通过(?:条件)?(?:不成立|不满足|未满足)|驳回|否决/;
@@ -1177,8 +1273,9 @@ function parseReviewVerdict(text) {
     inconclusive: mustFixEmpty && (verdictSection === null || undecided || (!saysFail && missingFixSection)),
     undecided,
     missingFixSection,
-    verdictLine: (verdictSection ?? "").slice(0, 100),
-    fixSection: fixSection.slice(0, 600),
+    verdictLine: clipCodePoints(verdictSection ?? "", 100),
+    fixSection: clipFixText(fixSection, 600),
+    fixSectionFull: fixSection,
   };
 }
 
@@ -1783,17 +1880,63 @@ function extractTool(input) {
   return String(input?.tool ?? input?.toolName ?? "");
 }
 
-// 手动 dual_review 只有“完整审查头 + 可解析且通过”的结果才计入补审；拒绝/缺参/
-// 两路失败/裁决不通过都不得清除 reviewPending（否则单模型非网关模型的拒绝可被当成补审）。
-function manualReviewOutcome(output) {
-  const text = typeof output === "string"
+const MANUAL_BUDGET_SOURCE = "dual-review.manual-budget";
+const MANUAL_BUDGET_RETRY_FLOOR_MS = 1000;
+const MANUAL_BUDGET_RETRY_CAP_MS = 30 * 60_000;
+
+function toolOutputText(output) {
+  return typeof output === "string"
     ? output
     : typeof output?.output === "string" ? output.output : "";
-  // 成功输出首行即裁决头；错误串（拒绝/失败）以 `dual_review:` 开头，正文即使回显标题也不得误判。
-  if (!text.trimStart().startsWith("## 双向审查裁决")) return "invalid";
-  const v = parseReviewVerdict(text);
-  if (v.inconclusive) return "inconclusive";
-  return v.fail ? "fail" : "pass";
+}
+
+// 手动预算拒绝是本地 JSON 文本（非裁决输出）：仅接受精确 source 的对象。
+// 宿主可能给 output 加前后缀，所以除整段外再尝试首个 { 到末个 } 与逐行对象候选。
+function manualBudgetPayloadOf(output) {
+  const text = toolOutputText(output);
+  if (!text.includes(MANUAL_BUDGET_SOURCE)) return null;
+  const raw = text.trim();
+  if (/^##\s*双向审查裁决/m.test(raw)) return null; // 裁决正文引用预算 JSON 不得误判为预算输出（含宿主前缀场景）
+  const candidates = [raw];
+  const first = raw.indexOf("{");
+  const last = raw.lastIndexOf("}");
+  if (first >= 0 && last > first) candidates.push(raw.slice(first, last + 1));
+  for (const line of raw.split(/\r?\n/)) {
+    const l = line.trim();
+    if (l.startsWith("{") && l.endsWith("}")) candidates.push(l);
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.source === MANUAL_BUDGET_SOURCE) {
+        return parsed;
+      }
+    } catch { /* 继续尝试下一个候选 */ }
+  }
+  return null;
+}
+
+// 手动 dual_review 只有“完整审查头 + 可解析且通过”的结果才计入补审；拒绝/缺参/
+// 两路失败/裁决不通过都不得清除 reviewPending（否则单模型非网关模型的拒绝可被当成补审）。
+// 手动预算 JSON（dr-2026-12-21.1）：仅精确 source=dual-review.manual-budget 且
+// status=budget_exhausted 归类为 "budget"（终态处理）；budget_unavailable 与其它未知 JSON
+// 仍为 "invalid"（不得当补审，也不得误触预算终态）。
+function manualReviewOutcome(output) {
+  const text = toolOutputText(output);
+  // 成功输出首行即裁决头；先按裁决解析，避免裁决正文引用预算 JSON 被误当成预算拒绝。
+  if (text.trimStart().startsWith("## 双向审查裁决")) {
+    const v = parseReviewVerdict(text);
+    if (v.inconclusive) return "inconclusive";
+    return v.fail ? "fail" : "pass";
+  }
+  const payload = manualBudgetPayloadOf(output);
+  if (payload) {
+    return payload.source === MANUAL_BUDGET_SOURCE && payload.status === "budget_exhausted"
+      ? "budget"
+      : "invalid";
+  }
+  // 错误串（拒绝/失败）以 `dual_review:` 开头，正文即使回显标题也不得误判。
+  return "invalid";
 }
 
 // ── 层 3 全自动：审查对象自动构建 ─────────────────────────────
@@ -1877,9 +2020,10 @@ async function reviewSubject(root, s, editedList, userAsks = []) {
   }
   // 二轮复审带上前一轮必须修复项（2026-12-11 查漏补缺）：旧行为二轮素材与首轮同构，
   // 审查者无从判断「上轮必修项是否真修好」，措辞/注释级应付可蒙混通过。
-  // kind=unreviewed 是「未审查即交付」的阻断标记而非上轮裁决，不注入。
-  const prevFix = String(s?.reviewPending?.fixSection ?? "").trim();
-  if ((s?.reviewRounds ?? 0) > 0 && prevFix && s.reviewPending?.kind !== "unreviewed") {
+  // unreviewed/review-budget 是门禁状态标记而非上轮裁决，不注入；具体 FAIL pending 即注入，
+  // 不依赖 reviewRounds（手动 FAIL 重置轮次后，下一轮自动审查仍需核验手动指出的必修项）。
+  const prevFix = hasRealFixPending(s) ? pendingFixText(s) : "";
+  if (prevFix) {
     parts.push(
       `上一轮审查的必须修复项（本轮请逐条核验是否已实质修复——已修复/未修复/部分修复 + 依据；` +
         `仅措辞/注释级改动、未触及问题实质的按未修复处理）：\n${prevFix}`
@@ -2461,10 +2605,27 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         }
         if (complexEarly && s.reviewPending && !hasAcceptMarker(s) && reviewPendingBlocks(s)) {
           const p = s.reviewPending;
+          if (p.kind === "review-budget") {
+            throw new Error(
+              `[quality-gate] 层 3 审查预算终态：手动 dual_review 进程内预算已耗尽，已停止模型自动复审，不会自动开启下一轮审查。\n${pendingFixText(s)}\n\n` +
+                `请人工复核验收标准与证据；确认接受残余风险则执行 echo "review-accepted: <原因>"（仅当前代码版本有效）后重试交付。`
+            );
+          }
           throw new Error(
-            `[quality-gate] 层 3 闭环：双向审查未通过（${p.verdictLine || "有条件通过"}），存在未处理的必须修复项：\n${p.fixSection}\n\n` +
+            `[quality-gate] 层 3 闭环：双向审查未通过（${p.verdictLine || "有条件通过"}），存在未处理的必须修复项：\n${pendingFixText(s)}\n\n` +
               `二选一：① 修改代码逐条修复后重新标记全部完成——将自动触发第 ${s.reviewRounds + 1}/${MAX_REVIEW_ROUNDS} 轮审查（只改文档/配置不解除阻断）；` +
               `② 确认接受残余风险则执行 echo "review-accepted: <原因>"（可审计）后重试。`
+          );
+        }
+        // 独立兜底：即使 pending 被其它记录占用/未命中阻断，预算终态在 active 期间仍禁止
+        // 模型自动进入审查（reviewEntryDue 同时为 false），只留人工复核/当前版本 review-accepted。
+        if (complexEarly && !hasAcceptMarker(s) && reviewBudgetActive(s)) {
+          const budgetFix = s.reviewPending?.kind === "review-budget" && pendingFixText(s)
+            ? pendingFixText(s)
+            : "手动 dual_review 预算已耗尽：停止模型复审，由人工核对验收标准与证据；解除仅限人工复核或当前代码版本 echo \"review-accepted: <原因>\"。";
+          throw new Error(
+            `[quality-gate] 层 3 审查预算终态：手动 dual_review 进程内预算已耗尽，已停止模型自动复审，不会自动开启下一轮审查。\n${budgetFix}\n\n` +
+              `请人工复核验收标准与证据；确认接受残余风险则执行 echo "review-accepted: <原因>"（仅当前代码版本有效）后重试交付。`
           );
         }
         if (codeEdits.length === 0) return; // 非代码编辑不受限
@@ -2562,27 +2723,97 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         // 「审查时点之后的新改动」绝不静默跳审（subject 可能窄于全量 diff，旧裁决不覆盖新 diff）。
         if (tool === "dual_review") {
           const outcome = manualReviewOutcome(output);
+          if (outcome === "budget") {
+            // 手动预算耗尽（仅进程内预算 JSON 精确命中）：记账但绝不当 pass；fresh PASS 不撤销。
+            const payload = manualBudgetPayloadOf(output);
+            const cev = s.codeEditV ?? 0;
+            const freshPass = !!s.dualReviewed && (s.dualReviewedAtCodeEditV ?? -1) === cev;
+            recordDegradation(s, "手动 dual_review 进程内预算耗尽（budget_exhausted）",
+              `scope=${String(payload?.scope ?? "unknown")}；停止模型自动复审，需人工复核或当前代码版本 review-accepted`);
+            if (cev > 0 && !freshPass) {
+              const rawRetry = Number(payload?.retryAfterMs);
+              const retryMs = Number.isFinite(rawRetry) && rawRetry > 0
+                ? Math.max(MANUAL_BUDGET_RETRY_FLOOR_MS, Math.min(Math.ceil(rawRetry), MANUAL_BUDGET_RETRY_CAP_MS))
+                : MANUAL_BUDGET_RETRY_CAP_MS;
+              invalidateReviewWork(s);
+              s.reviewBudgetUntil = Date.now() + retryMs;
+              s.reviewBudgetCodeEditV = cev;
+              // 已有其它 pending 保留原语义；否则挂 budget 专用 pending 供 before 阻断与审计。
+              if (!s.reviewPending) {
+                s.reviewPending = {
+                  kind: "review-budget",
+                  editVersion: s.editVersion ?? 0,
+                  codeEditV: cev,
+                  verdictLine: "手动审查预算耗尽",
+                  fixSection: "手动 dual_review 预算已耗尽：停止模型复审，只能人工核对验收标准与证据，或针对当前代码版本执行 echo \"review-accepted: <原因>\" 显式接受风险。",
+                };
+              }
+            }
+            return;
+          }
           if (outcome !== "pass") {
             // 失败裁决要撤销旧豁免：否则同一代码版本的 FAIL 会挡住下一次自动重审。
             if (outcome === "fail" && (s.codeEditV ?? 0) > 0) {
+              const text = toolOutputText(output);
+              const v = parseReviewVerdict(text);
+              // 先取旧真实 pending 再失效在途审查，确保合并旧必修项不受清理影响。
+              const oldReal = hasRealFixPending(s);
+              const oldFix = oldReal ? pendingFixText(s) : "";
+              const oldVerdict = oldReal ? String(s.reviewPending?.verdictLine ?? "").trim() : "";
               s.dualReviewed = false;
               s.dualReviewedAtCodeEditV = -1;
               // 人工 FAIL 是对同一 diff 的更新裁决：旧自动 PASS 与在途审查必须同时撤销，
               // 否则下一次交付只回显旧 PASS，或迟到的后台结算清除新的失败状态。
               invalidateReviewWork(s);
+              // 手动 FAIL 给出具体必须修复项时，以普通 FAIL pending 阻断当前版本并清除预算终态；
+              // 否则 before 只剩「预算耗尽」提示，模型拿不到具体残余项，且新版本重审资格被旧计数压制。
+              // 未提取到具体条目（缺段/空白/「无」）时只留阻断占位，标 fixIsPlaceholder 防其被注入/沉淀为真实残余。
+              // 若已有真实 FAIL pending，保留并合并旧条目，避免新的占位/短清单覆盖仍有效残余。
+              const rawFix = String(v.fixSectionFull ?? v.fixSection ?? "");
+              const concreteFix = rawFix.trim().length > 0 && !isPlaceholderFix(rawFix);
+              const combinedFix = concreteFix
+                ? (oldReal ? mergeFixEntries(oldFix, rawFix) : rawFix)
+                : (oldReal ? oldFix : "手动 dual_review 裁决未通过，但未提取到具体的「必须修复项」；请查看审查输出并人工核对修复。");
+              const placeholder = !concreteFix && !oldReal;
+              s.reviewPending = {
+                editVersion: s.editVersion ?? 0,
+                codeEditV: s.codeEditV ?? 0,
+                verdictLine: clipCodePoints(v.verdictLine || oldVerdict || "手动审查未通过", 100),
+                fixSection: clipFixText(combinedFix, 600),
+                fixSectionFull: combinedFix,
+                ...(placeholder ? { fixIsPlaceholder: true } : {}),
+              };
+              s.reviewRounds = 0;
+              s.reviewFailedAtCodeEditV = 0;
+              s.reviewFailedAtRound = 0;
+              s.reviewFailedCount = 0;
+              s.reviewLastOutcome = null;
+              s.reviewBudgetUntil = 0;
+              s.reviewBudgetCodeEditV = 0;
             }
-            recordDegradation(s, `手动 dual_review 未计入补审（${outcome}）`, "reviewPending/失败计数保持原状，交付门禁继续生效");
+            recordDegradation(
+              s,
+              `手动 dual_review 未计入补审（${outcome}）`,
+              outcome === "fail" && (s.codeEditV ?? 0) > 0
+                ? (s.reviewPending?.fixIsPlaceholder ? "当前版本已置占位阻断 pending（未提取到具体必修项）；预算终态清除" : "已写入当前代码版本 FAIL pending（含具体必须修复项），预算终态清除；修复后自动重审")
+                : "reviewPending/失败计数保持原状，交付门禁继续生效",
+            );
             return;
           }
           if ((s.codeEditV ?? 0) > 0) {
             invalidateReviewWork(s); // 人工 PASS 同样取代旧在途审查，防迟到 FAIL 反向覆盖
             s.dualReviewed = true;
             s.dualReviewedAtCodeEditV = s.codeEditV;
-            s.reviewPending = null;
+            // 同一代码版本下的真实 FAIL 未修完时，人工 PASS 不能清掉它；必须改代码重审或显式接受。
+            const keepRealPending = hasRealFixPending(s) && (s.reviewPending?.codeEditV ?? -1) === (s.codeEditV ?? 0);
+            if (!keepRealPending) s.reviewPending = null;
+            s.reviewRounds = 0;
             s.reviewFailedAtCodeEditV = 0;
             s.reviewFailedAtRound = 0;
             s.reviewFailedCount = 0;
             s.reviewLastOutcome = null; // 人工补审重置终态标记：后续按「从未失败」口径起算
+            s.reviewBudgetUntil = 0; // 人工有效 PASS 解除预算终态
+            s.reviewBudgetCodeEditV = 0;
           } else {
             s.planReviewed = true;
           }
@@ -2833,10 +3064,11 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
               }
             }
           }
-          if (allDone && hasAcceptMarker(s) && s.reviewPending) {
+          if (allDone && hasAcceptMarker(s) && hasRealFixPending(s)) {
             // ⑤：review-accepted 带残余项交付 → 同样沉淀（显式接受 ≠ 残余项消失）
-            const persisted = await persistResidualSafe(s.reviewPending.fixSection);
-            recordDegradation(s, `残余风险显式接受（review-accepted）${persisted ? "（残余项已沉淀项目记忆 Open Questions）" : "（残余项沉淀失败）"}`, s.reviewPending.fixSection);
+            const prevFix = pendingFixText(s);
+            const persisted = await persistResidualSafe(prevFix);
+            recordDegradation(s, `残余风险显式接受（review-accepted）${persisted ? "（残余项已沉淀项目记忆 Open Questions）" : "（残余项沉淀失败）"}`, prevFix);
           }
           if (allDone && hasAcceptMarker(s) && !s.reviewPending && !s.dualReviewed && isComplexDelivery(s, codeEdits)) {
             // ⑦ 补口：accept 早于任何审查（无 reviewPending、无裁决）——「接受了不存在的残余」
@@ -2953,6 +3185,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
               appendToResult(output, `\n${s.reviewCache.verdict}`);
             } else {
               const reviewT0 = Date.now();
+              let startGen = null;
               try {
                 const runner = (drExport ?? (await import("./dual-review"))._export);
                 // 后台执行裁决：落地时经 settleReviewOutcome(null)
@@ -2967,6 +3200,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 // startedV：捕获审查启动时 codeEditV，settle 的版本豁免绑定此值（G2 头注）。
                 const startedV = s.codeEditV ?? 0;
                 const gen = (s.reviewGen = (s.reviewGen ?? 0) + 1);
+                startGen = gen;
                 const reviewPromise = (async () => {
                   let r;
                   try {
@@ -3048,7 +3282,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 }
               } catch (e) {
                 console.error(TAG, "auto dual review start failed:", e?.message ?? e);
-                await settleReviewError(s, e, output, startAttemptV);
+                await settleReviewError(s, e, output, startAttemptV, startGen);
               }
             }
             }
@@ -3166,10 +3400,10 @@ export const _export = {
   shouldRestartAfterConsume, reapStaleInflight, reviewWaitRemainingMs, waitForReview, // 在途审查共享截止与等待回归面
   providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary,
   staleDeployOf, moduleBasenamesOf, hasTestRefFor,
-  eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue,
+  eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, reviewBudgetActive, todoAnchorLines, unreviewedMarkerLine, driftCheckDue,
   diagRunFailureOf, isDelegateCall, reviewFailPrefix,
   todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
-  singleModelOf, singleSessionInfoOf, manualReviewOutcome, requireUnreviewedAcceptance, withSessionTimeout, invalidateReviewWork,
+  singleModelOf, singleSessionInfoOf, manualReviewOutcome, hasRealFixPending, requireUnreviewedAcceptance, withSessionTimeout, invalidateReviewWork, mergeFixEntries, isPlaceholderFix,
   pendingChildrenOf, childUnsettledText, registerChildUnsettled, removeChildUnsettled, childAgeLabel,
   bucketOf, // 离线回归测试缝：断言钩子对会话桶的登记副作用（如 s.highRisk/s.delegated），只读使用
   setFileCheck, addHighRisk, // 有界化辅助（体检 2026-10-07）：上限驱逐语义离线回归

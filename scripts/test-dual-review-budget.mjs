@@ -1147,6 +1147,27 @@ try {
     const p = BOUNDARY_PROMPT("素材", "t");
     return p.includes("边界条件") && p.includes("安全") && p.includes("回归");
   });
+  // ── 判定硬条款收敛（dr-2026-12-22.1）──
+  t("审查器版本递增到 dr-2026-12-22.1（提示词协议变更，旧缓存失效）",
+    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-22.1" &&
+      fpOff.startsWith("v=dr-2026-12-22.1|"));
+  t("各席一致硬条款：仅三类必修 / 证据形式·措辞·报告结构·偏好·非必需测试只建议 / 已关闭项须新证据重开 / 不可判定不计覆盖不单独必修 / 无法裁决不写通过 / 裁决段仅裁决席输出", () => {
+    const agg = AGGREGATE_PROMPT("素材", "正", "反", tagX);
+    const all = [POSITIVE_PROMPT("素材", "t"), NEGATIVE_PROMPT("素材", "t"), agg, BOUNDARY_PROMPT("素材", "t")];
+    return all.every((p) =>
+      p.includes("【判定硬条款（各席一致，必须遵守）】") &&
+      p.includes("仅以下三类可列为「必须修复项」") &&
+      p.includes("纯证据形式、措辞、报告结构、个人偏好、非必需测试只作「建议改进项」") &&
+      p.includes("已关闭项只有出现新代码、新运行结果或证明上次关闭错误的具体反证才可重开") &&
+      p.includes("「不可判定」不视为已覆盖，也不单独构成必修项") &&
+      p.includes("无法裁决") && p.includes("inconclusive") && p.includes("不得写「通过」") &&
+      p.includes("仅裁决席按协议输出「裁决」「必须修复项」段") &&
+      !p.includes("「裁决」段只输出"));
+  });
+  t("AGGREGATE 依据段要求报告不可判定条目数（逐项计数，无则写 0）", () => {
+    const p = AGGREGATE_PROMPT("素材", "正", "反", tagX);
+    return p.includes("不可判定") && p.includes("条目数") && p.includes("逐项计数") && p.includes("无则写 0");
+  });
 
   const sessionCalls = [];
   const hangingSession = {
@@ -1347,6 +1368,261 @@ try {
   drReserveTimers.clear();
   drReserveServer.closeAllConnections?.();
   await new Promise((resolve) => drReserveServer.close(resolve));
+
+  // ── 手动 dual_review 进程内预算（dr-2026-12-21.1）──
+  {
+    const B = drMod._export;
+    const W = 30 * 60_000;
+    t("手动预算常量：窗口30min/全局60次/每会话6次/同对象2次/来源",
+      () => B.MANUAL_BUDGET_WINDOW_MS === W && B.MANUAL_BUDGET_MAX_GLOBAL_CALLS === 60 &&
+        B.MANUAL_BUDGET_MAX_CALLS === 6 && B.MANUAL_BUDGET_MAX_PER_SUBJECT === 2 &&
+        B.MANUAL_BUDGET_SOURCE === "dual-review.manual-budget");
+    t("manualBudgetRetryMs：1000ms 下限/30min 上限；NaN/非正/缺省 → 30min",
+      () => B.manualBudgetRetryMs(1) === 1000 && B.manualBudgetRetryMs(999.2) === 1000 &&
+        B.manualBudgetRetryMs(1001) === 1001 && B.manualBudgetRetryMs(W + 5000) === W &&
+        B.manualBudgetRetryMs(0) === W && B.manualBudgetRetryMs(-5) === W &&
+        B.manualBudgetRetryMs(NaN) === W && B.manualBudgetRetryMs(undefined) === W);
+    t("预算指纹：Unicode 空白折叠 + trim 后一致",
+      () => B.manualBudgetFingerprint("a\n\n b\t\u3000c", []) === B.manualBudgetFingerprint("  a b c  ", []));
+    t("预算指纹：同文本不同图片 / 图片顺序不同 → 不同指纹",
+      () => B.manualBudgetFingerprint("x", ["data:image/png;base64,A"]) !== B.manualBudgetFingerprint("x", ["data:image/png;base64,B"]) &&
+        B.manualBudgetFingerprint("x", ["A", "B"]) !== B.manualBudgetFingerprint("x", ["B", "A"]));
+    t("预算指纹：按可见 24K 截断正文判对象（超 24K 尾部/长度差异不另造对象，截断正文内差异仍区分）",
+      () => {
+        const head = "x".repeat(24000);
+        return B.manualBudgetFingerprint(head + "A" + "z".repeat(5000)) === B.manualBudgetFingerprint(head + "B" + "y".repeat(7000)) &&
+          B.manualBudgetFingerprint(head + "A") === B.manualBudgetFingerprint(head + "B") &&
+          B.manualBudgetFingerprint(head.slice(0, 23999) + "A" + "z".repeat(5000)) !== B.manualBudgetFingerprint(head.slice(0, 23999) + "B" + "y".repeat(5000)) &&
+          B.manualBudgetFingerprint("x".repeat(23999) + "😀tailA") === B.manualBudgetFingerprint("x".repeat(23999) + "😀tailB");
+      });
+    t("预算指纹：归一化后可见正文全文哈希（正文中段差异改变指纹，空白/零宽不同仍同对象；硬上限在位）",
+      () => {
+        const midA = "y".repeat(12000) + "A" + "y".repeat(12000);
+        const midB = "y".repeat(12000) + "B" + "y".repeat(12000);
+        return B.MANUAL_BUDGET_SUBJECT_MAX_CHARS === 1000000 &&
+          B.manualBudgetFingerprint(midA) !== B.manualBudgetFingerprint(midB) &&
+          B.manualBudgetFingerprint("y".repeat(70000) + "A") === B.manualBudgetFingerprint("y".repeat(70000)) &&
+          B.manualBudgetFingerprint("y".repeat(70000)) === B.manualBudgetFingerprint("y".repeat(30000)) &&
+          B.manualBudgetFingerprint("y".repeat(70000) + " A") === B.manualBudgetFingerprint("y".repeat(70000) + "  \n\tA") &&
+          B.manualBudgetFingerprint("abc") === B.manualBudgetFingerprint("a\u200Bbc") &&
+          B.manualBudgetFingerprint("abc") === B.manualBudgetFingerprint("a\u00ADbc") &&
+          B.manualBudgetFingerprint("abc") === B.manualBudgetFingerprint("a\u2060bc");
+      });
+    t("预算会话键：非字符串 sessionID 不并桶，直接 budget_unavailable 且不计次",
+      () => {
+        B.resetManualBudgetLedger();
+        const obj = B.manualBudgetReserve({ id: 1 }, "非字符串会话键对象：", [], 7000);
+        const num = B.manualBudgetReserve(123, "非字符串会话键对象：", [], 7001);
+        const ok = B.manualBudgetReserve("sKey", "非字符串会话键对象：", [], 7002);
+        B.resetManualBudgetLedger();
+        return obj.status === "budget_unavailable" && obj.scope === "invalid-session" &&
+          num.status === "budget_unavailable" && num.scope === "invalid-session" && ok.ok === true;
+      });
+    t("manualBudgetReserve 原始长度超硬上限：归一化前拒绝 budget_unavailable/subject-too-large 且不计次",
+      () => {
+        B.resetManualBudgetLedger();
+        const tooBig = B.manualBudgetReserve("sBig", "x".repeat(1000001), [], 8000);
+        const ok = B.manualBudgetReserve("sBig", "正常对象：" + "x".repeat(80), [], 8001);
+        B.resetManualBudgetLedger();
+        return tooBig.status === "budget_unavailable" && tooBig.scope === "subject-too-large" &&
+          ok.ok === true;
+      });
+
+    B.resetManualBudgetLedger();
+    const subjA = "手动预算对象 A：" + "x".repeat(80);
+    const r1 = B.manualBudgetReserve("s1", subjA, [], 1000);
+    const r2 = B.manualBudgetReserve("s1", "  " + subjA.replace("对象 A", "对象\n\nA") + "  ", [], 1001);
+    const r3 = B.manualBudgetReserve("s1", subjA, [], 1002);
+    t("同 session 同对象：第1/2次允许，第3次拒绝 scope=subject",
+      () => r1.ok === true && r2.ok === true && r3.ok !== true &&
+        r3.source === B.MANUAL_BUDGET_SOURCE && r3.status === "budget_exhausted" && r3.scope === "subject");
+
+    B.resetManualBudgetLedger();
+    const longHead = "可见前缀：" + "x".repeat(24000);
+    const tail1 = B.manualBudgetReserve("sTail", longHead + "尾部-1", [], 1100);
+    const tail2 = B.manualBudgetReserve("sTail", longHead + "尾部-2", [], 1101);
+    const tail3 = B.manualBudgetReserve("sTail", longHead + "尾部-3", [], 1102);
+    t("超 24K 换尾不绕过同对象上限：同可见正文第1/2次允许，第3次仍拒绝 scope=subject",
+      () => tail1.ok === true && tail2.ok === true && tail3.ok !== true &&
+        tail3.status === "budget_exhausted" && tail3.scope === "subject");
+    t("拒绝 JSON：retryAfterMs 有限整数且在 [1000,30min]，message 含停止主动复审/人工核对验收证据/交接新会话/进程内预算",
+      () => Number.isInteger(r3.retryAfterMs) && r3.retryAfterMs >= 1000 && r3.retryAfterMs <= W &&
+        /停止主动复审/.test(r3.message) && /人工核对验收/.test(r3.message) && /证据/.test(r3.message) &&
+        /目标\/已改文件\/验证结果\/剩余事项/.test(r3.message) && /进程内预算/.test(r3.message) && /交接新会话/.test(r3.message));
+
+    B.resetManualBudgetLedger();
+    const six = [];
+    for (let i = 0; i < 6; i++) six.push(B.manualBudgetReserve("s6", `对象 ${i} ` + "z".repeat(80), [], 5000 + i));
+    const seventh = B.manualBudgetReserve("s6", "对象 6 " + "z".repeat(80), [], 5010);
+    t("同 session 不同对象第7次拒绝 scope=session-window（前6次允许）",
+      () => six.every((r) => r.ok === true) && seventh.ok !== true &&
+        seventh.status === "budget_exhausted" && seventh.scope === "session-window");
+
+    B.resetManualBudgetLedger();
+    B.manualBudgetReserve("sOrder", subjA, [], 6000);
+    B.manualBudgetReserve("sOrder", subjA, [], 6001);
+    for (let i = 0; i < 4; i++) B.manualBudgetReserve("sOrder", `其它 ${i} ` + "q".repeat(80), [], 6002 + i);
+    const both = B.manualBudgetReserve("sOrder", subjA, [], 6010);
+    t("同对象第3次与窗口总上限同时命中：优先返回 scope=subject", () => both.scope === "subject" && both.status === "budget_exhausted");
+
+    B.resetManualBudgetLedger();
+    const m1 = B.manualBudgetReserve("", subjA, [], 7000);
+    const m2 = B.manualBudgetReserve(undefined, subjA, [], 7001);
+    const m3 = B.manualBudgetReserve("   ", subjA, [], 7002);
+    t("manualBudgetReserve 缺 sessionID：拒绝 budget_unavailable/invalid-session，不建桶不计次",
+      () => m1.ok !== true && m2.ok !== true && m3.ok !== true &&
+        m1.source === B.MANUAL_BUDGET_SOURCE && m1.status === "budget_unavailable" &&
+        m1.scope === "invalid-session" && m1.retryAfterMs === W);
+    // 以上无效尝试不得占用全进程预算：随后 60 个不同会话仍全部接纳，第 61 个才被全局窗口拒绝。
+    const afterInvalid60 = [];
+    for (let i = 0; i < 60; i++) {
+      afterInvalid60.push(B.manualBudgetReserve(`after-invalid-${i}`, `无效尝试后对象 ${i} ` + "v".repeat(80), [], 7100 + i));
+    }
+    const afterInvalid61 = B.manualBudgetReserve("after-invalid-60", "无效尝试后对象 60 " + "v".repeat(80), [], 8000);
+    t("缺 sessionID 拒绝不占全进程预算：随后 60 个不同会话全接纳，第 61 个 global-window 拒绝",
+      () => afterInvalid60.every((r) => r.ok === true) &&
+        afterInvalid61.status === "budget_exhausted" && afterInvalid61.scope === "global-window");
+
+    B.resetManualBudgetLedger();
+    B.manualBudgetReserve("sWin", subjA, [], 0);
+    B.manualBudgetReserve("sWin", subjA, [], 1);
+    const beforeBoundary = B.manualBudgetReserve("sWin", subjA, [], W - 1);
+    const atBoundary = B.manualBudgetReserve("sWin", subjA, [], W);
+    const afterBoundary = B.manualBudgetReserve("sWin", subjA, [], W + 1);
+    const thirdBoundary = B.manualBudgetReserve("sWin", subjA, [], W + 2);
+    t("30min 固定窗：边界前1ms仍拒绝且 retry 钳到 1000ms 下限，边界整桶重置后允许（新窗独立计次）",
+      () => beforeBoundary.scope === "subject" && beforeBoundary.retryAfterMs === 1000 &&
+        atBoundary.ok === true && afterBoundary.ok === true && thirdBoundary.scope === "subject");
+
+    B.resetManualBudgetLedger();
+    const subjectOf = (i) => `全局对象 ${i} ` + "c".repeat(80);
+    const globalInit = [];
+    for (let i = 0; i < 60; i++) globalInit.push(B.manualBudgetReserve(`glob-${i}`, subjectOf(i), [], 1000 + i));
+    const global61 = B.manualBudgetReserve("glob-new", subjectOf(60), [], 2000);
+    const global61b = B.manualBudgetReserve("glob-0", subjectOf(61), [], 2001);
+    t("全进程固定 30min 窗口 60 次上限：前60个不同会话全接纳，第61次拒绝 budget_exhausted/global-window",
+      () => globalInit.every((r) => r.ok === true) && global61.source === B.MANUAL_BUDGET_SOURCE &&
+        global61.status === "budget_exhausted" && global61.scope === "global-window" &&
+        Number.isInteger(global61.retryAfterMs) && global61.retryAfterMs >= 1000 && global61.retryAfterMs <= W &&
+        /全进程窗口/.test(global61.message) && /最多 60 次/.test(global61.message) &&
+        /停止主动复审/.test(global61.message) && /人工核对验收/.test(global61.message) &&
+        /进程内预算/.test(global61.message) && /交接新会话/.test(global61.message));
+    t("global-window 拒绝不区分会话：已有会话新对象同样拒绝，不越权", () => global61b.status === "budget_exhausted" && global61b.scope === "global-window");
+
+    // 全进程窗口到期重置，且拒绝时点不创建会话桶（若错误建桶，其会话窗口会提前从拒绝时点起算）。
+    const globalEnd = 1000 + W;
+    const resetAccept = B.manualBudgetReserve("glob-new", "全局重置后对象 0 " + "r".repeat(80), [], globalEnd);
+    const resetRest = [];
+    for (let i = 1; i < 6; i++) resetRest.push(B.manualBudgetReserve("glob-new", `全局重置后对象 ${i} ` + "r".repeat(80), [], globalEnd + i));
+    const resetSeventh = B.manualBudgetReserve("glob-new", "全局重置后对象 6 " + "r".repeat(80), [], 2000 + W);
+    t("全局窗口到期重置且 global 拒绝不建会话桶：重置后同会话接纳6次，第7次在新会话窗内仍 session-window 拒绝",
+      () => resetAccept.ok === true && resetRest.every((r) => r.ok === true) &&
+        resetSeventh.status === "budget_exhausted" && resetSeventh.scope === "session-window");
+
+    // 全进程窗口固定从首个接纳起算：各会话窗口即使更晚开启，也按全局起点到期；近边界 retry 钳到 1000ms。
+    B.resetManualBudgetLedger();
+    const fixedFirst = B.manualBudgetReserve("fix-0", subjectOf(0), [], 1000);
+    const fixedRest = [];
+    for (let i = 1; i < 60; i++) fixedRest.push(B.manualBudgetReserve(`fix-${i}`, subjectOf(i), [], 1500));
+    const fixedBeforeEnd = B.manualBudgetReserve("fix-new", "固定窗末尾对象 " + "f".repeat(80), [], 1000 + W - 1);
+    const fixedAtEnd = B.manualBudgetReserve("fix-new", "固定窗末尾对象 " + "f".repeat(80), [], 1000 + W);
+    t("全进程窗口固定不滑动：边界前1ms 拒绝且 retry=1000ms，边界时刻重置并接纳新会话",
+      () => fixedFirst.ok === true && fixedRest.every((r) => r.ok === true) &&
+        fixedBeforeEnd.status === "budget_exhausted" && fixedBeforeEnd.scope === "global-window" &&
+        fixedBeforeEnd.retryAfterMs === 1000 && fixedAtEnd.ok === true);
+
+    // 检查优先级：subject > session-window > global-window。
+    B.resetManualBudgetLedger();
+    B.manualBudgetReserve("prioS", subjA, [], 9000);
+    B.manualBudgetReserve("prioS", subjA, [], 9001);
+    for (let i = 0; i < 4; i++) B.manualBudgetReserve("prioS", `优先级对象 ${i} ` + "p".repeat(80), [], 9002 + i);
+    for (let i = 0; i < 54; i++) B.manualBudgetReserve(`prioFill-${i}`, `优先级填充 ${i} ` + "p".repeat(80), [], 9100 + i);
+    const prioSubject = B.manualBudgetReserve("prioS", subjA, [], 9200);
+    const prioSession = B.manualBudgetReserve("prioS", "优先级超会话对象 " + "p".repeat(80), [], 9201);
+    const prioGlobal = B.manualBudgetReserve("prioNew", "优先级新会话对象 " + "p".repeat(80), [], 9202);
+    t("手动预算检查优先级：subject > session-window > global-window",
+      () => prioSubject.scope === "subject" && prioSession.scope === "session-window" && prioGlobal.scope === "global-window");
+
+    B.resetManualBudgetLedger();
+    const syncRes = Array.from({ length: 8 }, (_, i) => B.manualBudgetReserve("sSync", `同步对象 ${i} ` + "y".repeat(80), [], 100));
+    t("同步连续 8 次预约原子：恰好 6 次接纳、2 次 session-window 拒绝（无 await 超发）",
+      () => syncRes.slice(0, 6).every((r) => r.ok === true) &&
+        syncRes.slice(6).every((r) => r.status === "budget_exhausted" && r.scope === "session-window"));
+
+    // 工具 execute 路径：预校验不占预算；预算耗尽零网络返回本地 JSON
+    let budgetHits = 0;
+    const budgetServer = http.createServer((req, res) => {
+      budgetHits++;
+      req.resume();
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "## 裁决\n通过\n\n## 必须修复项\n无" } }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+    await new Promise((resolve) => budgetServer.listen(0, "127.0.0.1", resolve));
+    const budgetPort = budgetServer.address().port;
+    const tmpCfgDir7 = path.join(tmpData, "cfg-dr-manual-budget");
+    fs.mkdirSync(tmpCfgDir7, { recursive: true });
+    fs.writeFileSync(path.join(tmpCfgDir7, "kilo.json"), JSON.stringify({
+      provider: { openllamas: { options: {
+        baseURL: `http://127.0.0.1:${budgetPort}`,
+        timeout: 1000,
+        chunkTimeout: 2000,
+        dual_review: { positive: "p1", negative: "n1", aggregator: "a1" },
+      } } },
+    }));
+    process.env.KILO_CONFIG_DIR = tmpCfgDir7;
+    const drBudgetMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+    const toolFactory = drBudgetMod.DualReview ?? drBudgetMod.default;
+    const pluginB = await toolFactory({});
+    const drTool = pluginB.tool.dual_review;
+    const ctxB = { sessionID: "tool-budget-session", agent: "code" };
+    const shortOut = await drTool.execute({ subject: "太短" }, ctxB);
+    const emptyOut = await drTool.execute({}, ctxB);
+    t("execute 预校验：subject 空/<50 按新增长度门禁拒绝且不占预算（零网络）",
+      () => shortOut.includes("subject 过短") && emptyOut.includes("缺少 subject") && budgetHits === 0);
+    const BE = drBudgetMod._export;
+    BE.resetManualBudgetLedger();
+    const noSessionSubject = "execute 无 sessionID 拒绝对象：" + "x".repeat(80);
+    const noSessionOut = await drTool.execute({ subject: noSessionSubject, images: ["unsupported.xyz"] }, { agent: "code" });
+    const blankSessionOut = await drTool.execute({ subject: noSessionSubject, images: ["unsupported.xyz"] }, { sessionID: "   ", agent: "code" });
+    const objectSessionOut = await drTool.execute({ subject: noSessionSubject, images: ["unsupported.xyz"] }, { sessionID: { id: "not-a-string" }, agent: "code" });
+    const tooLongSubject = "z".repeat(1000001);
+    const tooLongOut = await drTool.execute({ subject: tooLongSubject }, ctxB);
+    const hugeWhitespaceOut = await drTool.execute({ subject: "x".repeat(60) + " ".repeat(1000001) }, ctxB);
+    t("execute subject 超硬上限：本地拒绝（>1,000,000 字符）、零网络、不占预算；超大尾部空白不得绕过",
+      () => tooLongOut.includes("subject 过长") && hugeWhitespaceOut.includes("subject 过长") && budgetHits === 0);
+    t("execute 无 sessionID：subject 校验后立即拒绝（不读图/不归一、零网络、不占预算）",
+      () => noSessionOut.includes("sessionID") && noSessionOut.includes("预算无法归属") &&
+        blankSessionOut === noSessionOut && objectSessionOut === noSessionOut && budgetHits === 0);
+    // 无 session 拒绝后仍应能接纳满 60 次全进程预算（证明无效调用未占额度）。
+    const postNoSess = [];
+    for (let i = 0; i < 60; i++) postNoSess.push(BE.manualBudgetReserve(`ns-${i}`, `无会话后对象 ${i} ` + "k".repeat(80)));
+    const postNoSess61 = BE.manualBudgetReserve("ns-60", "无会话后对象 60 " + "k".repeat(80));
+    t("execute 无 sessionID 不占全进程预算：随后 60 个不同会话全接纳，第61个 global-window 拒绝",
+      () => postNoSess.every((r) => r.ok === true) &&
+        postNoSess61.status === "budget_exhausted" && postNoSess61.scope === "global-window");
+    const globalToolOut = await drTool.execute({ subject: "工具全局预算耗尽对象：" + "g".repeat(80) }, { sessionID: "tool-global-window", agent: "code" });
+    let parsedGlobalTool = null;
+    try { parsedGlobalTool = JSON.parse(globalToolOut); } catch {}
+    t("execute 全进程窗口耗尽：返回本地 JSON（budget_exhausted/global-window）且零网络",
+      () => parsedGlobalTool && parsedGlobalTool.source === "dual-review.manual-budget" &&
+        parsedGlobalTool.status === "budget_exhausted" && parsedGlobalTool.scope === "global-window" &&
+        Number.isInteger(parsedGlobalTool.retryAfterMs) && parsedGlobalTool.retryAfterMs >= 1000 &&
+        parsedGlobalTool.retryAfterMs <= W && budgetHits === 0);
+    BE.resetManualBudgetLedger();
+    for (let i = 0; i < 6; i++) BE.manualBudgetReserve(ctxB.sessionID, `预占对象 ${i} ` + "k".repeat(80));
+    const budgetedOut = await drTool.execute({ subject: "手动工具预算执行路径对象：" + "x".repeat(80) }, ctxB);
+    let parsedBudget = null;
+    try { parsedBudget = JSON.parse(budgetedOut); } catch {}
+    t("execute 预算拒绝返回本地 JSON（budget_exhausted/session-window）且零网络请求",
+      () => parsedBudget && parsedBudget.source === "dual-review.manual-budget" &&
+        parsedBudget.status === "budget_exhausted" && parsedBudget.scope === "session-window" &&
+        Number.isInteger(parsedBudget.retryAfterMs) && parsedBudget.retryAfterMs >= 1000 &&
+        parsedBudget.retryAfterMs <= W && budgetHits === 0);
+    budgetServer.closeAllConnections?.();
+    await new Promise((resolve) => budgetServer.close(resolve));
+  }
 } finally {
   for (const f of bundles) fs.rmSync(f, { force: true });
   fs.rmSync(tmpData, { recursive: true, force: true });

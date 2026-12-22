@@ -19,7 +19,7 @@
 //     输出 merged/backup/conflict/skippedFiles/sourceArchiveFiles 等计数；失败返回非零。
 //   node memory-sync.mjs            # 无参：用法 + 全部记忆根体检（含孤儿根检测，不会自动合并）
 //
-// 同步规则（INSTRUCTIONS.md 自我进化段下发）：A 项目会话沉淀了 B 项目专属事实时，
+// 同步规则（INSTRUCTIONS.md 记忆与复用段下发）：A 项目会话沉淀了 B 项目专属事实时，
 // 立即用本脚本镜像到 B 的记忆根——「同步即沉淀的一部分」，不同步等于没记。
 //
 // 安全边界：
