@@ -291,10 +291,6 @@ const SLEEP_CMD_RE = /(?:^|[;|&])\s*Start-Sleep\s+(?:[-\d])/i;
 // 这些形态下命令自身的 exit 不可信（失败会被吞成 0）：只算「跑过」，不参与「跑赢」判定。
 // 注意：&& 不吞码（短路，左侧失败整体即失败）；|| false 不吞码（false 退出码为 1，
 // 忠实保留前段失败）；|| exit N（N≠0）传播失败也不吞码——三者都不得标记为遮蔽。
-// 已知残余（意图启发式的边界，宁少遮蔽不误杀）：tee/head 等透传后段技术上仍覆盖前段
-// 退出码，此处按「用户意图是留档/截断而非掩盖」豁免；grep 会因匹配与否改变退出码，
-// 已移出豁免（这类静默改写退出码的后段必须判遮蔽）。
-const PIPE_PASS_THROUGH = /\|\s*(?:tee|head|tail|cat|less|more|wc|sort|uniq|column|iconv|tr)\b[^|;&]*/gi;
 const SUCCESS_TAIL = /^(?:true|:|exit\s+0\b|echo)\b/i; // 以成功命令开头的分号尾段
 function exitMasked(cmd) {
   const c = String(cmd ?? "");
@@ -305,11 +301,11 @@ function exitMasked(cmd) {
   const tail = (c.split(";").pop() ?? "").trim();
   const segs = tail.split(/&&/i);
   if (SUCCESS_TAIL.test(tail) && segs.every((seg) => SUCCESS_TAIL.test(seg.trim()))) return true;
-  // 无 pipefail 的管道：前段失败被后段吞掉。透传/截断类后段豁免（见头注），豁免后
-  // 仍存在其他单管道 → 保守判遮蔽。pipefail 只认显式 `set ±o pipefail`（echo 文本/
-  // 文件名里的 "pipefail" 字样不得误豁免）
+  // 无 pipefail 的管道：前段失败被后段吞掉；tee/head/cat 等透传后段的退出码同样不代表
+  // 前段成功，不再按意图豁免。pipefail 只认显式 `set ±o pipefail`（echo 文本/文件名里的
+  // "pipefail" 字样不得误豁免）。
   if (/(?<!\|)\|(?!\|)/.test(c) && !/\bset\s+[-+][a-zA-Z]*o\s+pipefail\b/i.test(c)) {
-    if (/(?<!\|)\|(?!\|)/.test(c.replace(PIPE_PASS_THROUGH, " "))) return true;
+    return true;
   }
   return false;
 }
@@ -754,18 +750,197 @@ function clipFixText(text, max = 600) {
   return cp.slice(0, keep).join("") + note;
 }
 
-const PLACEHOLDER_TAIL = String.raw`(?:(?:本次|当前|本轮|审查|复核|经?核对|检查)\s*)*(?:(?:暂?无|没(?:有)?|n\/a|none|不适用|暂?不(?:需要?|要|用|必))(?:任何|新增|必须|具体|必修|修改|修复|项|内容|问题|缺陷|遗漏|适用|需|须|\s)*|未发现(?:新增|必须|具体|任何|\s)*(?:问题|缺陷|遗漏|风险|隐患|修复|必修|修改)(?:项|内容)?|(?:审查|复核|检查|核对)\s*通过)`;
-const PLACEHOLDER_LINE_RE = new RegExp(
-  String.raw`^(?:(?:[-*•]|\d{1,3}[.)、])\s*)*(?:无|暂无|none|n\/a|no\s+(?:must[- ]?fix|required|necessary|blocking)\s*(?:items?|issues?|fixes?)?|不适用|无(?:新增|任何)*(?:问题|缺陷|遗漏|风险|隐患)|暂无(?:新增|任何)*(?:问题|缺陷|遗漏|风险|隐患)|没有(?:新增|任何)*(?:问题|缺陷|遗漏|风险|隐患)|未发现(?:新增|必须|具体|任何)*(?:问题|缺陷|遗漏|风险|隐患|修复|必修|修改)(?:项|内容)?|没有(?:任何)?(?:需要?|须)(?:修复|修改)(?:的)?(?:任何)?(?:内容|项)?|暂无(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:项|内容)?|暂?无(?:需|须|用)(?:要|任何)?(?:修复|修改)(?:任何)?(?:的)?(?:项|内容)?|暂?不(?:需要?|要|用|必)(?:修复|修改)(?:任何)?(?:的)?(?:项|内容)?|无待(?:修复|修改|必修)(?:项|内容)?|暂无待(?:修复|修改|必修)(?:项|内容)?|没有待(?:修复|修改|必修)(?:项|内容)?|没有(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:项|内容)?|无(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:项|内容)?)(?:\s*(?:[（(]` + PLACEHOLDER_TAIL + String.raw`[）)]|[.。]))*$`,
-  "i"
+// 占位核心短语：只匹配「明确否定存在必修项」的形态，刻意保留 fail-closed 边界：
+// - 「暂无修复」「没有修复」（无否定限定词修饰“修复”，意为“尚未修复”）不匹配；
+// - 「未发现修复方案」「无待修复方案」「暂无需要修改的权限校验」（非“项/内容”宾语或带具体对象）不匹配；
+// - 「无权限控制」「无鉴权校验」（“无”后直接接具体防护机制名）不匹配。
+// 查漏补缺六轮（2026-12-22）：新旧实现差分探针确认五轮白名单仍把一批现实
+// 「无必修」措辞误判为真实项（PASS→FAIL）——裸「没有/均无」、Markdown·引号包裹、段落标签回显、
+// 「通过」家族、复审前缀、建议型括号尾注、零计数尾注、整行括注与分隔线。行级先剥离排版噪声
+// （强调符/行内代码/引号/状态符号/列表标记/标签冒号）再判定；尾注按「否定说明 / 零计数 /
+// 显式建议标记且余文无修复动词·风险对象 / 收窄说明白名单」判定。显式「不通过」遇占位仍阻断
+// （fail=saysFail），放行只发生在裁决为通过且必修段仅含说明的场合。
+// 查漏补缺七轮（2026-12-22）：探针补证「事项/遗留·剩余/无括号尾注/尾注内注·说明标签/标题·编号前缀/
+// 上方/None found」仍误报真实项；最小补收，其中「遗留·剩余+修复」要求显式「项/事项/内容」宾语（裸「无遗留修复」
+// 语义歧义保持真实项），无括号尾注同样要求前置核心为否定核心且每段尾注过 isSafeParenNote。
+// 否定前缀（可空）：审查动作说明（经审查/本次复审后…）或范围副词（本次/本轮/均/都/皆）。
+const NEG_LEAD_SRC = String.raw`(?:(?:经|经过)?(?:本次|当前|本轮|此次)?(?:审查|复核|复审|评审|检查|核对|走查)(?:后|中)?\s*[，,：:]?\s*|(?:本次|当前|本轮|此次)(?:均|都|皆)?\s*|(?:均|都|皆)\s*)?`;
+const PLACEHOLDER_CORE_SRC = String.raw`(?:` +
+  String.raw`${NEG_LEAD_SRC}(?:无|暂无|没有|空|none(?:\s+(?:found|identified))?|n\/a|不适用|no\s+(?:must[- ]?fix|required|necessary|blocking)\s*(?:items?|issues?|fixes?)?)|` +
+  String.raw`${NEG_LEAD_SRC}(?:无|没有)(?:必须修复|必修)?(?:的)?内容|` +
+  String.raw`${NEG_LEAD_SRC}(?:无|暂无|没有)(?:新增|遗留|剩余|任何|阻断|阻断性)*(?:问题|缺陷|遗漏|风险|隐患|事项)|` +
+  String.raw`${NEG_LEAD_SRC}(?:无|暂无|没有)(?:遗留|剩余)(?:必须)?(?:的)?(?:修复|必修)(?:项|事项|内容)|` +
+  String.raw`${NEG_LEAD_SRC}(?:未|没|没有)发现(?:新增|必须|具体|任何|需要|需|须|应|\s)*(?:(?:问题|缺陷|遗漏|风险|隐患|漏洞)|(?:修复|必修|修改)(?:项|事项|内容)?)|` +
+  String.raw`${NEG_LEAD_SRC}(?:未|没|没有)发现(?:新增|必须|具体|任何|需要|需|须|应)+(?:修复|必修|修改)(?:的)?(?:问题|缺陷|项|事项|内容)?|` +
+  String.raw`${NEG_LEAD_SRC}(?:无|暂无|没有)(?:新增|必须|具体|任何)+(?:修复|必修|修改)(?:的)?(?:项|事项|内容|问题|缺陷)?|` +
+  String.raw`${NEG_LEAD_SRC}(?:无|暂无|没有)(?:修复|必修|修改)(?:项|事项|内容)|` +
+  String.raw`${NEG_LEAD_SRC}(?:暂?无|没(?:有)?)(?:需|须|用)(?:要|任何)?(?:修复|修改)(?:任何)?(?:的)?(?:项|事项|内容)?|` +
+  String.raw`${NEG_LEAD_SRC}暂?不(?:需要?|要|用|必)(?:修复|修改)(?:任何)?(?:的)?(?:项|事项|内容)?|` +
+  String.raw`${NEG_LEAD_SRC}(?:无待|暂无待|没有待)(?:修复|修改|必修)(?:的)?(?:项|事项|内容)?|` +
+  String.raw`${NEG_LEAD_SRC}(?:(?:结论|结果|判定|裁决)(?:(?:\s*[:：])|为|是)?\s*)?(?:已)?通过` +
+  String.raw`)`;
+const PLACEHOLDER_CORE_RE = new RegExp(`^${PLACEHOLDER_CORE_SRC}$`, "i");
+// 括号尾注含肯定性修复要求/追加（需补充…/但必须修复…/仍有…）一律不当占位。
+const PAREN_DEMAND_RE = /(?<![无未不非])(?:需要|需|须|必须|务必|应该|应当|应|请)\s*(?:修复|修改|处理|补齐|补充|调整|重构|解决|改进|增加|添加)|(?:但|然而|不过|仍有|仍存在|还有|另有|除了)/;
+// 显式建议/非阻断标记开头的说明型尾注（建议优化…/可后续改进…/仅有非阻断建议…/其余为建议…）：
+// 「可」只接受后接软动词的形态（可修复/可行性待定不算）；标记之后的余文一旦出现修复动词、
+// 风险/防护对象（含权限·安全·数据类词汇，即使措辞为建议也保守判真实项），或补充/完善类
+// 动词缺少测试·注释·文档类宾语，仍按真实项（fail-closed）。
+// 空白只跟随实际命中的可选词组消费（每词后至多一个 \s*），避免多个相邻可选组的 \s* 切分长空白导致回溯爆炸。
+const PAREN_ADVISORY_HEAD_RE = /^(?:但|然而|不过|只是)?\s*(?:(?:均|都|仅|只)\s*)?(?:(?:是|为|系|属于|含|包含|有|存在)\s*)?(?:其余(?:均|都|皆)?(?:为|是|仅)?\s*)?(?:(?:若干|一些|少量|个别|部分)\s*)?(?:建议|推荐|宜|不妨|可选|非必须|非必需|非阻断|非关键|轻微|次要|低优先级|优化项|改进项|改进空间|提升空间|锦上添花|后续|可(?:以)?(?:\s*(?:后续|之后|再|择机|酌情|进一步))?\s*(?:优化|改进|完善|跟进|参考|忽略|考虑|评估|梳理|补充|补|增加|添加))/;
+const PAREN_RISK_RE = /(?:修复|修正|改正|纠正|补齐|补救|解决|处理|消除|拦截|校验|鉴权|验证|重试|回滚|越权|绕过|注入|泄露|丢失|损坏|崩溃|死锁|竞态|漏洞|权限|认证|授权|安全|敏感|隐私|密码|密钥|令牌|凭据|加密|脱敏)/;
+const PAREN_ADD_RE = /(?:补充|补|增加|添加|完善|新增)/;
+const PAREN_SOFT_OBJ_RE = /(?:测试|单测|单元测试|用例|注释|文档|说明|日志|提示|报错|错误信息|命名|类型)/;
+// 收窄说明型尾注白名单：指向建议/分析段（详见建议改进项）、仅建议项、不影响交付；
+// 防「无（详见权限绕过位置）」「详见建议改进项：权限绕过」等带具体目标/追加内容的尾注被吞。
+const PAREN_SAFE_NOTE_RE = new RegExp(
+  "^(?:" +
+    String.raw`(?:详见|参见|具体见|见)(?:\s*(?:下方|下面|下文|下述|上述|以上|上文|上方|下|上))?(?:\s*的)?\s*(?:非阻断(?:性)?建议|改进建议|优化建议|建议改进项|建议改进|建议部分|建议清单|建议列表|建议项|建议|分析|说明)(?:一节|一节内容|部分|段落|段|章节|小节|列表|清单)?` +
+    "|" +
+    String.raw`(?:仅|只)?(?:有)?(?:少量|个别|若干|轻微|非阻断|非必需|可选|低优先级)*(?:的)?(?:建议|优化|改进|提示)(?:项|点|类)?(?:\s*[，,、；;]?\s*(?:可|可供)?(?:后续|之后)?(?:再)?(?:优化|改进|跟进|参考|补充测试|补测|忽略|确认))*(?:\s*[，,、；;]\s*不影响(?:本次)?(?:交付|通过|合入|合并))?` +
+    "|" +
+    String.raw`(?:非阻断|非必需|可选)(?:项|问题)?(?:\s*[，,、；;]?\s*可?(?:后续)?(?:优化|改进|跟进|忽略))?` +
+    "|" +
+    String.raw`不影响(?:本次)?(?:交付|通过|合入|合并|上线|发布)` +
+    ")$",
+  "i",
 );
+// Markdown 强调/行内代码与引号是排版噪声，判定前剥离；首部状态符号（✅/✔ 等）同理。
+const PLACEHOLDER_NOISE_RE = /[*`"“”‘’「」『』]/g;
+const PLACEHOLDER_LEAD_NOISE_RE = /^[\s\u200D\uFE0F✅☑☐✔√✓➤►➡→•▪◦·]+/;
+const PLACEHOLDER_LIST_MARKER_RE = /^(?:(?:[-*•]|#{1,6}\s+(?=\S)|\d{1,3}[.)、]|（[0-9一二三四五六七八九十]{1,3}）|\([0-9一二三四五六七八九十]{1,3}\)|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]{1,3}[、.])\s*)+/;
+// 段落标签回显（必须修复项：无 / 注：无 / 说明：无）：只剥离「标签+冒号」，其后正文照常判定。
+const PLACEHOLDER_LABEL_ECHO_RE = /^(?:必须修复项|必须修复|必修项|必修内容|必须修改项|注|备注|说明)\s*[:：]\s*/;
+// 零计数尾注（0 项/共 0 条/0 个必须修复项）：先于需求规则判定，避免「必须修复」字样被当成修复要求。
+const PAREN_ZERO_COUNT_RE = /^(?:共|合计|总计)?\s*(?:0|零)\s*(?:项|条|个|处)?(?:必须修复项|必修项|必须修复|必修)?(?:问题|缺陷)?$/;
+// 列表标记/状态符号/标签回显可交替出现（- ✅ 均无…），循环剥离到不变为止。
+function stripPlaceholderLead(s) {
+  for (;;) {
+    const next = s.replace(PLACEHOLDER_LEAD_NOISE_RE, "").replace(PLACEHOLDER_LIST_MARKER_RE, "").replace(PLACEHOLDER_LABEL_ECHO_RE, "").trim();
+    if (next === s) return s;
+    s = next;
+  }
+}
+function cleanPlaceholderText(raw) {
+  return String(raw ?? "").trim().replace(PLACEHOLDER_NOISE_RE, "").replace(/[.。!！~～]+$/, "").trim();
+}
+function isAdvisoryParenNote(s) {
+  const m = PAREN_ADVISORY_HEAD_RE.exec(s);
+  if (!m) return false;
+  const rest = s.slice(m[0].length);
+  if (PAREN_DEMAND_RE.test(rest) || PAREN_RISK_RE.test(rest)) return false;
+  if (PAREN_ADD_RE.test(rest) && !PAREN_SOFT_OBJ_RE.test(rest)) return false;
+  return true;
+}
+function isSafeParenNote(rawNote) {
+  let s = cleanPlaceholderText(rawNote);
+  // 尾注内的「注：/说明：/备注：」标签同样只剥前缀，余文仍走全套尾注规则；迭代剥离避免长前缀递归爆栈。
+  for (;;) {
+    if (!s) return true;
+    const label = s.match(/^(?:注|备注|说明)\s*[:：]\s*(.+)$/);
+    if (!label) break;
+    s = cleanPlaceholderText(label[1]);
+  }
+  if (PLACEHOLDER_CORE_RE.test(s)) return true;
+  if (/[（）()]/.test(s)) return false;
+  if (PAREN_ZERO_COUNT_RE.test(s)) return true;
+  if (isAdvisoryParenNote(s)) return true;
+  if (PAREN_DEMAND_RE.test(s)) return false;
+  if (PAREN_SAFE_NOTE_RE.test(s)) return true;
+  // 逗号/分号分段：每段各自是安全说明才放行（「详见建议改进项，不影响交付」）。
+  const segs = s.split(/[，,；;]\s*/).filter(Boolean);
+  return segs.length > 1 && segs.every((seg) => isSafeParenNote(seg));
+}
+const MAX_PLACEHOLDER_TAIL_NOTES = 64;
+function isPlaceholderLine(rawLine) {
+  let s = String(rawLine ?? "").trim().replace(PLACEHOLDER_NOISE_RE, "");
+  const bracketed = s.match(/^[【\[](.*)[】\]]$/);
+  if (bracketed) s = bracketed[1];
+  s = stripPlaceholderLead(s.trim());
+  const notes = [];
+  for (;;) {
+    s = cleanPlaceholderText(s);
+    // 整行括注（（详见建议改进项））同样落为「空正文 + 尾注」，由尾注判定决定。
+    const m = s.match(/^(.*?)\s*[（(]([^（）()]*)[）)]$/);
+    if (!m) break;
+    // 尾注数量超限按真实项 fail-closed，避免超长行反复从头匹配退化为二次方。
+    if (notes.length >= MAX_PLACEHOLDER_TAIL_NOTES) return false;
+    s = m[1];
+    notes.push(m[2]);
+  }
+  if (!s) return notes.length > 0 && notes.every(isSafeParenNote);
+  if (PLACEHOLDER_CORE_RE.test(s)) return notes.every(isSafeParenNote);
+  // 无括号说明尾注（无，但建议后续优化 / 无：详见建议改进项）：逗号/冒号前正文仍须是否定核心，
+  // 尾注逐段走同一套 isSafeParenNote（含修复动词/风险对象/需求规则即判真实项）。
+  const split = s.match(/^([^，,：:；;]+)\s*[，,：:；;]\s*([\s\S]+)$/);
+  if (split && PLACEHOLDER_CORE_RE.test(split[1].trim()) && notes.every(isSafeParenNote)) {
+    const segs = split[2].split(/[，,；;]\s*/).map((x) => x.trim()).filter(Boolean);
+    if (segs.length > 0 && segs.every((seg) => isSafeParenNote(seg))) return true;
+  }
+  return false;
+}
+// 纯排版行（分隔线/加粗星号）不承载条目：剥离噪声后为空即跳过，全部为空视同空段。
+function isNoiseOnlyLine(line) {
+  const s = stripPlaceholderLead(String(line ?? "").trim().replace(PLACEHOLDER_NOISE_RE, ""))
+    .replace(/[.。!！~～\-\s]+$/, "");
+  return s === "";
+}
+// 折叠块包裹壳（<details>/<summary> 标签、<!-- --> 注释定界符）本身不承载必修条目：先剥壳再按剩余
+// 正文判定，避免两类误判——①只有包裹壳的段体是空段，既不能判占位 PASS（模型省略了条目），也不能把
+// 标签行当条目误判 FAIL（空折叠块白烧一轮复审）；②注释内若确有条目文本，剥壳后照常按真实条目判 FAIL
+// （不因「写在注释里」就降级为 inconclusive）。按整段剥壳（而非逐行整行匹配）才能覆盖紧凑写法
+// `<details></details>`、`<details><summary></summary></details>` 与跨行注释 `<!--\n无\n-->`。
+// 标签只剥「受控属性语法」，非规范形态一律保留字面量（→ fail-closed 判 FAIL），逐条对应异源复审必修项：
+//   · 引号感知：属性值里的 `>`（`<details title="a > b">`）不截断标签（第二轮：剥壳残留 ` b"` 误判 FAIL）；
+//   · 限单行：属性区与引号值都不含 CR/LF，否则 `<details open\n- 越权读取\n>` 会吞掉跨行正文（第三/四轮）；
+//   · 引号值禁 `<`、限 200 字符（真实字符限长）：`<details title="<summary>x</summary>">` 不得跨标签起点，
+//     超长/未闭合引号一律不匹配（第四/五轮）；
+//   · 属性区只认 `name` / `name=value` 记号（name 必须以 ASCII 字母或下划线开头，裸值限 ASCII 安全字符集）：
+//     `<details open - 越权读取>`、`<details/foo - 越权读取>`、`<details-foo>`、`<detailsfoo>`、`<details=1>`、
+//     `<details :x>` 全部不匹配，正文不会被当成属性吞掉（第三/五/六轮）；
+//   · 属性组只挂开标签：闭合标签带属性（`</details x=1>`）属非规范形态，不剥（第六轮）；
+//   · 属性区若含列表标记（`- `/`* `/`1. ` 等）或任何非 ASCII 字符（如 `data-x="- 越权读取"`、`title="明细"`），
+//     说明属性值在承载正文 → 整个标签不剥，字面量保留判 FAIL（第六轮：属性值吞正文 fail-open）；
+//   · 整标签总长上限 2000 字符：超长不剥（第五轮建议，防单行超长属性区吞噬）。
+// 已知残余（第六轮异源复审后仍无法判定）：ASCII 裸值/引号值与合法属性不可区分（`<details data-x=fix-parse-null>`
+// 仍被当壳剥除 → 判空段 inconclusive）。inconclusive 不是静默 PASS（不写通过缓存、交付说明标注「按未审查交付，
+// 请人工留意」），且第六轮手动审查预算已耗尽，故按 review-accepted 登记。
+// 注释正文不当壳删：注释内 `<details>` 字面量保留为正文，fail-closed 判 FAIL（只删注释定界符）。
+const FIX_ATTR = "[A-Za-z_][A-Za-z0-9_.:-]*(?:=(?:\"[^\\r\\n\"<]{0,200}\"|'[^\\r\\n'<]{0,200}'|[A-Za-z0-9_.:%#/?=&+@~,-]+))?";
+const FIX_WRAPPER_TAG_RE = new RegExp(
+  `<(?:details|summary)(?:[ \\t]+${FIX_ATTR}){0,64}[ \\t]*\\/?>|<\\/(?:details|summary)[ \\t]*>`,
+  "gi",
+);
+const FIX_TAG_MAX_LEN = 2000;
+const FIX_ATTR_ITEM_LIKE_RE = /(?:^|[ \t])(?:[-*+]|\d+[.)])[ \t]|[^\x00-\x7F]/;
+const FIX_COMMENT_RE = /<!--(?:>|->|[\s\S]*?(?:--!?>|$))/g;
+function stripTagsOutsideComments(segment) {
+  return segment.replace(FIX_WRAPPER_TAG_RE, (tag) =>
+    (tag.length <= FIX_TAG_MAX_LEN && !FIX_ATTR_ITEM_LIKE_RE.test(tag) ? "" : tag),
+  );
+}
+function stripFixWrappers(text) {
+  const src = String(text ?? "");
+  let out = "";
+  let last = 0;
+  for (const m of src.matchAll(FIX_COMMENT_RE)) {
+    out += stripTagsOutsideComments(src.slice(last, m.index));
+    // 注释：只去定界符，正文原样保留（`--!>` 也是 HTML 合法闭合；`<!-->`/`<!--->` 是完整空注释）
+    out += m[0] === "<!-->" || m[0] === "<!--->" ? "" : m[0].replace(/^<!--/, "").replace(/--!?>$/, "");
+    last = m.index + m[0].length;
+  }
+  return out + stripTagsOutsideComments(src.slice(last));
+}
+// 段体是否含真实条目行（剥壳后仍有非排版噪声行）：空段/纯排版/空折叠块统一为「无条目」。
+function hasFixSubstance(text) {
+  return stripFixWrappers(text).split(/\r?\n/).some((line) => !isNoiseOnlyLine(line));
+}
 function isPlaceholderFix(text) {
-  const lines = String(text ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const lines = stripFixWrappers(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length === 0) return true;
-  return lines.every((line) => {
-    const wrapped = line.match(/^[（(]([\s\S]*)[）)]$/);
-    return PLACEHOLDER_LINE_RE.test(wrapped ? wrapped[1].trim() : line);
-  });
+  const judged = lines.filter((line) => !isNoiseOnlyLine(line));
+  if (judged.length === 0) return true;
+  return judged.every(isPlaceholderLine);
 }
 
 // 合并旧/新必修清单：无法可靠识别多行语境/代码字面量/标识符大小写/小数前缀的条目边界时
@@ -778,7 +953,7 @@ function mergeFixEntries(oldFix, rawFix) {
   if (!oldText.trim()) return newText;
   if (!newText.trim()) return oldText;
   if (oldText === newText) return oldText;
-  return `【既有未闭环项】\n${oldText}\n\n【本次手动复审清单】\n${newText}`;
+  return `【既有未闭环项】\n${oldText}\n\n【本次复审清单】\n${newText}`;
 }
 
 // reviewPending 中的 fixSection 只有普通 FAIL 裁决的具体条目才是可核验残余；
@@ -1228,54 +1403,211 @@ function driftCheckDue(s) {
   }
 }
 
+// 裁决行排版清洗：只剥行首/行尾的 Markdown 修饰与状态符（标题/列表/引用标记、✅ 等、加粗星号、反引号、引号、句号），
+// 绝不删正文内部字符——防止把「通*过」拼成「通过」。循环每个分支至少消费 1 字符保证收敛。
+// 查漏补缺八轮（2026-12-22）扩展：①标签后允许加粗/反引号包裹（**结论**：通过）；②括号/圈号/中文
+// 编号起首（（一）/（1）/①/一、）；③全角中括号/圆括号与冒号起首（【通过】/（通过）/：通过）；
+// ④行尾补剥闭括号/闭中括号/冒号。负向同构（（不通过）【不通过】**结论**：不通过 等）仍经 failRe
+// 原文+清洗双轨命中，不新增误 PASS 面。
+function cleanVerdictHead(line) {
+  let s = String(line ?? "").trim();
+  for (;;) {
+    const next = s
+      .replace(/^(?:审查结论|最终结论|结论|判定|结果|裁决)(?:[*`]+)?\s*[:：]\s*/u, "")
+      .replace(/^(?:#{1,6}\s*|\d{1,3}[.)、]\s+|[-•]\s*|（[0-9一二三四五六七八九十]{1,3}）|\([0-9一二三四五六七八九十]{1,3}\)|[①-⑩]|[一二三四五六七八九十]{1,3}[、.][ \t]*|[\s✅☑☐✔√✓\uFE0F`*"“”‘’「」>【】（）『』:：]|\*+)/u, "");
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(/[\s`*"“”‘’「」*。）】：:]+$/u, "");
+}
+
+// 围栏代码块遮蔽：把 ```/~~~ 围栏块（含围栏行）替换为等长空白，保留换行与字符下标。
+// 仅用于段标题/截段定位——模型在示例代码块里复述协议段名（## 裁决 / 通过 / 无）时不得劫持
+// 真实段起点或截断真实必修项。全文被单个围栏包住（无围栏外协议段）时由调用方回退原文照旧解析。
+function maskFencedCode(text) {
+  const src = String(text ?? "");
+  const lines = src.split("\n");
+  let fence = null;
+  const out = lines.map((line) => {
+    const probe = line.replace(/\r$/, "").replace(/^[ \t]*(?:>[ \t]?)*/, "");
+    const open = probe.match(/^(`{3,}|~{3,})/);
+    if (fence) {
+      if (open && open[1][0] === fence.ch && open[1].length >= fence.len
+        && probe.slice(open[1].length).trim() === "") fence = null;
+      return " ".repeat(line.length);
+    }
+    if (open && !(open[1][0] === "`" && probe.slice(open[1].length).includes("`"))) {
+      fence = { ch: open[1][0], len: open[1].length };
+      return " ".repeat(line.length);
+    }
+    return line;
+  });
+  return out.join("\n");
+}
+
 // 从裁决文本解析结论。fail = 裁决「不通过」或「必须修复项」段非空；
 // inconclusive = 文本里没有「## 裁决」段（上游失败/一路阵亡等），不阻断（fail-open）。
 // 2026-12-11 查漏补缺：裁决段存在却既无「通过」也无「不通过」（且非选项回显）＝模型没给出
 // 结论；或缺「## 必须修复项」段＝无法确认无残余——两者都不得静默判 PASS 并写通过缓存。
 function parseReviewVerdict(text) {
-  const t = String(text ?? "");
-  // 段落提取：以「## 」标题定位，截到下一个「## 」或 <details> 为止（正则刻意不含换行转义）
-  const sectionAfter = (heading) => {
-    const i = t.indexOf(heading);
-    if (i < 0) return null;
-    const rest = t.slice(i + heading.length);
-    const end = rest.search(/##\s|<details>/);
-    return (end < 0 ? rest : rest.slice(0, end)).trim();
+  const t = String(text ?? "").replace(/^\uFEFF+/, "").replace(/[\u00A0\u3000]/g, " ");
+  // 段落提取：以行首标题定位，截到下一段（H2 或已知协议 H3/H4）或附加 <details> 明细为止。
+  // 必须锚定行首，防止 H3/H4 子标题或行内字面量截段/劫持起点。
+  // 查漏补缺八轮（2026-12-22）：序言行内复述段名不再劫持起点；标题冒号后单行内容折算段首。
+  // 查漏补缺九轮（2026-12-22）：支持缩进/引用标题（> ## 裁决），段体剥引用前缀；
+  // 终点仅对已知协议段名放宽装饰前缀，未知缩进标题不截段。
+  // 查漏补缺十轮（2026-12-22）：围栏代码块内模板不劫持真实段；纯列首真实标题优先于引用/缩进示例；
+  // 支持多层引用、ATX 尾随闭 #；空必修段不再与「无」同判 PASS。
+  // 查漏补缺十一轮（2026-12-22）：支持 H3 与括注后缀；H2 优先；纯（三选一）回显不占首行。
+  // 查漏补缺十二轮（2026-12-22，终审残余修复）：支持 H4、段名内加粗（## **裁决**）与 emoji 前缀，
+  // 归一 BOM/全角空格；围栏内必修段与围栏外裁决可同时解析（逐段回退原文，不再全局 masked 丢项）；
+  // <details> 包裹必修项且段内无其他正文时保留明细，避免空段 inconclusive fail-open。
+  // 查漏补缺十三轮（2026-12-23）：空段判定改「剥包裹壳后仍有真实条目行」口径——纯排版行（分隔线/
+  // 星号/空列表标记）与空 <details>/<summary> 折叠块（含紧凑与跨行写法）一律视同空段 inconclusive
+  // （此前 `---` 段体被当成已确认无残余静默 PASS，空折叠块则被当成真实必修项误判 FAIL）；注释内确有条目
+  // 文本时剥壳后照常判 FAIL，不因「写在注释里」降级为 inconclusive（异源复审必修项闭环）。
+  const masked = maskFencedCode(t);
+  const H = "(?:(?:\\*\\*|__)[ \\t]*)?";
+  const DECOR = "(?:[\\p{Extended_Pictographic}\\u2600-\\u27BF\\u2B00-\\u2BFF]\\uFE0F?[ \\t]*)*";
+  const PROTOCOL = "(?:建议改进项|对质与覆盖|必须修复项|裁决)";
+  const headingRe = (heading) => {
+    const name = String(heading ?? "").replace(/^##\s*/, "");
+    const escName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^([ \\t]*)((?:>[ \\t]?)*)[ \\t]*${H}(#{2,4})[ \\t]*${H}${DECOR}${escName}(?:[ \\t]*(?:\\*\\*|__))?(?=[ \\t：:（(]|$)([^\\n]*)`, "gmu");
   };
-  const verdictSection = sectionAfter("## 裁决");
-  const fixSectionRaw = sectionAfter("## 必须修复项");
+  const bodyOfHeading = (m, source, includeDetailsWhenEmpty = false) => {
+    const start = m.index + m[0].length;
+    const plain = m[1] === "" && m[2] === "";
+    const level = m[3].length;
+    const knownPlain = (lvl) => `^${H}#{${lvl}}[ \\t]*${H}${DECOR}${PROTOCOL}(?=[ \\t：:（(]|$)`;
+    const knownDeco = (lvl) => `^[ \\t]*(?:>[ \\t]?)*[ \\t]*${H}#{${lvl}}[ \\t]*${H}${DECOR}${PROTOCOL}(?=[ \\t：:（(]|$)`;
+    const anyH2Plain = `^${H}##(?!#)`;
+    const anyH2Deco = `^[ \\t]*(?:>[ \\t]?)*[ \\t]*${H}##(?!#)`;
+    // 无缩进/无引用的真实段只认列首同/更高层 H2（H3/H4 模式另认列首已知协议同/更高层）为下一段，
+    // 引用/缩进示例标题不截断真实段体；引用/缩进形态的整块输出才放宽已知协议段名的装饰形态作终点。
+    const endSrc = !plain
+      ? `${knownDeco(2)}|${knownDeco(3)}|${knownDeco(4)}|${anyH2Deco}`
+      : level === 2
+        ? anyH2Plain
+        : level === 3
+          ? `${knownPlain(3)}|${anyH2Plain}`
+          : `${knownPlain(4)}|${knownPlain(3)}|${anyH2Plain}`;
+    const end = source.slice(start).search(new RegExp(endSrc, "mu"));
+    let after = t.slice(start, end < 0 ? t.length : start + end);
+    if (m[2]) after = after.replace(/^[ \t]*(?:>[ \t]?)+/gm, "");
+    const dm = after.match(/(?:^|\n)[ \t]*<details\b/i);
+    if (dm) {
+      const idx = dm.index + (dm[0].startsWith("\n") ? 1 : 0);
+      const before = after.slice(0, idx);
+      const hasSubstance = hasFixSubstance(before);
+      if (hasSubstance || !includeDetailsWhenEmpty) after = before;
+    }
+    const inline = m[4].replace(/^[ \t]*[：:][ \t]*/, "").replace(/[ \t]+#+[ \t]*$/, "").trim();
+    return ((inline ? inline + "\n" : "") + after).trim();
+  };
+  const sectionAfter = (heading, source, includeDetailsWhenEmpty = false) => {
+    const re = headingRe(heading);
+    const pick = (src) => {
+      let plain2 = null;
+      let plain3 = null;
+      let plain4 = null;
+      let deco2 = null;
+      let deco3 = null;
+      let deco4 = null;
+      for (const m of src.matchAll(re)) {
+        const level = m[3].length;
+        if (m[1] === "" && m[2] === "") {
+          if (level === 2) plain2 = m;
+          else if (level === 3) plain3 = m;
+          else plain4 = m;
+        } else if (level === 2) {
+          if (!deco2) deco2 = m;
+        } else if (level === 3) {
+          if (!deco3) deco3 = m;
+        } else if (!deco4) {
+          deco4 = m;
+        }
+      }
+      return plain2 ?? plain3 ?? plain4 ?? deco2 ?? deco3 ?? deco4;
+    };
+    // <details> 之后是附加明细（可能引用旧裁决/模板）：段标题优先在其前定位，仅在前部无段时回退全文
+    const detailsAt = source.search(/<details>/m);
+    const m = pick(detailsAt >= 0 ? source.slice(0, detailsAt) : source) ?? (detailsAt >= 0 ? pick(source) : null);
+    if (!m) return null;
+    return bodyOfHeading(m, source, includeDetailsWhenEmpty);
+  };
+  const plainSectionsBeforeDetails = (heading, source) => {
+    const re = headingRe(heading);
+    const detailsAt = source.search(/<details>/m);
+    const src = detailsAt >= 0 ? source.slice(0, detailsAt) : source;
+    const out = [];
+    for (const m of src.matchAll(re)) {
+      if (m[1] === "" && m[2] === "") out.push(bodyOfHeading(m, source));
+    }
+    return out;
+  };
+  const sectionsFrom = (heading) => {
+    const outside = plainSectionsBeforeDetails(heading, masked);
+    return outside.length > 0 ? outside : plainSectionsBeforeDetails(heading, t);
+  };
+  // 逐段回退：围栏内必修段 + 围栏外裁决时，masked 找不到必修段必须回退原文，不能全局改用 masked 丢项。
+  const sectionFrom = (heading, includeDetailsWhenEmpty = false) =>
+    sectionAfter(heading, masked, includeDetailsWhenEmpty) ?? sectionAfter(heading, t, includeDetailsWhenEmpty);
+  const verdictSection = sectionFrom("## 裁决");
+  const fixSectionRaw = sectionFrom("## 必须修复项", true);
   const fixSection = fixSectionRaw ?? "";
   // 空段判定与手动 FAIL 的占位判定统一走 isPlaceholderFix：避免「无必须修复项」「（无）」
   // 「N/A」「无需修改」等占位在自动路径被当成真实残余误判 FAIL。
   const mustFixEmpty = isPlaceholderFix(fixSection);
   // 只剥离真正同时含正/反选项的模板行；明确「不通过（三选一）」仍是有效否决。
   // 多行回显在剥离标题后若仍同时含正/反选项，同样按未裁决；只信首个非空行。
-  const failRe = /(?:不|未|无法|不能|不予|不可)通过|未获通过|通过(?:条件)?(?:不成立|不满足|未满足)|驳回|否决/;
-  const passRe = /^(?:(?:结论|判定|结果)\s*[:：]\s*)?(?:有条件\s*)?通过(?:\s|[。.;；，,（(]|$)/;
-  const rawLines = (verdictSection ?? "").split(/\r?\n/);
-  const echoOptions = rawLines.some((line) => /三选一/.test(line));
+  const failRe = /(?:不|未|无法|不能|不予|不可)通过|不同意通过|反对通过|未获通过|通过(?:条件)?(?:不成立|不满足|未满足)|驳回|否决/;
+  const passRe = /^(?:有条件\s*)?通过(?:\s|[。.;；，,（(]|$)/;
   const failGlobalRe = new RegExp(failRe.source, "g");
   const hasPassChoice = (line) => /通过/.test(line.replace(failGlobalRe, ""));
-  const residualLines = rawLines.filter((line) => {
-    if (/^\s*三选一\s*[:：]?\s*$/.test(line)) return false;
-    return !(/三选一/.test(line) && failRe.test(line) && hasPassChoice(line));
-  });
-  const firstLine = residualLines.map((x) => x.trim()).find(Boolean) ?? "";
-  const echoOnly = echoOptions && residualLines.some((line) => failRe.test(line)) && residualLines.some(hasPassChoice);
-  const saysFail = !echoOnly && failRe.test(firstLine);
-  const saysPass = !echoOnly && !saysFail && passRe.test(firstLine);
+  const classifyVerdict = (section) => {
+    const rawLines = (section ?? "").split(/\r?\n/);
+    const echoOptions = rawLines.some((line) => /三选一/.test(line));
+    const residualLines = rawLines.filter((line) => {
+      if (/^\s*三选一\s*[:：]?\s*$/.test(line)) return false;
+      if (/^\s*[（(][^（）()]*三选一[^（）()]*[）)]\s*[。.:：]?\s*$/.test(line) && !failRe.test(line) && !hasPassChoice(line)) return false;
+      return !(/三选一/.test(line) && failRe.test(line) && hasPassChoice(line));
+    });
+    const firstLine = residualLines.map((x) => x.trim()).find(Boolean) ?? "";
+    const head = cleanVerdictHead(firstLine);
+    const echoOnly = echoOptions && residualLines.some((line) => failRe.test(line)) && residualLines.some(hasPassChoice);
+    const saysFail = !echoOnly && (failRe.test(firstLine) || failRe.test(head));
+    const saysPass = !echoOnly && !saysFail && passRe.test(head);
+    return { saysFail, saysPass, echoOnly, undecided: !saysPass && !saysFail };
+  };
+  const mainVerdict = classifyVerdict(verdictSection);
+  const saysFail = mainVerdict.saysFail;
+  const saysPass = mainVerdict.saysPass;
   // 裁决段存在但未给出明确通过/失败（包括纯模板回显）＝不可判，绝不能默认 PASS。
-  const undecided = verdictSection !== null && !saysPass && !saysFail;
-  // 协议固定段序要求「必须修复项」段；缺段无法区分「无残余」与「模型省略」→ 按不可判处理
+  const undecided = verdictSection !== null && mainVerdict.undecided;
+  // 多份裁决/必修段（聚合结论后又复述旧裁决）时任一真实 FAIL 即 FAIL，避免后置 PASS 回显覆盖真裁决。
+  const allVerdictSections = sectionsFrom("## 裁决");
+  const failVerdictSec = allVerdictSections.find((sec) => classifyVerdict(sec).saysFail);
+  const dupVerdictFail = allVerdictSections.length > 1 && failVerdictSec !== undefined;
+  const allFixSections = sectionsFrom("## 必须修复项");
+  const failFixSec = allFixSections.find((sec) => !isPlaceholderFix(sec));
+  const dupFixFail = allFixSections.length > 1 && failFixSec !== undefined;
+  const shownVerdict = dupVerdictFail && !saysFail && failVerdictSec !== undefined ? failVerdictSec : (verdictSection ?? "");
+  const shownFix = dupFixFail && mustFixEmpty && failFixSec !== undefined ? failFixSec : fixSection;
+  // 协议固定段序要求「必须修复项」段；缺段/标题下段体全空无法区分「无残余」与「模型省略」→ 按不可判处理
   const missingFixSection = fixSectionRaw === null;
+  // 空段判定用「剥包裹壳后仍有真实条目行」口径（与 isPlaceholderFix 同源）：纯排版行（分隔线/星号/
+  // 空列表标记）与空 <details>/<summary> 折叠块（含紧凑/跨行写法）都视同空段——否则只写分隔线的段体
+  // 会被当成已确认无残余而静默 PASS，而空折叠块会被当成真实条目误判 FAIL。
+  const blankFixSection = !missingFixSection && !hasFixSubstance(fixSection);
   return {
-    fail: saysFail || !mustFixEmpty,
-    inconclusive: mustFixEmpty && (verdictSection === null || undecided || (!saysFail && missingFixSection)),
+    fail: saysFail || !mustFixEmpty || dupVerdictFail || dupFixFail,
+    inconclusive: mustFixEmpty && !dupVerdictFail && !dupFixFail && (verdictSection === null || undecided || (!saysFail && (missingFixSection || blankFixSection))),
     undecided,
     missingFixSection,
-    verdictLine: clipCodePoints(verdictSection ?? "", 100),
-    fixSection: clipFixText(fixSection, 600),
-    fixSectionFull: fixSection,
+    verdictLine: clipCodePoints(shownVerdict, 100),
+    fixSection: clipFixText(shownFix, 600),
+    fixSectionFull: shownFix,
   };
 }
 

@@ -255,6 +255,30 @@ function fixture() {
   t("瞬时 ENOENT 不计为不可读", /e\?\.code !== "ENOENT"/.test(src));
 }
 
+// ── 11) XDG_DATA_HOME 口径：仅清理 <XDG>/kilo，不碰兄弟目录；XDG 根拒绝作为 --data-dir ──
+{
+  console.log("== 11) XDG_DATA_HOME 边界 ==");
+  const xdg = fs.mkdtempSync(path.join(os.tmpdir(), `sm-xdg-${process.pid}-`));
+  const kilo = path.join(xdg, "kilo");
+  const oldDate = new Date(Date.now() - 40 * DAY);
+  const mkOld = (rel) => {
+    const p = path.join(rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, Buffer.alloc(64, "x"));
+    fs.utimesSync(p, oldDate, oldDate);
+    return p;
+  };
+  const kiloOld = mkOld(path.join(kilo, "log", "kilo-old.log"));
+  const siblingOld = mkOld(path.join(xdg, "log", "unrelated-old.log"));
+  const r = spawnSync(process.execPath, [SCRIPT, "--run", "--days", "30", "--json"],
+    { encoding: "utf8", timeout: 30_000, env: { ...process.env, XDG_DATA_HOME: xdg } });
+  t("XDG_DATA_HOME 下仅清理 kilo/ 子树", r.status === 0 && !fs.existsSync(kiloOld) && fs.existsSync(siblingOld),
+    `status=${r.status} stderr=${(r.stderr || "").slice(0, 120)}`);
+  const rejected = run(["--status"], xdg, { XDG_DATA_HOME: xdg });
+  t("--data-dir 等于 XDG_DATA_HOME 根 → 拒绝(exit 1)", rejected.status === 1, `status=${rejected.status}`);
+  fs.rmSync(xdg, { recursive: true, force: true });
+}
+
 // ── 汇总 ───────────────────────────────────────────────────
 console.log(`\n${pass} passed, ${fail} failed${fail ? "\nFAILED:\n  " + failed.join("\n  ") : ""}`);
 process.exit(fail ? 1 : 0);

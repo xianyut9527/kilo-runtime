@@ -53,7 +53,7 @@ if [ -z "$EXT" ]; then
   EXT="$(ls -d "$HOME"/.vscode/extensions/kilocode.kilo-code-*/bin/"$KILO_BIN_NAME" 2>/dev/null | sort -V | tail -1 || true)"
 fi
 # KILO_DB 覆盖时视为「离线/副本」目标：不套用 VACUUM 写者门禁（便于演练与迁移）
-DB="${KILO_DB:-$HOME/.local/share/kilo/kilo.db}"
+DB="${KILO_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/kilo/kilo.db}"
 IS_LIVE=1; [ -n "${KILO_DB:-}" ] && IS_LIVE=0
 # 维护状态目录（与 scripts/kilo-maintenance.ps1、plugin/maintenance-heartbeat.ts 三方共用；
 # 路径口径统一为 $HOME/.local/state/kilo/maintenance，任一侧改动必须同步另两侧）：
@@ -146,6 +146,7 @@ size_bytes() {
 # 清理前的运行环境失败也要留下新鲜失败证据（缺 kilo 二进制 / 缺 DB / 无法读 sqlite_master）。
 # 否则每日任务持续 exit 1，stats 却保留 lastResult=ok，心跳要等 7 天 stale 才发现。
 write_early_failure() {
+  if [ "$MODE" != "run" ]; then return 0; fi
   if [ "${KILO_MAINT_STATS:-0}" != "1" ] && [ "$IS_LIVE" != "1" ]; then return 0; fi
   mkdir -p "$MAINT_DIR" 2>/dev/null || return 0
   local prev_streak at bytes
@@ -277,9 +278,13 @@ gb() { awk -v b="$1" 'BEGIN{printf "%.2f", b/1073741824}'; }
 # KILO_WRITERS 显式注入：仅供离线回归桩使用（测试机可能没有 kilo 进程，无法稳定触发门禁）
 writers() {
   if [ -n "${KILO_WRITERS:-}" ]; then echo "$KILO_WRITERS"; return; fi
-  if command -v pgrep >/dev/null 2>&1 && pgrep -x -c kilo >/dev/null 2>&1; then
-    pgrep -x -c kilo || true
-  elif command -v tasklist >/dev/null 2>&1; then
+  if command -v pgrep >/dev/null 2>&1; then
+    local n
+    n=$(pgrep -x kilo 2>/dev/null | wc -l | tr -d ' \r' || true)
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    if [ "$n" -gt 0 ]; then echo "$n"; return; fi
+  fi
+  if command -v tasklist >/dev/null 2>&1; then
     tasklist 2>/dev/null | grep -ic 'kilo\.exe' || true
   else
     echo 0
@@ -530,7 +535,15 @@ INTEGRITY_FAILED=0   # 区分“清理语句失败”与“库完整性异常”
 # 注意：`kilo db` 每次调用约 2s 是 CLI 冷启动开销（Bun + 迁移检查），不是持锁时间，
 # 因此这里只统计「本批剩余待删行数」的收敛情况，阈值放宽以吸收启动开销。
 # 超阈值只告警不中断（已提交的批次是有效进展，可重跑收敛）。
-elapsed_ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+now_ms() {
+  local ns
+  ns=$(date +%s%N 2>/dev/null || true)
+  case "$ns" in
+    ''|*[!0-9]*) echo $(( $(date +%s) * 1000 )) ;;
+    *) echo $(( 10#$ns / 1000000 )) ;;
+  esac
+}
+elapsed_ms() { echo $(( $(now_ms) - $1 )); }
 report_batch() {
   local before="$1" after="$2" t0="$3" what="$4"
   local ms; ms=$(elapsed_ms "$t0")
@@ -551,7 +564,7 @@ delete_batched() {
     before=$(cnt_where "$table" "$where") || { echo "    FAIL: 待删行计数失败（${table}）" >&2; return 1; }
     case "$before" in ''|*[!0-9]*) echo "    FAIL: 待删行计数无效（${table}）: '$before'" >&2; return 1 ;; esac
     [ "$before" -eq 0 ] && return 0
-    t0=$(date +%s%N)
+    t0=$(now_ms)
     q "DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table WHERE $where LIMIT $size)" >/dev/null \
       || { echo "    FAIL: 分批删除失败（${table}）" >&2; return 1; }
     after=$(cnt_where "$table" "$where") || { echo "    FAIL: 剩余行计数失败（${table}）" >&2; return 1; }

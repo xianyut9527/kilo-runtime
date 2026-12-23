@@ -5,7 +5,7 @@
   "$schema": "https://app.kilo.ai/config.json",
 
   "model": "openllamas/deepseek-v4.1-flash-1214",
-  "small_model": "openllamas/minimax-m3.1-flash",
+  "small_model": "openllamas/glm-5.3-flash",
   "memory_model": "openllamas/minimax-m3.1-flash",
   "subagent_model": "openllamas/deepseek-v4.1-flash-1214",
   "subagent_depth": 2,
@@ -33,7 +33,7 @@
     "paths": ["__KILO_HOME__/.agents/skills"],
   },
 
-  // 被 agent/failover/moa/dual_review 引用的模型合计 ≤6。
+  // 被 agent/failover/moa/dual_review 引用的模型合计 ≤7（2026-12-22 glm-5.3-flash 进 small_model/orchestrator/failover 链后由 ≤6 扩为 ≤7）。
   "agent": {
     "code": {
       "model": "openllamas/deepseek-v4.1-flash-1214",
@@ -48,7 +48,7 @@
       "variant": "max",
     },
     "explore": {
-      "model": "openllamas/minimax-m3.1-flash",
+      "model": "openllamas/deepseek-v4.1-flash-1214",
       "variant": "low",
     },
     "compaction": {
@@ -57,7 +57,7 @@
       "variant": "low",
     },
     "orchestrator": {
-      "model": "openllamas/minimax-m3.1-flash",
+      "model": "openllamas/glm-5.3-flash",
       "variant": "high",
     },
     "verify": {
@@ -410,11 +410,13 @@
         // SSE 守卫（缺省开）：200 流内 error 帧显式失败交会话级重试；false 关闭。
         "sseGuard": true,
         // models 是当前模型之后的备用后缀；运行时会把当前模型置于链首再去重。
-        // 末位固定实测快且视觉可用的模型：glm-5.3-flash 实测很慢，已撤出全部路由引用。
+        // 末位固定实测快且视觉可用的模型（qwen3.8-flash）；glm-5.3-flash 实测偏慢，
+        // 仅按 2026-12-22 路由定稿保留在 small_model/orchestrator 与链第 2 跳。
         "failover": {
           "chain": {
             "models": [
               "deepseek-v4.1-flash-1214",
+              "glm-5.3-flash",
               "minimax-m3.1-flash",
               "qwen3.8-flash",
             ],

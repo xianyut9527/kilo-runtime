@@ -925,18 +925,21 @@ if ($RunOnce) {
 if ($AutoIfDue) {
     $st = Read-MaintState
     $did = @()
+    $failed = @()
     if (Test-Due $st.lastCleanup $CleanupEveryDays) {
-        if ((Invoke-Cleanup) -eq 0) { $st.lastCleanup = Get-Date; $did += 'cleanup' }
+        if ((Invoke-Cleanup) -eq 0) { $st.lastCleanup = Get-Date; $did += 'cleanup' } else { $failed += 'cleanup' }
     }
     if (Test-Due $st.lastDb $DbEveryDays) {
-        if ((Invoke-DbMaintain) -eq 0) { $st.lastDb = Get-Date; $did += 'db' }
+        if ((Invoke-DbMaintain) -eq 0) { $st.lastDb = Get-Date; $did += 'db' } else { $failed += 'db' }
     }
     Write-MaintState $st
     Invoke-StateDirHygiene
     Invoke-OrphanReap | Out-Null
     Ensure-VacuumBootstrap
-    if ($did.Count -eq 0) { Write-Host '[AUTO] 均未到期，跳过（-Status 可看到期时间）' }
+    if ($failed.Count -gt 0) { Write-Host "[AUTO] 失败：$($failed -join ' + ')（成功：$($did -join ' + ')）" }
+    elseif ($did.Count -eq 0) { Write-Host '[AUTO] 均未到期，跳过（-Status 可看到期时间）' }
     else { Write-Host "[AUTO] 已执行：$($did -join ' + ')" }
+    if ($failed.Count -gt 0) { exit 1 }
     exit 0
 }
 

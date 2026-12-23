@@ -173,6 +173,7 @@ async function makeStream(fetchFn, extra = {}) {
   const events = (raw ?? "").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
   const hits = events.filter((e) => e.action === "sse_error_frame");
   check("event-sse-error-frame    :", hits.length >= 5 && hits.some((e) => e.code === "429") && hits.some((e) => e.via === "guard_eof"));
+  check("event-model-attribution  :", hits.every((e) => e.from === "kimi-k2.6"));
   check("event-no-message-leak    :", hits.every((e) => !("message" in e) && !(e.error && /原文|content|半截/.test(String(e.error)))));
 }
 

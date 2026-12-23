@@ -555,17 +555,20 @@ export function modelRoutes(primary, fallbacks, singleModel) {
   return [...new Set(list)];
 }
 
-// 超时解析单点（moa/dual-review 共用口径）：配置值先显式 Number 转换（"1000" 字符串
+// 超时归一单点（timeoutsOf / attemptOnce / ask 共用口径）：配置值先显式 Number 转换（"1000" 字符串
 // 也接受），须为有限正数且 ≤ 2^31-1（setTimeout 超过该值会溢出立即触发），否则回退
 // 共享兜底常量（回退不抛错——病态配置最多损失长超时，绝不让调用路径崩溃）。
-// 收敛原因：该习语曾在 dual-review 漂移成 60_000 字面量。
+// 收敛原因：该习语曾在 dual-review 漂移成 60_000 字面量；`Number(x) > 0` 放行 Infinity/超界值
+// 会让 setTimeout 溢出成 1ms 立即超时（请求必然失败），必须与 timeoutsOf 同一把尺。
+const MAX_TIMEOUT_MS = 2_147_483_647;
+export function positiveTimeoutMs(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 && n <= MAX_TIMEOUT_MS ? n : fallback;
+}
 export function timeoutsOf(options) {
-  const t = Number(options?.timeout);
-  const c = Number(options?.chunkTimeout);
-  const ok = (n) => Number.isFinite(n) && n > 0 && n <= 2_147_483_647;
   return {
-    timeoutMs: ok(t) ? t : FALLBACK_TIMEOUT_MS,
-    idleMs: ok(c) ? c : FALLBACK_CHUNK_TIMEOUT_MS,
+    timeoutMs: positiveTimeoutMs(options?.timeout, FALLBACK_TIMEOUT_MS),
+    idleMs: positiveTimeoutMs(options?.chunkTimeout, FALLBACK_CHUNK_TIMEOUT_MS),
   };
 }
 
@@ -650,8 +653,8 @@ function parseRetryAfterMs(value) {
 // signal：可选外部取消信号（预留通道，当前调用方暂无来源）；触发即中止底层连接。
 // images/reasoningEffort：可选多模态与推理档位；缺省时请求体形状与旧版完全一致。
 async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, signal, images, reasoningEffort }) {
-  const totalMs = timeoutMs ?? FALLBACK_TIMEOUT_MS;
-  const idleTimeoutMs = idleMs ?? FALLBACK_CHUNK_TIMEOUT_MS;
+  const totalMs = positiveTimeoutMs(timeoutMs, FALLBACK_TIMEOUT_MS);
+  const idleTimeoutMs = positiveTimeoutMs(idleMs, FALLBACK_CHUNK_TIMEOUT_MS);
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort(signal.reason);
   if (signal) {
@@ -725,6 +728,7 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
   // ≤4KB + 顶层无 choices/error + phase queued/pending）→ 抛带 overloaded 措辞的
   // 503 语义错误，命中 isOverloadErr → CB 计数 + 2s/6s 过载退避（与主链路行为对齐）。
   const ctMeta = String(res.headers?.get?.("content-type") ?? "");
+  let prefetchedSse = "";
   if (/json/i.test(ctMeta)) {
     const raw = await res.text().catch(() => "");
     const trimmed = raw.trim();
@@ -750,51 +754,68 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
       cleanup();
       throw new Error(`${model}: 非 SSE 响应（content-type=${ctMeta}）：${trimmed.slice(0, 200)}`);
     }
+    // 兼容上游把 SSE 误标为 application/json：正文已被 res.text() 消费，直接复用文本，不能再取 reader。
+    prefetchedSse = trimmed;
   }
 
   // SSE 解析：按行拆，取 data: 载荷；[DONE] 结束；content 增量回调
-  const reader = res.body.getReader();
+  const reader = prefetchedSse ? null : res.body.getReader();
   const decoder = new TextDecoder();
+  const MAX_SSE_LINE_CHARS = 1_000_000;
   let buf = "";
   let text = "";
   // 终局帧（2026-12-11）：完整响应必带非空 finish_reason 或 [DONE]（网关四族实测两者皆有）。
   // 旧实现不校验——连接干净断开时半截文本被当完整结论返回（审查/裁决缺尾即假结论）。
   let sawDone = false;
   let finishReason = "";
+  const consume = (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      if (nl > MAX_SSE_LINE_CHARS) throw new Error(`${model}: SSE 单行超过 ${MAX_SSE_LINE_CHARS} 字符上限`);
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line || line.startsWith(":")) continue;
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") { sawDone = true; buf = ""; break; }
+      let json;
+      try { json = JSON.parse(payload); } catch { continue; }
+      // 流内 error 帧（网关限流/内容策略中断时发送）：显式失败——否则「半截内容 + [DONE]」会被
+      // 当完整成功。code/type 只作分类，不落 error.message 原文（上游可能回显请求体片段）。
+      if (json?.error) {
+        throw Object.assign(
+          new Error(`${model}: 流内错误（${String(json.error?.code ?? json.error?.type ?? "unknown")}）`),
+          { streamIncomplete: true },
+        );
+      }
+      if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
+        finishReason = json.choices[0].finish_reason;
+      }
+      const delta = json?.choices?.[0]?.delta?.content;
+      if (typeof delta === "string" && delta) {
+        text += delta;
+      }
+    }
+    if (!sawDone && buf.length > MAX_SSE_LINE_CHARS) {
+      throw new Error(`${model}: SSE 单行超过 ${MAX_SSE_LINE_CHARS} 字符上限`);
+    }
+  };
   try {
     armIdle();
-    while (true) {
+    if (prefetchedSse) {
+      consume(prefetchedSse.endsWith("\n") ? prefetchedSse : `${prefetchedSse}\n`);
+    } else while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        // 流结束：flush 解码器残留字节（末块可能切断多字节字符），否则尾部字符被静默丢弃
+        const tail = decoder.decode();
+        if (tail) consume(tail);
+        break;
+      }
       if (Date.now() - t0 > totalMs) throw new Error(`总时长超过 ${totalMs}ms`);
       armIdle();
-      buf += decoder.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line || line.startsWith(":")) continue;
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (payload === "[DONE]") { sawDone = true; buf = ""; break; }
-        let json;
-        try { json = JSON.parse(payload); } catch { continue; }
-        // 流内 error 帧（网关限流/内容策略中断时发送）：显式失败——否则「半截内容 + [DONE]」会被
-        // 当完整成功。code/type 只作分类，不落 error.message 原文（上游可能回显请求体片段）。
-        if (json?.error) {
-          throw Object.assign(
-            new Error(`${model}: 流内错误（${String(json.error?.code ?? json.error?.type ?? "unknown")}）`),
-            { streamIncomplete: true },
-          );
-        }
-        if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
-          finishReason = json.choices[0].finish_reason;
-        }
-        const delta = json?.choices?.[0]?.delta?.content;
-        if (typeof delta === "string" && delta) {
-          text += delta;
-        }
-      }
+      consume(decoder.decode(value, { stream: true }));
       // [DONE] 即协议终局：不等连接关闭（部分网关发完终局帧仍保持 keep-alive，
       // 旧实现会空等到 idle/total 超时并把完整结果当失败重试）
       if (sawDone) break;
@@ -826,7 +847,7 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
     }
   } finally {
     cleanup();
-    try { await reader.cancel(); } catch { /* 已结束则忽略 */ }
+    if (reader) try { await reader.cancel(); } catch { /* 已结束则忽略 */ }
   }
 
   // 已正常收尾但输出被预算/内容策略截断：即使正文为空也先按截断处理，避免空响应误判触发同模型重试。
@@ -912,7 +933,7 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
   const pin = explicitPin || singleModelCache;
   if (pin) model = pin.startsWith("openllamas/") ? pin.slice("openllamas/".length) : pin;
   const maxAttempts = Number.isInteger(attempts) && attempts > 0 ? attempts : MAX_ATTEMPTS;
-  const budgetMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : FALLBACK_TIMEOUT_MS;
+  const budgetMs = positiveTimeoutMs(timeoutMs, FALLBACK_TIMEOUT_MS);
   const t0 = Date.now();
   const requestEpoch = cbEpoch; // 本次请求所属状态代次：closed 态迟到 503 不得污染新阈值
   let lastErr;
@@ -1100,7 +1121,18 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
 // 调用方传绝对截止时间；每个候选模型独立计时，路由层仍可按剩余预算续试。
 export async function askWithDeadline(args, deadlineMs, tag) {
   // 预算已尽：直接失败，不再发出「1ms 后必然被取消」的请求（浪费一次连接与重试计数）。
-  const left = deadlineMs - Date.now();
+  // 类型先校验：只有 number 截止时间才参与运算——字符串（"Infinity"/"5000"）、bigint、Symbol 经减法
+  // 会被隐式转换（"Infinity" → Infinity 当作不设墙钟放行，Symbol/bigint 直接 TypeError），违反
+  // 「非数值按耗尽抛错且零请求」的契约（异源复审第三轮必修项）。
+  // Infinity 截止（=不设墙钟）夹到 MAX_TIMEOUT_MS（=2^31-1，setTimeout 上界，超出即溢出成 1ms）；
+  // NaN/-Infinity/非 number 无法判定剩余预算，按耗尽失败——否则 Math.min 仍得 NaN、`NaN <= 0` 为假
+  // 而放行，setTimeout(NaN) 在 Node 里按 1ms 执行，静默误杀真实请求。
+  let left = 0;
+  if (typeof deadlineMs === "number") {
+    const rawLeft = deadlineMs - Date.now();
+    left = Number.isFinite(rawLeft) ? Math.min(rawLeft, MAX_TIMEOUT_MS)
+      : (rawLeft === Infinity ? MAX_TIMEOUT_MS : 0);
+  }
   if (left <= 0) throw new Error(`${tag} 墙钟预算已耗尽`);
   const remaining = left;
   const controller = new AbortController();

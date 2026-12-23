@@ -38,7 +38,7 @@ function Resolve-FullPath([string]$p) {
 
 $ScriptDir = Resolve-FullPath (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Manifest  = Join-Path $ScriptDir 'install.manifest'
-$TargetDir = Resolve-FullPath $(if ($Target) { $Target } else { Join-Path $HOME '.config\kilo' })
+$TargetDir = Resolve-FullPath $(if ($Target) { $Target } else { Join-Path (Join-Path $HOME '.config') 'kilo' })
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     Write-Error "[INSTALL] FAIL: 目标目录为空（-Target 不能为空）"
     exit 1
@@ -66,15 +66,21 @@ function ConvertTo-FileUrlPath([string]$Path) {
     }
     return $sb.ToString()
 }
-$TargetUrl = 'file:///' + (ConvertTo-FileUrlPath $TargetNative)
-if ($TargetNative.StartsWith('/')) { $TargetUrl = 'file://' + (ConvertTo-FileUrlPath $TargetNative) }
+function ConvertTo-FileUrl([string]$Path) {
+    $native = ($Path -replace '\\', '/')
+    if ($native -match '^[A-Za-z]:$') { $native = $native + '/' }
+    $encoded = ConvertTo-FileUrlPath $native
+    if ($native.StartsWith('/')) { return 'file://' + $encoded }
+    return 'file:///' + $encoded
+}
+$TargetUrl = ConvertTo-FileUrl $TargetDir
 
 # 单模型模式活动期间禁止覆盖配置：install 会把 kilo.json 恢复成模板，但状态文件仍在，
 # 形成「配置已恢复、QG 仍旁路/restore 指向旧备份」的不一致。必须先 restore。
-$DataDir = if ($env:XDG_DATA_HOME) { Join-Path $env:XDG_DATA_HOME 'kilo' } else { Join-Path $HOME '.local\share\kilo' }
+$DataDir = if ($env:XDG_DATA_HOME) { Join-Path $env:XDG_DATA_HOME 'kilo' } else { Join-Path (Join-Path (Join-Path $HOME '.local') 'share') 'kilo' }
 $SingleState = Join-Path $DataDir 'single-model.json'
 if (Test-Path -LiteralPath $SingleState) {
-    $restoreScript = Join-Path $TargetDir 'scripts\single-model.mjs'
+    $restoreScript = Join-Path (Join-Path $TargetDir 'scripts') 'single-model.mjs'
     Write-Error "[INSTALL] FAIL: 单模型模式仍处于活动状态（$SingleState）。先运行 node `"$restoreScript`" restore，再重新安装。"
     exit 1
 }
@@ -298,7 +304,8 @@ $nodeSmokeCmd = $null
 $nodeSmokeSrc = $null
 # PS 5.1 无 ?. 运算符（PS7+ 专属，实测解析即炸），用 if 表达式取 Source。
 $nodePath = if ($nodeCmd) { $nodeCmd.Source } else { $null }
-foreach ($cand in @($nodePath, (Join-Path $env:LOCALAPPDATA "hermes\node\node.exe"))) {
+$hermesNodeCandidate = if ($env:LOCALAPPDATA) { Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'hermes') 'node') 'node.exe' } else { $null }
+foreach ($cand in @($nodePath, $hermesNodeCandidate)) {
     if ($cand -and (Test-Path $cand)) {
         & $cand -e "process.exit(typeof TransformStream === 'function' && typeof Headers === 'function' ? 0 : 1)" *> $null
         if ($LASTEXITCODE -eq 0) {
@@ -341,10 +348,10 @@ foreach ($smokePat in @('kilo-ts-smoke-hook-*.mjs', 'kilo-ts-smoke-run-*.mjs', '
 Get-ChildItem -LiteralPath $smokeTmp -Filter 'kilo-smoke-data-*' -Force -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -lt $smokeCutoff } |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-$tsSmokeCmd = $null; $tsSmokeKind = $null; $tsSmokeHookUrl = $null
+$tsSmokeCmd = $null; $tsSmokeKind = $null; $tsSmokeHookUrl = $null; $tsSmokeHookPath = $null
 if ($bunCmd) { $tsSmokeCmd = 'bun'; $tsSmokeKind = 'bun' }
 else {
-    foreach ($tsCand in @($nodePath, (Join-Path $env:LOCALAPPDATA "hermes\node\node.exe"))) {
+    foreach ($tsCand in @($nodePath, $hermesNodeCandidate)) {
         if (-not $tsCand -or -not (Test-Path -LiteralPath $tsCand)) { continue }
         $verOut = (& $tsCand -p "process.versions.node" 2>$null) -as [string]
         if ($LASTEXITCODE -ne 0 -or -not (Test-NodeTsWindow $verOut)) { continue }
@@ -366,7 +373,8 @@ export async function resolve(specifier, context, next) {
 }
 '@
         $tsSmokeCmd = $tsCand; $tsSmokeKind = 'node22'
-        $tsSmokeHookUrl = 'file:///' + ($hookPath -replace '\\', '/')
+        $tsSmokeHookPath = $hookPath
+        $tsSmokeHookUrl = ConvertTo-FileUrl $hookPath
         break
     }
 }
@@ -466,7 +474,7 @@ function Invoke-TsSmoke([string]$FileUrl, [switch]$Ve2) {
 foreach ($w in $toWrite) {
     if ($w.Src -match '[\\/]plugin[\\/].*\.ts$') {
         if ($tsSmokeKind) {
-            $fileUrl = 'file:///' + ($w.Src -replace '\\', '/')
+            $fileUrl = ConvertTo-FileUrl $w.Src
             # ① import 冒烟
             if (-not (Invoke-TsSmoke $fileUrl)) {
                 Write-Error "[INSTALL] FAIL: 插件冒烟加载失败（import 抛错），已中止下发（未写入任何文件；该文件会导致 kilo server 启动崩溃）：$($w.Src)"
@@ -484,7 +492,7 @@ foreach ($w in $toWrite) {
     }
     elseif ($w.Src -match '[\\/]lib[\\/].*\.ts$') {
         if ($tsSmokeKind) {
-            $fileUrl = 'file:///' + ($w.Src -replace '\\', '/')
+            $fileUrl = ConvertTo-FileUrl $w.Src
             if (-not (Invoke-TsSmoke $fileUrl)) {
                 Write-Error "[INSTALL] FAIL: 共享库冒烟加载失败，已中止下发（未写入任何文件）：$($w.Src)"
                 exit 1
@@ -501,7 +509,7 @@ foreach ($w in $toWrite) {
     # 构建期已锚定+冒烟过）则放行，否则硬失败：不允许无验证下发内容未锚定的 dist。
     if ($w.Src -match '[\\/]provider[\\/]hx-failover[\\/]dist[\\/].*\.m?js$') {
         if ($nodeSmokeCmd) {
-            $fileUrl = 'file:///' + ($w.Src -replace '\\', '/')
+            $fileUrl = ConvertTo-FileUrl $w.Src
             $smokeJs = "import('$fileUrl').then(() => process.exit(0)).catch(e => { console.error(String(e && e.message || e)); process.exit(1); })"
             $null = & $nodeSmokeSrc --input-type=module -e $smokeJs 2>&1
             if ($LASTEXITCODE -ne 0) {
@@ -636,7 +644,7 @@ if (-not $DryRun -and -not $Check -and $script:reloadWhat.Count -gt 0) {
 if (-not $DryRun -and -not $Check) {
     $startupDir = [Environment]::GetFolderPath('Startup')
     $startupLnk = Join-Path $startupDir 'kilo-maintenance.lnk'
-    $maintScript = Join-Path $ScriptDir 'scripts\kilo-maintenance.ps1'
+    $maintScript = Join-Path (Join-Path $ScriptDir 'scripts') 'kilo-maintenance.ps1'
     if (Test-Path -LiteralPath $startupLnk) {
         $lnkTarget = $null
         try {
@@ -693,8 +701,8 @@ if ($Check -and ($changed -gt 0 -or $strayList.Count -gt 0)) {
 
 # TS 冒烟引擎的临时文件清理（hook / runner；成功路径快速回收——
 # exit 1/强杀路径的残留由启动期 24h 陈旧清扫兜底）
-if ($tsSmokeKind -eq 'node22' -and $tsSmokeHookUrl) {
-    Remove-Item -LiteralPath ($tsSmokeHookUrl -replace '^file:///', '' -replace '/', '\') -Force -ErrorAction SilentlyContinue
+if ($tsSmokeKind -eq 'node22' -and $tsSmokeHookPath) {
+    Remove-Item -LiteralPath $tsSmokeHookPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $tsSmokeRunMjs -Force -ErrorAction SilentlyContinue
 }
 exit 0

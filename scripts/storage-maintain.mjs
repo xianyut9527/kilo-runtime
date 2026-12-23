@@ -76,23 +76,27 @@ for (let i = 0; i < args.length; i++) {
   else { console.error(`[FAIL] 未知参数 ${a}(支持 --status/--run/--days/--keep-snapshots/--data-dir/--json/--bigfile-bytes/--bigfile-idle-min)`); process.exit(1); }
 }
 
-// DATA_DIR 口径与 lib/hx-client.ts 同源:XDG_DATA_HOME 优先,否则 ~/.local/share/kilo。
+// DATA_DIR 口径与 lib/hx-client.ts 同源:XDG_DATA_HOME 优先(其下拼 kilo),否则 ~/.local/share/kilo。
 // (维护脚本不做 tmpdir 三级降级——tmpdir 下没有维护价值,宁缺勿错。)
+const XDG_ROOT = process.env.XDG_DATA_HOME ? path.resolve(process.env.XDG_DATA_HOME) : "";
+const DEFAULT_DATA_PARENT = path.resolve(os.homedir(), ".local", "share");
 const DATA_DIR = path.resolve(
-  DATA_DIR_OVERRIDE || process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share", "kilo")
+  DATA_DIR_OVERRIDE || (XDG_ROOT ? path.join(XDG_ROOT, "kilo") : path.join(DEFAULT_DATA_PARENT, "kilo"))
 );
 
 // 误用防护(2026-10-07 层3 审查必修):--data-dir 指向盘符根/用户主目录/系统临时目录
 // 本身时,固定子目录(storage/session_diff、log、tsc-cache...)会组合出越权系统路径。
-// 解析后等于这三类危险路径一律拒绝(exit 1);正常值(默认目录/测试 fixture 子目录)不受影响。
+// 解析后等于这些危险路径(含 XDG 根/默认 .local/share 根)一律拒绝(exit 1)。
 {
   const dangerous = new Set([
-    path.parse(DATA_DIR).root,                 // 盘符根: C:\ / /
+    path.parse(DATA_DIR).root,                 // 盘符根: C:\ /
     path.resolve(os.homedir()),                // 用户主目录本身
     path.resolve(os.tmpdir()),                 // 系统临时目录本身
+    DEFAULT_DATA_PARENT,                       // ~/.local/share 根（固定子目录会越界到兄弟应用）
   ]);
+  if (XDG_ROOT) dangerous.add(XDG_ROOT);
   if (dangerous.has(DATA_DIR)) {
-    console.error(`[FAIL] --data-dir/XDG_DATA_HOME 拒绝危险路径: ${DATA_DIR}(盘符根/主目录/临时目录会越权删固定子目录)`);
+    console.error(`[FAIL] --data-dir/XDG_DATA_HOME 拒绝危险路径: ${DATA_DIR}(盘符根/主目录/临时目录/XDG 根会越权删固定子目录)`);
     process.exit(1);
   }
 }
@@ -142,6 +146,16 @@ if (!fs.existsSync(DATA_DIR)) {
   if (JSON_OUT) console.log(JSON.stringify({ mode: MODE, days: DAYS, plannedBytes: 0, deleted: 0, deleteFailed: 0 }));
   process.exit(0);
 }
+// 根目录自身也必须是真实目录：symlink/junction 会让子目录遍历与删除越界。
+try {
+  if (!fs.lstatSync(DATA_DIR).isDirectory()) {
+    console.error(`[FAIL] 数据目录是符号链接/junction 或非目录，拒绝操作: ${DATA_DIR}`);
+    process.exit(1);
+  }
+} catch (e) {
+  console.error(`[FAIL] 数据目录不可访问: ${DATA_DIR} (${e?.message ?? e})`);
+  process.exit(1);
+}
 
 // ── 遍历与体量 ─────────────────────────────────────────────
 // 递归收集目标树内普通文件(lstat:绝不跟随 symlink,防 reparse point 逃逸)。
@@ -161,9 +175,16 @@ function walk(dir, out) {
   }
 }
 
+function isRealDir(dir) {
+  try { return fs.lstatSync(dir).isDirectory(); } catch { return false; }
+}
+
 function tree(dir) {
   const out = { files: [], links: 0, unreadable: 0 };
-  if (fs.existsSync(dir)) walk(dir, out);
+  if (fs.existsSync(dir)) {
+    if (!isRealDir(dir)) { out.links++; return out; }
+    walk(dir, out);
+  }
   return out;
 }
 
@@ -178,6 +199,7 @@ function bigfileWatch() {
   const dir = path.join(DATA_DIR, "tool-output");
   if (BIGFILE_BYTES === 0) { console.log("[KEEP] tool-output 看门狗禁用(--bigfile-bytes 0)"); return; }
   if (!fs.existsSync(dir)) { console.log("[OK] tool-output 不存在(跳过)"); return; }
+  if (!isRealDir(dir)) { console.error("[WARN] tool-output 根为符号链接/junction 或非目录(跳过)"); return; }
   const tr = tree(dir);
   if (tr.unreadable > 0) { readErrors += tr.unreadable; console.error(`[WARN] tool-output 内有 ${tr.unreadable} 个条目不可读（按部分失败上报）`); }
   const idleMs = BIGFILE_IDLE_MIN * 60_000;
@@ -265,6 +287,7 @@ function pruneDirs(t) {
   if (t.optional && KEEP_SNAPSHOTS) { console.log(`[KEEP] ${t.rel}(--keep-snapshots 跳过目录级回收)`); return; }
   const root = path.join(DATA_DIR, t.rel);
   if (!fs.existsSync(root)) { console.log(`[OK] ${t.rel} 不存在(跳过)`); return; }
+  if (!isRealDir(root)) { console.error(`[WARN] ${t.rel} 根为符号链接/junction 或非目录(跳过)`); return; }
   const rtr = tree(root);
   if (rtr.unreadable > 0) { readErrors += rtr.unreadable; console.error(`[WARN] ${t.rel}/ 内有 ${rtr.unreadable} 个条目不可读（按部分失败上报）`); }
   console.log(`== ${t.rel}/ 目录级: 共 ${rtr.files.length} 文件 / ${MB(bytesOf(rtr))} ==`);
@@ -299,6 +322,7 @@ function pruneTarget(t) {
   const dir = path.join(DATA_DIR, t.rel);
   if (t.optional && KEEP_SNAPSHOTS) { console.log(`[KEEP] ${t.rel}(--keep-snapshots 跳过)`); return; }
   if (!fs.existsSync(dir)) { console.log(`[OK] ${t.rel} 不存在(跳过)`); return; }
+  if (!isRealDir(dir)) { console.error(`[WARN] ${t.rel} 根为符号链接/junction 或非目录(跳过)`); return; }
   // 目标可带独立保留窗（如 session_share 的 60 天,防暂停会话恢复断链）；缺省用 --days
   const targetDays = Number.isInteger(t.days) && t.days >= 1 ? t.days : DAYS;
   const cutoff = Date.now() - targetDays * 86400_000;
@@ -342,6 +366,7 @@ capBigLogs();
 function capBigLogs() {
   const dir = path.join(DATA_DIR, "log");
   if (!fs.existsSync(dir)) { console.log("[OK] log 不存在(跳过)"); return; }
+  if (!isRealDir(dir)) { console.error("[WARN] log 根为符号链接/junction 或非目录(跳过)"); return; }
   let names;
   try { names = fs.readdirSync(dir); } catch { return; }
   for (const name of names.filter((f) => f.endsWith(".log"))) {

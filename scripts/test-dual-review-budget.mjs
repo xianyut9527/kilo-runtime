@@ -237,7 +237,7 @@ try {
       })) && (opts.moa.aggregator_fallbacks ?? []).every((fb) => !opts.moa.references.includes(fb));
     });
 
-  t("引用模型合计 ≤6（防手改静默破约；注册表条目不计入）",
+  t("引用模型合计 ≤7（防手改静默破约；注册表条目不计入；2026-12-22 glm-5.3-flash 入路由后由 ≤6 扩为 ≤7）",
     () => {
       const reg = cfg.provider.openllamas.models;
       const regIds = Array.isArray(reg)
@@ -249,7 +249,7 @@ try {
         (id) => typeof id === "string" &&
           new RegExp(`(?<![\\w.\\-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.\\-])`).test(rest),
       );
-      return used.length <= 6;
+      return used.length <= 7;
     });
 
   t("agent 路由 variant 均在注册表声明（防换型静默失配；锁结构不锁型号）",
@@ -1147,10 +1147,10 @@ try {
     const p = BOUNDARY_PROMPT("素材", "t");
     return p.includes("边界条件") && p.includes("安全") && p.includes("回归");
   });
-  // ── 判定硬条款收敛（dr-2026-12-22.1）──
-  t("审查器版本递增到 dr-2026-12-22.1（提示词协议变更，旧缓存失效）",
-    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-22.1" &&
-      fpOff.startsWith("v=dr-2026-12-22.1|"));
+  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2、dr-2026-12-22.3、dr-2026-12-22.4、dr-2026-12-22.5、dr-2026-12-22.6）──
+  t("审查器版本递增到 dr-2026-12-22.6（十二/十三轮裁决解析口径变更，旧缓存失效）",
+    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-22.6" &&
+      fpOff.startsWith("v=dr-2026-12-22.6|"));
   t("各席一致硬条款：仅三类必修 / 证据形式·措辞·报告结构·偏好·非必需测试只建议 / 已关闭项须新证据重开 / 不可判定不计覆盖不单独必修 / 无法裁决不写通过 / 裁决段仅裁决席输出", () => {
     const agg = AGGREGATE_PROMPT("素材", "正", "反", tagX);
     const all = [POSITIVE_PROMPT("素材", "t"), NEGATIVE_PROMPT("素材", "t"), agg, BOUNDARY_PROMPT("素材", "t")];
@@ -1407,6 +1407,33 @@ try {
           B.manualBudgetFingerprint("abc") === B.manualBudgetFingerprint("a\u200Bbc") &&
           B.manualBudgetFingerprint("abc") === B.manualBudgetFingerprint("a\u00ADbc") &&
           B.manualBudgetFingerprint("abc") === B.manualBudgetFingerprint("a\u2060bc");
+      });
+    t("预算指纹与实际席位可见文本同源：先取原始 24K 再归一（换行膨胀不串桶、截点外差异不改指纹）",
+      () => {
+        // 反例：仅归一后截 24K 会让下面两者指纹相同，但 reviewSubjectForPrompt 实际送入席位的文本不同
+        const inflateA = "a".repeat(10000) + "\n".repeat(20000) + "B".repeat(10000);
+        const inflateB = "a".repeat(10000) + " " + "B".repeat(10000);
+        if (reviewSubjectForPrompt(inflateA) === reviewSubjectForPrompt(inflateB)) return false;
+        if (B.manualBudgetFingerprint(inflateA) === B.manualBudgetFingerprint(inflateB)) return false;
+        // 原始前 24K 相同（含窗口内换行/空格数量差异在归一后等价），24K 之后任意换尾仍同对象
+        const base = "q".repeat(23980) + "\n".repeat(20);
+        const same1 = "q".repeat(23980) + "\n".repeat(40) + "TAIL-甲";
+        const same2 = base + "TAIL-乙-不同长度";
+        const headOfSame = "q".repeat(23980);
+        if (!reviewSubjectForPrompt(same1).startsWith(headOfSame) || !reviewSubjectForPrompt(same2).startsWith(headOfSame)) return false;
+        if (B.manualBudgetFingerprint(same1) !== B.manualBudgetFingerprint(same2)) return false;
+        // 原始 24K 窗口内可见正文不同（即便归一后接近）必须区分
+        const diffWin = "q".repeat(23980) + " " + "TAIL_TWO_WORDS";
+        return B.manualBudgetFingerprint(same2) !== B.manualBudgetFingerprint(diffWin);
+      });
+    t("不同席位可见正文不共享同对象≤2预算：inflateA 用满2次后 inflateB 仍可用满2次",
+      () => {
+        B.resetManualBudgetLedger();
+        const a = "m".repeat(10000) + "\n".repeat(20000) + "N".repeat(10000);
+        const b = "m".repeat(10000) + " " + "N".repeat(10000);
+        const rs = [0, 1, 2, 3].map((i) => B.manualBudgetReserve("sVisBudget", i < 2 ? a : b, [], 9000 + i));
+        B.resetManualBudgetLedger();
+        return rs.every((r) => r.ok === true);
       });
     t("预算会话键：非字符串 sessionID 不并桶，直接 budget_unavailable 且不计次",
       () => {

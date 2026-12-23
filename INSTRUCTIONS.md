@@ -18,7 +18,7 @@
 - 派子任务、Agent Manager 会话或规划前，先运行 `node "$HOME/.config/kilo/scripts/model-score.mjs" --days 14 --json`。路由顺序：**硬约束/可用性 → 当前模型护栏 → `taskTypes[类型].picks.best` → 岗位 picks → 配置冷启动默认**。
 - 仅可执行类型且候选 `selectable=true`、类型样本/速度/有效票达到脚本门槛、`pickStatus=可择优`、`keepCurrent=false`、`switchAllowed=true` 时才切；`spreadVsCurrent≤5`、当前证据不足、数据截断、无当前基准或 `picks=null` 均维持/停止动态路由。**审查/复核/其他桶不参与执行路由，不得回落岗位 picks**。首周期 advisory-only；脚本只读，不自动改配置。
 - `agent.code/general` 冷启动为 `deepseek-v4.1-flash-1214@high/@max`；切换只在任务边界且确认可用性/成本，同会话中途不换，用户当场指定除外。高风险实现才升级 `general@max`。
-- `small_model`/`memory_model` 固定 minimax-m3.1-flash，压缩位 deepseek@low；不占主执行模型。kimi-k3.1-pro 只用于 plan、moa/dual_review 裁决与 verify 等低频席位。
+- `small_model` 为 `glm-5.3-flash`，`memory_model` 固定 `minimax-m3.1-flash`，压缩位 deepseek@low；均不占主执行模型。kimi-k3.1-pro 只用于 plan、moa/dual_review 裁决与 verify 等低频席位。
 - **复核必须异源**：verify 用 kimi-k3.1-pro@high；不得用 task 覆盖成主执行同族。主执行也是 kimi 时，per-call 改文本 glm-5.4@high、视觉 minimax-m4@high；failover 同族降级须标「降级复核」，不计独立异源票。视觉须核应答内容，200 不等于能看图。
 - 审查面板：minimax-m4 正向 / glm-5.4 红队 / qwen3.8-flash 边界 / kimi-k3.1-pro 裁决。协议支持 images（工作区或 Kilo 临时目录，最多8张、解码总量≤512KB、魔数校验）；按 modalities 过滤盲席，fallback/同源/作者自审必须显式标注。fallback 不得撞主席或落主执行模型，既有审计例外不得扩大。
 - moa 用 `diversify:true` 分工正确性/风险/简化，聚合保留分歧。dual_review 正向逐条覆盖对照，裁决对质分歧、锚定证据；boundary 失败不短路正反。让位、有界回试、保底窗和作者标注以 `plugin/dual-review.ts`、`plugin/moa.ts` 为真源，不自行改路由语义。
@@ -45,7 +45,7 @@
 - **层2**：代码编辑后，末次代码版本必须真实测试/构建/静态检查 exit 0；去掉 `|| true` 等遮蔽。确无法验证时执行 `echo "verify-skipped: <原因>"`，标记仅当前代码版本有效，交付说明引用原因；不建todo或全cancel也不豁免。
 - **临时探针人工点测不新增豁免**，复用上述标记：`echo "verify-skipped: 临时探针人工点测；files=<相对路径>；checks=<实际人工步骤与观察>；result=通过"`。只用于临时调试探针，交付引用该证据；普通产品代码不得用人工点测替代自动测试，既有“确无法验证”逃生门语义不变。
 - **层3**：高风险文件或≥3个代码文件的交付由 quality-gate 自动 dual_review；未通过/有必修项时阻断，修复后自动再审。自动上限2轮，超限按既有残余项/人工确认路径；接受残余用当前版本 `echo "review-accepted: <原因>"`，不得静默带伤交付。
-- 主动 `dual_review` 只用于复杂图纸/特定争议，通常无需替代自动交付审查；手动调用要求 subject ≥50 字符且带 `sessionID`。**30分钟固定窗口内同一对象最多2轮、同会话所有对象合计6轮（自该会话首个接纳起算）、全进程合计60轮（自进程首个接纳起算）；缺 `sessionID` 的手动调用直接拒绝**。耗尽返回 `budget_exhausted` 后停止模型复审（在途自动审查结果作废），人工核对验收与证据，或显式 `review-accepted`。自动复审在窗口到期或新代码编辑后恢复；手动预算账本仅窗口到期重置，新代码版本以更新后的 subject/images 指纹视为新对象（指纹按实际送入席位的 24K 可见正文归一化计算，超 24K 换尾不另造对象）；手动 FAIL 只清交付层预算终态并写入当前版本 FAIL pending，不重置进程内预算账本；不得换措辞重开已关闭项。
+- 主动 `dual_review` 只用于复杂图纸/特定争议，通常无需替代自动交付审查；手动调用要求 subject ≥50 字符且带 `sessionID`。**30分钟固定窗口内同一对象最多2轮、同会话所有对象合计6轮（自该会话首个接纳起算）、全进程合计60轮（自进程首个接纳起算）；缺 `sessionID` 的手动调用直接拒绝**。耗尽返回 `budget_exhausted` 后停止模型复审（在途自动审查结果作废），人工核对验收与证据，或显式 `review-accepted`。自动复审在窗口到期或新代码编辑后恢复；手动预算账本仅窗口到期重置，新代码版本以更新后的 subject/images 指纹视为新对象（指纹取实际送席的原始前 24K 可见正文再做归一化，超 24K 换尾不另造对象）；手动 FAIL 只清交付层预算终态并写入当前版本 FAIL pending，不重置进程内预算账本；不得换措辞重开已关闭项。
 - **必修项仅限**：冻结契约/用户明确要求违约；可复现或当前素材可静态证明的缺陷；安全/权限/数据丢失风险。纯证据形式、措辞、报告结构、偏好和非必需测试只能建议。不可判定不等于覆盖，也不单独构成必修。
 
 ## 收口与自检

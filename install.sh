@@ -222,20 +222,24 @@ subst_placeholders() {
 # （Kilo 拒绝 JSON 注释键；行内 // 不动，防误伤 URL）
 render_file() { # $1=src $2=dst
   local src="$1" dst="$2" tmp
-  tmp="$(mktemp)"
+  tmp="$(mktemp)" || return 1
   case "$src" in
     *.tmpl)
-      subst_placeholders < "$src" \
-        | sed -e '/^[[:space:]]*\/\//d' | strip_tc > "$tmp" ;;
+      if ! subst_placeholders < "$src" \
+        | sed -e '/^[[:space:]]*\/\//d' | strip_tc > "$tmp"; then
+        rm -f "$tmp"; return 1
+      fi ;;
     *)
       if needs_subst "$1"; then
-        subst_placeholders < "$src" > "$tmp"
+        if ! subst_placeholders < "$src" > "$tmp"; then
+          rm -f "$tmp"; return 1
+        fi
       else
-        cp -f "$src" "$tmp"
+        if ! cp -f "$src" "$tmp"; then rm -f "$tmp"; return 1; fi
       fi ;;
   esac
   local h_src h_dst
-  h_src="$(hash_of "$tmp")"
+  h_src="$(hash_of "$tmp")" || { rm -f "$tmp"; return 1; }
   h_dst=""
   [ -f "$dst" ] && h_dst="$(hash_of "$dst")"
   if [ -n "$h_src" ] && [ "$h_src" = "$h_dst" ]; then
@@ -244,8 +248,8 @@ render_file() { # $1=src $2=dst
   if [ "$DRY_RUN" = "1" ] || [ "$CHECK" = "1" ]; then
     rm -f "$tmp"; echo "diff"; return 0
   fi
-  mkdir -p "$(dirname "$dst")"
-  mv -f "$tmp" "$dst"
+  if ! mkdir -p "$(dirname "$dst")"; then rm -f "$tmp"; return 1; fi
+  if ! mv -f "$tmp" "$dst"; then rm -f "$tmp"; return 1; fi
   echo "write"
 }
 
@@ -377,8 +381,8 @@ to_file_url() { # $1 = 文件路径
     p="$(cygpath -m "$p" 2>/dev/null || printf '%s' "$p")"
   fi
   case "$p" in
-    /*) printf 'file://%s\n' "$p" ;;
-    *)  printf 'file:///%s\n' "$p" ;;
+    /*) printf 'file://%s\n' "$(url_encode_path "$p")" ;;
+    *)  printf 'file:///%s\n' "$(url_encode_path "$p")" ;;
   esac
 }
 
@@ -755,7 +759,11 @@ CHANGED=0; SAME=0; WROTE=0
 PLUGIN_WROTE=0; PROVIDER_WROTE=0
 while IFS=$'\t' read -r src dst; do
   [ -z "$src" ] && continue
-  case "$(render_file "$src" "$TARGET_DIR/$dst")" in
+  if ! action="$(render_file "$src" "$TARGET_DIR/$dst")"; then
+    echo "[INSTALL] FAIL: 渲染/写入失败（不吞错继续下发）：$dst" >&2
+    exit 1
+  fi
+  case "$action" in
     diff)  CHANGED=$((CHANGED+1)) ;;
     write)
       CHANGED=$((CHANGED+1)); WROTE=$((WROTE+1))
@@ -764,6 +772,7 @@ while IFS=$'\t' read -r src dst; do
         provider/hx-failover/dist/*) PROVIDER_WROTE=1 ;;
       esac ;;
     same)  SAME=$((SAME+1)) ;;
+    *) echo "[INSTALL] FAIL: render_file 返回未知结果 '$action'（$dst）" >&2; exit 1 ;;
   esac
 done < "$PAIRS"
 

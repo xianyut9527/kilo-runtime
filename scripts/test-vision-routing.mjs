@@ -101,7 +101,7 @@ t("带图审查的盲席：视觉 fallback ≥1 且不含主执行模型（首�
   }
   return true;
 });
-t("引用模型合计 ≤6（tmpl ≤6 约束，注册表条目不计入）", () => {
+t("引用模型合计 ≤7（tmpl ≤7 约束，注册表条目不计入；2026-12-22 由 ≤6 扩为 ≤7）", () => {
   const ids = new Set();
   for (const a of Object.values(cfg.agent ?? {})) if (a.model) ids.add(norm(a.model));
   for (const m of opts.failover?.chain?.models ?? []) ids.add(m);
@@ -115,7 +115,7 @@ t("引用模型合计 ≤6（tmpl ≤6 约束，注册表条目不计入）", ()
   if (opts.dual_review?.boundary) ids.add(opts.dual_review.boundary);
   for (const m of opts.dual_review?.boundary_fallbacks ?? []) ids.add(m);
   console.log(`  引用集合(${ids.size}): ${[...ids].join(", ")}`);
-  return ids.size <= 6;
+  return ids.size <= 7;
 });
 
 console.log(`\n[test-vision-routing] ${pass} passed, ${fail} failed`);

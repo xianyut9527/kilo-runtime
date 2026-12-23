@@ -133,6 +133,22 @@ try {
     try { return { text: await ask({ ...askBase, ...extra }) }; } catch (e) { return { err: e }; }
   };
 
+  // 超时归一单点（timeoutsOf/attemptOnce/ask 共用）：`Number(x) > 0` 会放行 Infinity 与 >2^31-1 的值，
+  // setTimeout 溢出成 1ms → 请求必然被「总时长超过 Infinityms」立即中止。
+  t("positiveTimeoutMs: 有限正数/数字串原样，Infinity/超界/NaN/负数/0 回落兜底", () => {
+    const { positiveTimeoutMs, timeoutsOf } = hxMod;
+    if (typeof positiveTimeoutMs !== "function") return false;
+    const bad = timeoutsOf({ timeout: Infinity, chunkTimeout: 2_147_483_648 });
+    return positiveTimeoutMs(1000, 7) === 1000 && positiveTimeoutMs("1000", 7) === 1000 &&
+      positiveTimeoutMs(2_147_483_647, 7) === 2_147_483_647 &&
+      positiveTimeoutMs(Infinity, 7) === 7 && positiveTimeoutMs(2_147_483_648, 7) === 7 &&
+      positiveTimeoutMs(NaN, 7) === 7 && positiveTimeoutMs(-1, 7) === 7 && positiveTimeoutMs(0, 7) === 7 &&
+      Number.isFinite(bad.timeoutMs) && bad.timeoutMs > 0 && Number.isFinite(bad.idleMs) && bad.idleMs > 0;
+  });
+  const aInfinity = await askOnce({ timeoutMs: Infinity, idleMs: Infinity });
+  t("ask: timeoutMs/idleMs=Infinity 不再溢出成 1ms 立即超时（回落兜底后正常收流）",
+    () => aInfinity.text === "hello");
+
   const aHigh = await askOnce({ reasoningEffort: "high" });
   t("ask: reasoningEffort 透传为请求体 reasoning_effort",
     () => aHigh.text === "hello" && hxSeen.at(-1)?.effort === "high" && hxSeen.at(-1)?.hasEffort === true);
@@ -163,6 +179,36 @@ try {
     return !deadlineErr && deadlineOut === "hello" && last?.effort === "low" && Array.isArray(last?.content)
       && last.content[0]?.type === "text" && last.content[1]?.image_url?.url === "data:image/png;base64,AAA";
   });
+
+  // NaN/非数值截止时间：Math.min 得 NaN、`NaN <= 0` 为假会放行，setTimeout(NaN)≈1ms 静默误杀真实请求；
+  // 现在必须直接按耗尽失败且不发任何请求（零网络、不烧重试计数）。
+  let nanErr = null;
+  const seenBeforeNaN = hxSeen.length;
+  try { await askWithDeadline({ ...askBase }, Number.NaN, "nan-deadline"); } catch (e) { nanErr = e; }
+  let undefErr = null;
+  try { await askWithDeadline({ ...askBase }, undefined, "undef-deadline"); } catch (e) { undefErr = e; }
+  // 第三轮必修项：字符串/bigint 截止经减法会被隐式转换（"Infinity"→Infinity 当不设墙钟放行；
+  // bigint/Symbol 直接 TypeError），必须先做 number 类型校验 → 一律按耗尽抛错且零请求。
+  let strErr = null;
+  try { await askWithDeadline({ ...askBase }, "Infinity", "str-deadline"); } catch (e) { strErr = e; }
+  let bigErr = null;
+  try { await askWithDeadline({ ...askBase }, BigInt(Date.now() + 5000), "bigint-deadline"); } catch (e) { bigErr = e; }
+  let negInfErr = null;
+  try { await askWithDeadline({ ...askBase }, Number.NEGATIVE_INFINITY, "neginf-deadline"); } catch (e) { negInfErr = e; }
+  t("askWithDeadline: NaN/缺省/字符串/bigint/-Infinity 截止按预算耗尽失败且不发请求（不再 setTimeout(NaN)≈1ms 静默误杀）",
+    () => /墙钟预算已耗尽/.test(String(nanErr?.message ?? "")) &&
+      /墙钟预算已耗尽/.test(String(undefErr?.message ?? "")) &&
+      /墙钟预算已耗尽/.test(String(strErr?.message ?? "")) &&
+      /墙钟预算已耗尽/.test(String(bigErr?.message ?? "")) &&
+      /墙钟预算已耗尽/.test(String(negInfErr?.message ?? "")) && hxSeen.length === seenBeforeNaN);
+
+  // Infinity 截止 = 不设墙钟：必须夹到 MAX_TIMEOUT_MS 正常发请求（不得按「非有限→耗尽」误抛）
+  let infErr = null;
+  let infOut = "";
+  const seenBeforeInf = hxSeen.length;
+  try { infOut = await askWithDeadline({ ...askBase }, Number.POSITIVE_INFINITY, "inf-deadline"); } catch (e) { infErr = e; }
+  t("askWithDeadline: Infinity 截止夹到上界正常收流（不得按非有限值误判预算耗尽）",
+    () => !infErr && infOut === "hello" && hxSeen.length === seenBeforeInf + 1);
 
   const aBadImg = await askOnce({ images: ["http://x/a.png"] });
   t("ask: 仅非法 images → 仍发字符串 content",

@@ -87,7 +87,23 @@ const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // dr-2026-12-22.1：硬条款末条改为席位中性措辞（仅裁决席输出「裁决」「必须修复项」段，避免
 // 正/反/边界席被要求输出聚合席专用段而产生席位串扰）+ 标题改「各席一致」；提示词协议变更 →
 // 指纹变，旧裁决缓存全部失效。
-const REVIEWER_VERSION = "dr-2026-12-22.1";
+// dr-2026-12-22.2：quality-gate 裁决解析口径变更（八轮）：段起点改行首锚定（序言行内复述
+// 「## 裁决 …」劫持 indexOf 造成假 PASS 的 fail-open 修复）+ 裁决行清洗扩展（标签加粗/反引号
+// 包裹、括号/圈号/中文编号、中括号与冒号起首、标题行带冒号单行形态）。解析口径变 → 递增版本，
+// 同日旧缓存失效，旧裁决按新口径重审。
+// dr-2026-12-22.3：quality-gate 裁决解析口径修复（九轮）：八轮列首 ^## 过度收紧导致缩进/引用块
+// 标题落入 inconclusive 首次 fail-open（P0 回归）；起点恢复容忍前导空白/一层 > 引用并加段名边界，
+// 段体引用前缀同步剥离，终点仅对已知协议段名放宽缩进/引用（未知缩进标题不截段防假 PASS）。
+// dr-2026-12-22.4：quality-gate 裁决解析口径修复（十轮）：围栏代码块内示例模板不再劫持段起点/截段
+// （无围栏外协议段时回退原文）；同段多候选优先列首真实标题，支持多层引用与标题尾随闭 #；
+// 「必须修复项」标题存在但段体全空按 inconclusive（未确认无残余），不再静默判 PASS。
+// dr-2026-12-22.5：quality-gate 裁决解析口径修复（十一轮，多模型审查）：标题容忍 H2/H3 与括注后缀
+// （## 裁决（三选一）/ ## 必须修复项（无）），纯「（三选一）」指令回显不占裁决首行；占位尾注正则
+// 去相邻 \s* 回溯与注前缀改迭代、尾注数设上限，消除超长输入的 ReDoS/二次方/爆栈风险。
+// dr-2026-12-22.6：quality-gate 裁决解析口径修复（十二/十三轮）：H4/加粗段名/emoji 前缀/BOM/全角空格、
+// 围栏内必修段与围栏外裁决逐段回退、<details> 明细保留；空段判定改「真实条目行」口径（纯排版行与空
+// <details>/<summary> 折叠块视同空段 inconclusive，不再静默 PASS 或误判 FAIL）。
+const REVIEWER_VERSION = "dr-2026-12-22.6";
 
 // effort 归一：非字符串/空串视同未配置（请求体不得出现 reasoning_effort，保持网关默认）。
 const effortOf = (v) => (typeof v === "string" ? v.trim() : "");
@@ -244,10 +260,10 @@ const MANUAL_BUDGET_MAX_GLOBAL_CALLS = 60;
 const MANUAL_BUDGET_MAX_CALLS = 6;
 const MANUAL_BUDGET_MAX_PER_SUBJECT = 2;
 const MANUAL_BUDGET_SOURCE = "dual-review.manual-budget";
-// 手动预算指纹：先全文归一化（保证仅空白/零宽差异仍判同对象），再按实际送入席位的
-// 可见正文（reviewSubjectForPrompt 的 24K 截断正文）全文哈希（不采样，避免等长首尾相同
-// 而中段不同的对象串桶）。execute 入口按硬上限拒绝超大 subject，使归一化/哈希的 O(n)
-// 开销有界；24K 之后尾部与长度标注不参与审查，也不得借换尾绕过同对象限额。
+// 手动预算指纹：先取实际送入席位的可见正文（reviewSubjectForPrompt 的原始前 24K 截断
+// 正文），再归一化（保证窗口内仅空白/零宽差异仍判同对象）后全文哈希（不采样，避免等长
+// 首尾相同而中段不同的对象串桶）。execute 入口按硬上限拒绝超大 subject，使截断/归一化/
+// 哈希的 O(n) 开销有界；24K 之后尾部与长度标注不参与审查，也不得借换尾绕过同对象限额。
 const MANUAL_BUDGET_SUBJECT_MAX_CHARS = 1_000_000;
 // sessionKey -> { windowStart: 单调毫秒, total: number, subjects: Map<fingerprint, count> }
 const manualBudgetLedger = new Map();
@@ -260,26 +276,27 @@ function manualBudgetSessionKey(sessionID) {
   return typeof sessionID === "string" ? sessionID.trim() : "";
 }
 
-// 指纹：归一化后的可见 subject（与 reviewSubjectForPrompt 同为 24K 截断正文，不含截断长度
-// 标注与 24K 之后尾部）+ 已归一的有序 images data URI 数组。
-// Unicode 空白折叠为单空格并 trim（同一文本的多余空白/换行不算不同审查对象）；图片内容或顺序
-// 变化都改变指纹（同文本不同截图是不同审查对象）。必须先全文归一化再截断/哈希，
-// 否则 >64K 时 raw.length/首尾切片会把「仅空白不同」判成不同对象，绕过同对象限额；
-// 反过来，先截断再归一化会让截断点随空白漂移，也可能把同一可见对象拆成两个指纹。
+// 指纹：实际送席的原始前 24K 可见正文（与 reviewSubjectForPrompt/clipText 同口径先截原始
+// 24K、末位防切断 UTF-16 代理对，不含截断长度标注与 24K 之后尾部）经空白/格式符归一后
+// + 已归一的有序 images data URI 数组。
+// 必须先截原始 24K 再归一：若先全文归一再截 24K，窗口内大量换行/空格折叠后会把原始 24K 之后
+// 的正文拉进指纹窗口，而席位实际只看到前 24K 原始文本——两份席位输入不同的素材因此同指纹串桶，
+// 共享同对象≤2预算。窗口内「仅空白数量不同」且归一后正文一致仍判同对象；清洗仅在 24K 短串上进行，
+// O(24K) 线性 + sha256，性能有界。图片内容或顺序变化都改变指纹（同文本不同截图是不同审查对象）。
 function manualBudgetFingerprint(subject, images = []) {
-  const normalized = String(subject ?? "")
+  const t = String(subject ?? "");
+  let body = t;
+  if (t.length > AGG_SUBJECT_LIMIT) {
+    body = t.slice(0, AGG_SUBJECT_LIMIT);
+    const last = body.charCodeAt(body.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) body = body.slice(0, -1);
+  }
+  const visible = body
     // 先移除不可见格式符（\p{Cf}：零宽空格/连接符、软连字符、方向标记等），再折叠空白；
     // 不能把零宽符替换成空格，否则 "a\u200Bbc" 会变成 "a bc" 而与 "abc" 不同。
     .replace(/\p{Cf}+/gu, "")
     .replace(/[\s\p{White_Space}]+/gu, " ")
     .trim();
-  let visible = normalized;
-  if (visible.length > AGG_SUBJECT_LIMIT) {
-    let cut = visible.slice(0, AGG_SUBJECT_LIMIT);
-    const last = cut.charCodeAt(cut.length - 1);
-    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-    visible = cut;
-  }
   const list = Array.isArray(images) ? images.map((x) => String(x ?? "")) : [];
   return createHash("sha256").update(JSON.stringify({ subject: visible, images: list })).digest("hex");
 }
@@ -1046,7 +1063,7 @@ const DualReviewImpl = async (ctx = {}) => {
             return "dual_review: 单模型会话的选定模型无法解析或不在 openllamas 网关，已拒绝本次审查（避免混用其他模型）。交付节点由 quality-gate 自动审查；如需手动审查，请切换到网关内模型。";
           // 手动路径进程内预算（图片归一与 single pin 校验之后、上游调用之前）：检查+递增同步原子；
           // 接纳后即使上游失败/取消也计次；拒绝返回本地 JSON 且零网络。自动直调不经此账本。
-          const budget = manualBudgetReserve(sessionID, rawSubjectFull, resolved.images);
+          const budget = manualBudgetReserve(sessionID, rawSubject, resolved.images);
           if (!budget.ok) return JSON.stringify(budget);
           if (pin === null) {
             // 会话执行模型（运行时口径）：取得到才随参数传入；取不到不标注、不回退配置。

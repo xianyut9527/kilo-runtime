@@ -40,17 +40,20 @@ export function singleSessionInfoOf(list) {
   // 退回最近一条带 agent/mode 的消息。不能「任意一条是 single 就算」——切走模式后
   // 历史消息仍带 single，会把普通会话误钉到旧模型。
   let latest = "";
+  let latestUserIdx = -1;
   for (let i = arr.length - 1; i >= 0; i--) {
     const m = arr[i];
     if (m?.info?.role === "user") {
       // 以最近一条用户消息为准：即使它缺 agent/mode 也不能继续翻更早用户消息，
       // 否则会拿切走 single 前的旧值误钉模型。
+      latestUserIdx = i;
       latest = flagOf(m);
       break;
     }
   }
   if (!latest) {
-    for (let i = arr.length - 1; i >= 0; i--) {
+    // 回退只扫描最近 user 之后的消息（无 user 时才扫全会话），不得翻回更早 user 的旧 single。
+    for (let i = arr.length - 1; i > latestUserIdx; i--) {
       const flag = flagOf(arr[i]);
       if (flag) { latest = flag; break; }
     }

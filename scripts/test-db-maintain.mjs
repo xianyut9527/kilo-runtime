@@ -565,11 +565,23 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const liveDbDir = path.join(liveHome, ".local", "share", "kilo");
   fs.mkdirSync(liveDbDir, { recursive: true });
   fs.copyFileSync(DB, path.join(liveDbDir, "kilo.db"));
-  const liveEnv = { ...process.env, HOME: liveHome, USERPROFILE: liveHome, KILO_EXE: STUB, KSQLITE3: S3STUB, STUB_LOG: LOG, STUB_PC: "2000", STUB_FC: "1000", STUB_AV: "0", XDG_DATA_HOME: DATA };
+  const liveEnv = { ...process.env, HOME: liveHome, USERPROFILE: liveHome, KILO_EXE: STUB, KSQLITE3: S3STUB, STUB_LOG: LOG, STUB_PC: "2000", STUB_FC: "1000", STUB_AV: "0" };
   delete liveEnv.KILO_DB;
+  delete liveEnv.XDG_DATA_HOME;
   const live = spawnSync(BASH, [DBMT, "--status"], { encoding: "utf8", cwd: sand, env: liveEnv });
   t("默认路径(IS_LIVE)打印维护建议行（沙箱 HOME，不扫真实库）",
     /维护建议:/.test((live.stdout || "") + (live.stderr || "")), firstLine(/维护建议[^\n]*/, live.stdout || ""));
+  const xdgDbDir = path.join(DATA, "kilo");
+  fs.mkdirSync(xdgDbDir, { recursive: true });
+  fs.copyFileSync(DB, path.join(xdgDbDir, "kilo.db"));
+  const xdg = spawnSync(BASH, [DBMT, "--status"], { encoding: "utf8", cwd: sand, env: { ...liveEnv, HOME: path.join(sand, "xdg-home"), USERPROFILE: path.join(sand, "xdg-home"), XDG_DATA_HOME: DATA } });
+  t("XDG_DATA_HOME 覆盖默认库路径", /维护建议:/.test((xdg.stdout || "") + (xdg.stderr || "")), firstLine(/维护建议[^\n]*/, xdg.stdout || ""));
+  // --status 只读：即使库/可执行文件缺失也不得写 stats 或累加 failStreak。
+  const statusHome = path.join(sand, "status-home");
+  const statusEnv = { ...process.env, HOME: statusHome, USERPROFILE: statusHome, KILO_EXE: path.join(sand, "missing-kilo.exe"), XDG_DATA_HOME: DATA };
+  delete statusEnv.KILO_DB;
+  const statusFail = spawnSync(BASH, [DBMT, "--status"], { encoding: "utf8", cwd: sand, env: statusEnv });
+  t("--status 提前失败不写维护 stats", statusFail.status === 1 && !fs.existsSync(path.join(statusHome, ".local", "state", "kilo", "maintenance", "db-stats.txt")), `status=${statusFail.status}`);
 }
 
 // ── 4) 参数校验：非法值必须在动手前被拒 ──

@@ -50,6 +50,7 @@ function defaultDbPath() {
 async function main() {
 let days = 3;
 let topN = 12;
+const MAX_SESSIONS_LIMIT = 5000;
 let sessionsLimit = 500;
 let allMode = false;
 let explain = false;
@@ -71,6 +72,7 @@ while (i < argv.length) {
     } else if (arg === "--sessions") {
       sessionsLimit = Number(val);
       if (!Number.isInteger(sessionsLimit) || sessionsLimit <= 0) fail(`--sessions 需为正整数：${val}`);
+      if (sessionsLimit > MAX_SESSIONS_LIMIT) fail(`--sessions 上限 ${MAX_SESSIONS_LIMIT}（过大将触发 SQLite 变量数上限）：${val}`);
     } else {
       dbPath = val;
     }

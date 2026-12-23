@@ -729,11 +729,16 @@ function parseArgs(argv) {
   const args = { command: "status", model: "", variant: "", dryRun: false, force: false, keepBackup: false };
   const rest = [...argv];
   if (rest[0] && !rest[0].startsWith("-")) args.command = rest.shift();
+  const takeValue = (flag) => {
+    const value = rest.shift();
+    if (!value || value.startsWith("-")) throw new Error(`${flag} 缺少参数值`);
+    return value;
+  };
   while (rest.length) {
     const arg = rest.shift();
     if (arg === "--help" || arg === "-h") { args.command = "help"; continue; }
-    if (arg === "--model") { args.model = rest.shift() ?? ""; continue; }
-    if (arg === "--variant") { args.variant = rest.shift() ?? ""; continue; }
+    if (arg === "--model") { args.model = takeValue(arg); continue; }
+    if (arg === "--variant") { args.variant = takeValue(arg); continue; }
     if (arg === "--dry-run") { args.dryRun = true; continue; }
     if (arg === "--force") { args.force = true; continue; }
     if (arg === "--keep-backup") { args.keepBackup = true; continue; }

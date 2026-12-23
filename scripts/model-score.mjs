@@ -528,7 +528,7 @@ export function computeScores(byModel, opts) {
     return {
       model: g.model,
       steps: g.steps,
-      roles: [...g.byAgent.entries()].map(([agent, n]) => ({ agent, role: ROLE_OF_AGENT[agent] ?? agent, steps: n })),
+      roles: [...g.byAgent.entries()].map(([agent, n]) => ({ agent, role: Object.hasOwn(ROLE_OF_AGENT, agent) ? ROLE_OF_AGENT[agent] : agent, steps: n })),
       speed: { p50Ms: percentile(sorted, 0.5), p90Ms: percentile(sorted, 0.9), ewmaMs: ewmaElapsed },
       stability: {
         errors: { ...g.errors },

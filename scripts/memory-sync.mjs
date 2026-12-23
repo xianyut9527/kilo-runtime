@@ -781,5 +781,15 @@ if (!changed) {
   process.exit(0);
 }
 // EOL/尾换行规范化：防目标文件无尾换行或连续空行导致重组后格式破坏（反向审查低危项加固）
-atomicWrite(file, `${next.replace(/\r?\n/g, "\n").replace(/\n+$/, "\n")}`);
+const out = `${next.replace(/\r?\n/g, "\n").replace(/\n+$/, "\n")}`;
+// 单条同步与 --merge 同口径 CAS：读取后被其它写者改过则中止，避免用旧快照覆盖
+if (fs.readFileSync(file, "utf8") !== md) {
+  console.error(`${TAG} FAIL: 目标在同步期间已被其它写者修改，未写入：${file}`);
+  process.exit(2);
+}
+atomicWrite(file, out);
+if (fs.readFileSync(file, "utf8") !== out) {
+  console.error(`${TAG} FAIL: 写后回读不一致（可能有并发写者）：${file}`);
+  process.exit(2);
+}
 console.log(`${TAG} synced: ${key} -> ${root} 的 ${spec.file} ${spec.heading}`);

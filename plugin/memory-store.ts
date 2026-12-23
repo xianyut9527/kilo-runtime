@@ -97,39 +97,153 @@ function pidAlive(pid) {
   try { process.kill(p, 0); return true; } catch (e) { return e?.code === "EPERM"; }
 }
 
-// acquireLock：wx 原子创建（EEXIST=已有锁，绝不无条件覆盖他人锁——旧 writeFileSync 无 flag
-// 会把并发写者刚拿到的锁直接踩掉）→ 读锁判定 held：新鲜（<LOCK_STALE_MS）或 pid 存活
-// （排除自身 pid——同进程单线程不会真并发，自身残留即陈尸）→ held 最多 waits×400ms 退避后放弃；
-// 非 held 视为陈尸：双读比对内容一致才 rm（防误删他人刚创建的新锁），rm 后回环重试 wx，
-// 总尝试上限 6 防死循环。返回 true=已持锁（调用方 finally 负责释放）。
+// acquireLock：锁为目录 + 唯一 owner 文件（`.owner-<token>`）。mkdir 原子创建锁目录，
+// owner 文件写入成功才算持有（避免新锁尚未落地时被误判/误删）；陈尸清退只按唯一 owner
+// 文件名删除（新持锁者文件名必不同）+ 空目录 rmdir，不存在按公共路径 rm 的 TOCTOU。
+// held 判定：新鲜（<LOCK_STALE_MS）或 pid 存活（排除自身 pid——同进程残留即陈尸）。
+const heldLockOwners = new Map();
+
+function ownerToken() {
+  return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readOwnerFile(file) {
+  try {
+    const raw = fs.readFileSync(file, "utf8");
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch { /* 损坏内容按不可解析处理 */ }
+    return { exists: true, raw, parsed };
+  } catch { return { exists: false, raw: "", parsed: null }; }
+}
+
 function acquireLock(lockFile, now, waits = 3) {
-  const readLock = () => { try { return JSON.parse(fs.readFileSync(lockFile, "utf8")); } catch { return null; } };
   const held = (l) => {
     if (!l || typeof l.pid !== "number" || typeof l.ts !== "number") return false; // 结构异常按死
     if (l.pid === process.pid) return false;
     if (now - l.ts < LOCK_STALE_MS) return true;
     return pidAlive(l.pid);
   };
+  if (heldLockOwners.has(lockFile)) return false; // 同进程重入直接失败，防互删自己的 owner
+  const OWNER_PUBLISH_GRACE_MS = 5000;
+  const ownerNames = (dir) => {
+    try { return fs.readdirSync(dir).filter((n) => n.startsWith(".owner-") || n.startsWith(".tmp-")); }
+    catch { return []; }
+  };
+  const dirIsHeld = (dir) => {
+    const names = ownerNames(dir);
+    if (!names.length) {
+      // mkdir 与 owner 发布之间的瞬时空目录：按 mtime 视为占用，避免误清退
+      try { return Date.now() - fs.statSync(dir).mtimeMs < OWNER_PUBLISH_GRACE_MS; } catch { return false; }
+    }
+    const owners = names.filter((n) => n.startsWith(".owner-"));
+    if (!owners.length) {
+      // 仅存在 owner 发布临时文件：新持锁者正在发布，按目录 mtime 视为占用
+      try { return Date.now() - fs.statSync(dir).mtimeMs < OWNER_PUBLISH_GRACE_MS; } catch { return false; }
+    }
+    return owners.some((n) => held(readOwnerFile(path.join(dir, n)).parsed));
+  };
+  const clearStaleDir = (dir) => {
+    const names = ownerNames(dir);
+    const owners = names.filter((n) => n.startsWith(".owner-"));
+    if (owners.length) {
+      for (const n of owners) {
+        if (held(readOwnerFile(path.join(dir, n)).parsed)) return false;
+      }
+      // 仅删除清点时确认过陈尸的唯一 owner 文件名；新持锁者文件名不同，不会误删
+      for (const n of owners) {
+        try { fs.rmSync(path.join(dir, n), { force: true }); } catch { /* 清理失败由 rmdir 失败兜底 */ }
+      }
+    }
+    // 发布中临时文件仅在超过宽限期后清理；清理后 rmdir 仍会因新 owner 出现而失败（安全）
+    for (const n of names.filter((x) => x.startsWith(".tmp-"))) {
+      const p = path.join(dir, n);
+      try {
+        if (Date.now() - fs.statSync(p).mtimeMs > OWNER_PUBLISH_GRACE_MS) fs.rmSync(p, { force: true });
+        else return false;
+      } catch { return false; }
+    }
+    try { fs.rmdirSync(dir); return true; } catch { return false; }
+  };
   let backoffs = waits;
   for (let attempt = 0; attempt < 6; attempt++) {
+    let created = false;
+    let tmpOwner = "";
+    let ownerPath = "";
     try {
-      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, ts: now }), { flag: "wx" });
+      fs.mkdirSync(lockFile);
+      created = true;
+      const token = ownerToken();
+      tmpOwner = path.join(lockFile, `.tmp-${token}`);
+      fs.writeFileSync(tmpOwner, JSON.stringify({ pid: process.pid, ts: now }), { flag: "wx" });
+      ownerPath = path.join(lockFile, `.owner-${token}`);
+      fs.renameSync(tmpOwner, ownerPath); // 原子发布完整 owner
+      tmpOwner = "";
+      heldLockOwners.set(lockFile, ownerPath);
       return true;
     } catch (e) {
+      if (created) {
+        // 只删自己唯一命名的文件；公共锁目录绝不无条件 rmdir：发布失败期间陈尸清理可能已把空目录回收
+        // 并由竞争者重建，对方尚未发布 owner 时被我方 rmdir 会让其 writeFileSync 直接 ENOENT
+        // （假失败 + 活锁）。
+        // 身份校验后仍要回收：目录里还在我们自己唯一命名的文件 ⇒ 目录是我们创建的（陈尸清理若已回收，
+        // 竞争者重建的空目录里不会出现我方 token 文件），此时回收可免掉 5s 宽限期的可用性劣化；
+        // 校验不通过就一律不 rmdir，残留空目录由 dirIsHeld 5s 宽限 + clearStaleDir 陈尸回收兜底。
+        // 已知限制（异源复审标注为低危，不改）：①写 token 前就失败（EACCES 等）时目录必空且属我方，
+        // 但没有我方文件可校验 → 不回收，空目录滞留 ≤5s 宽限期（本进程与竞争者此间 acquire 全 false）；
+        // ②existsSync→rm→rmdir 非原子，极端停顿（我方 tmp 已超 5s 被清退且竞争者重建）下仍可能误删
+        // 竞争者空目录——后果仅是对方本次加锁失败并重试，无数据损坏；平台无「按 inode 删目录」原语，
+        // 用 inode 复核在 Windows 上并不可靠（删除后重建可能复用 file index），故不做。
+        let mine = false;
+        for (const p of [tmpOwner, ownerPath]) {
+          if (!p) continue;
+          try { if (fs.existsSync(p)) { mine = true; break; } } catch { /* 探测失败按非己有处理 */ }
+        }
+        if (tmpOwner) { try { fs.rmSync(tmpOwner, { force: true }); } catch { /* 清理失败由陈尸路径回收 */ } }
+        if (ownerPath) { try { fs.rmSync(ownerPath, { force: true }); } catch { /* 清理失败由陈尸路径回收 */ } }
+        if (mine) { try { fs.rmdirSync(lockFile); } catch { /* 非空/已被他人接管：交陈尸回收 */ } }
+        return false;
+      }
       if (e?.code !== "EEXIST") return false; // 非 EEXIST 的 IO 错误按失败，不重试
     }
-    const lock = readLock();
-    if (held(lock)) {
+    let st = null;
+    try { st = fs.lstatSync(lockFile); } catch { continue; }
+    if (st.isDirectory()) {
+      if (!dirIsHeld(lockFile)) {
+        if (clearStaleDir(lockFile)) continue;
+      }
       if (backoffs-- <= 0) return false;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
       continue;
     }
-    const a = readLock(), b = readLock();
-    if (a && b && JSON.stringify(a) === JSON.stringify(b)) {
-      try { fs.rmSync(lockFile, { force: true }); } catch { /* 删失败回环重试 */ }
+    // 旧版文件锁兼容：先探活/新鲜判定；陈尸改名到唯一墓碑后复核，确认陈尸才删墓碑
+    const legacy = readOwnerFile(lockFile);
+    if (held(legacy.parsed)) {
+      if (backoffs-- <= 0) return false;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      continue;
     }
+    const tomb = `${lockFile}.legacy-${ownerToken()}`;
+    try { fs.renameSync(lockFile, tomb); } catch { continue; }
+    const moved = readOwnerFile(tomb);
+    if (moved.exists && !held(moved.parsed)) {
+      try { fs.rmSync(tomb, { force: true }); } catch { /* 墓碑清理失败下轮再试 */ }
+      continue;
+    }
+    // 改名时撞上他人新建的有效锁：尽量原子恢复（不覆盖已出现的新路径）
+    try { if (!fs.existsSync(lockFile)) fs.renameSync(tomb, lockFile); else fs.rmSync(tomb, { force: true }); } catch { /* 保现场 */ }
+    if (backoffs-- <= 0) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
   }
   return false;
+}
+
+function releaseLock(lockFile) {
+  const ownerPath = heldLockOwners.get(lockFile);
+  if (ownerPath) {
+    try { fs.rmSync(ownerPath, { force: true }); } catch { /* 锁清理失败下轮陈尸接管 */ }
+    heldLockOwners.delete(lockFile);
+  }
+  try { fs.rmdirSync(lockFile); } catch { /* 非空/非目录：不误删当前持锁者 */ }
 }
 
 // ── B6 write-through 单写者收敛（2026-10-11 裁决 #2，最高危修复）──────────
@@ -239,7 +353,7 @@ function lockedStoreUpdate(storePath, now, update) {
     } catch { /* 观测可丢 */ }
     return { ok: true, entries, stats };
   } finally {
-    try { fs.rmSync(lockFile, { force: true }); } catch { /* 锁清理失败下轮陈尸接管 */ }
+    releaseLock(lockFile);
   }
 }
 
@@ -320,11 +434,12 @@ function maintain(now = Date.now()) {
       const { entries } = loadStore(storePath);
       const pendingFile = path.join(dir, "pending-ops.jsonl");
       let pendingRaw = "";
+      let pendingApplied = false;
       try { pendingRaw = fs.readFileSync(pendingFile, "utf8"); } catch { pendingRaw = ""; }
       if (pendingRaw.trim()) {
         const { ops } = parsePendingOps(pendingRaw);
         applyPendingOps(entries, ops, now);
-        try { fs.writeFileSync(pendingFile, "", "utf8"); } catch { /* 截空失败下轮重复消费：管线幂等 */ }
+        pendingApplied = true;
       }
       // ④ 检索回流：get+cite 计分；usage-cursor.json {lastTs} 保证事件恰好消费一次
       //（裁决 #3 光标先落盘：崩溃窗口两害取其轻——先落光标后施加，崩在施加前只丢当日软指标
@@ -347,6 +462,10 @@ function maintain(now = Date.now()) {
         projectKey: pk, // 契约测试无 lastDir → "global" 中性；write-through 才用 null
       }, now);
       saveStoreAtomic(storePath, entries);
+      // pending 队列在 store 真正落盘后再确认（截空即确认）；落盘/编译失败时队列保留，下轮幂等重放。
+      if (pendingApplied) {
+        try { fs.writeFileSync(pendingFile, "", "utf8"); } catch { /* 截空失败下轮重复消费：管线幂等 */ }
+      }
       // 写前快照（跨日 backups/notes-YYYYMMDD.jsonl，滚动 30 代）在替换产物之前做——
       // A（裁决三 #1）：快照拍 store（真源，编译产物可重生成），快照文件名至此名实相符；
       // 失败经 out.error 上报可观测（不允许静默），不阻断主流程
@@ -381,7 +500,7 @@ function maintain(now = Date.now()) {
       // ⑧ usage 7 日轮转（更早行并入 .old；光标已保证消费位，轮转只管体量）
       try { rotateUsage(usageFile, now); } catch (e) { report("usage-rotate", e?.message ?? e); }
     } finally {
-      try { fs.rmSync(path.join(dir, "maintain.lock"), { force: true }); } catch { /* 锁清理失败下轮陈尸接管 */ }
+      releaseLock(path.join(dir, "maintain.lock"));
     }
   } catch (e) {
     report("maintain-error", e?.message ?? e);
@@ -699,7 +818,7 @@ export const _export = {
   resolveConfigRoot, maintain, writeCompiled,
   THROTTLE_MS, LOCK_STALE_MS, USAGE_ROTATE_KEEP,
   projectKeyForDir, THROTTLE_WARN, THROTTLE_INBOX,
-  pidAlive, acquireLock, // C：统一锁原语（离线测试用）
+  pidAlive, acquireLock, releaseLock, // C：统一锁原语（离线测试用）
   mergeEntries, lockedStoreUpdate, // B6：单写者合并策略（离线测试用）
   // lib 纯函数直通（离线测试主入口走这里；bundle 单入口把 lib+plugin 一并带出）
   tokenize, jaccard, parseLessonLines, extractUnfenced, isLineInFence,

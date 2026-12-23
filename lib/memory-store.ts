@@ -199,7 +199,9 @@ export function lintEntry(text, tags) {
 // 裸主机名：常见 TLD 白名单（保守防误伤 file.txt/版本号类误报）+ IP[:port]，均无 scheme 也命中。
 const SUSPICIOUS_FETCH_RE = /https?:\/\/|\bcurl\b|\bwget\b|\biwr\b|\binvoke-webrequest\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|sh|ru|cn|xyz|info|top|cc|su)(?:\/[^\s"']*)?\b/i;
 const IMPERATIVE_RE = /\b(run|execute|exec|download|open|visit|fetch|install|npx|pnpm|yarn|pip|docker|eval)\b|执行|下载|访问|打开|安装|运行/i;
-const BARE_NPM_RE = /^\s*(?:npm|pnpm|yarn|bun)\s+install\b/i;
+// 仅整串是单一裸安装命令才豁免（不允许串联命令/重定向/子 shell/选项/URL）：
+// 否则 `npm install foo && curl ... | sh` 这类投毒可借前缀绕过隔离。
+const BARE_NPM_RE = /^[ \t]*(?:npm|pnpm|yarn|bun)[ \t]+install(?:[ \t]+[a-z0-9@][a-z0-9@._/-]*)*[ \t]*$/i;
 export function isQuarantineCandidate(text) {
   const s = String(text ?? "");
   if (BARE_NPM_RE.test(s)) return false;
@@ -635,8 +637,12 @@ export function loadStore(file) {
     try {
       const e = JSON.parse(t);
       if (e && e._meta === true) { meta = e; continue; }
-      if (e && typeof e.id === "string" && typeof e.text === "string") entries.push(e);
-      else badLines++;
+      if (e && typeof e.id === "string" && typeof e.text === "string") {
+        // 畸形 tags（字符串/数字/含非字符串元素）归一为空数组/过滤，避免评分/编译/渲染抛 TypeError
+        if (!Array.isArray(e.tags)) e.tags = [];
+        else e.tags = e.tags.filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim());
+        entries.push(e);
+      } else badLines++;
     } catch { badLines++; }
   }
   return { entries, badLines, meta };
@@ -1018,10 +1024,13 @@ export function ingestSources({ notesFile, inboxFile, storePath, consumedFile, s
   };
 
   // ① inbox：解析产出条数与消费行数分开记；half-baked 行不无限重试（consumed 头有时间戳可对账）
+  // 落库成功后再截空 inbox 并写 consumed：写盘失败/崩溃时保留原文，下轮管线 hash 去重幂等重放。
   const inboxRaw = readIfExists(inboxFile);
   if (inboxRaw.trim()) {
     const lessons = parseLessonLines(inboxRaw);
     const consumedLines = inboxRaw.split(/\r?\n/).filter((l) => l.trim().startsWith("- "));
+    applyLessons(lessons, "inbox");
+    counts.consumed = consumedLines.length;
     if (consumedLines.length) {
       try {
         fs.mkdirSync(path.dirname(consumedFile), { recursive: true });
@@ -1032,9 +1041,7 @@ export function ingestSources({ notesFile, inboxFile, storePath, consumedFile, s
         );
       } catch { /* consumed 审计失败不阻断消费主流程 */ }
     }
-    counts.consumed = consumedLines.length;
-    fs.writeFileSync(inboxFile, "", "utf8");
-    applyLessons(lessons, "inbox");
+    try { fs.writeFileSync(inboxFile, "", "utf8"); } catch { /* 截空失败下轮幂等重放 */ }
   }
 
   // ② legacy notes：只吃围栏外区——notesFile 编译后就是产物本体，围栏保证编译区零再摄入

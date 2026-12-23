@@ -4,7 +4,7 @@
 // 对照 INSTRUCTIONS「Kilo 配置硬约束」+ 本仓库路由不变式，审计**部署副本**并与 SSOT 模板对齐：
 //   strict JSON / 无 `//` 自定义键 / 无未展开 `~` 路径 / provider.npm 三斜杠 /
 //   权限兜底 `*` 在最前且 deny 不被后续 allow 遮蔽（最后匹配生效）/ agent 模型与 variant 全解析 /
-//   failover 链全注册且全视觉 / modalities⇔attachment 一致 / 审查四席互异 + 引用 ≤6 /
+//   failover 链全注册且全视觉 / modalities⇔attachment 一致 / 审查四席互异 + 引用 ≤7 /
 //   部署与模板路由逐字段一致 / provider spec v3 / 运行时钉选不覆盖路由。
 // 背景：2026-11-14 视觉修复后固化——「配置看起来对」不算证据，规范符合性须可一键复跑。
 // 退出码：全绿 0；任一 FAIL 1（可挂预提交/下发后核对）。
@@ -109,7 +109,7 @@ t("R9 审查三席全注册", seats.every((m) => reg[m]), seats.filter((m) => !r
 t("R9b 审查三席互异（防自审）", new Set(seats).size === 3, seats.join("/"));
 const refs = [...(dr.positive_fallbacks ?? []), ...(dr.negative_fallbacks ?? []), ...(dr.aggregator_fallbacks ?? []), ...(dr.boundary_fallbacks ?? []), ...(moa.aggregator_fallbacks ?? []), ...(moa.reference_fallbacks ?? []), ...(moa.references ?? []), ...(moa.aggregator ? [moa.aggregator] : [])];
 t("R9c fallback/参考席全注册", [...new Set(refs)].every((m) => reg[m]), [...new Set(refs)].filter((m) => !reg[m]).join(","));
-// 可选 boundary 第三视角席（2026-11-23）：非空时须注册且计入 ≤6 引用约束；空=关闭不计。
+// 可选 boundary 第三视角席（2026-11-23）：非空时须注册且计入 ≤7 引用约束；空=关闭不计。
 const boundary = String(dr.boundary ?? "").trim();
 const primarySeats = [...seats, ...(boundary ? [boundary] : [])];
 const mainModel = String(cfg.agent?.[cfg.default_agent ?? "code"]?.model ?? cfg.model ?? "").split("/").pop();
@@ -121,7 +121,7 @@ if (boundary) {
   t("R9l boundary 席视觉可用（带图审查不缺席）", (reg[boundary]?.modalities?.input ?? []).includes("image"), `${boundary} / main=${mainModel}`);
 }
 const union = new Set([...seats, ...(boundary ? [boundary] : []), ...refs, ...chain, ...Object.values(cfg.agent ?? {}).map((a) => String(a.model ?? "").split("/").pop()).filter(Boolean)]);
-t("R9d 路由引用合计 ≤6", union.size <= 6, `${union.size}: ${[...union].join(",")}`);
+t("R9d 路由引用合计 ≤7", union.size <= 7, `${union.size}: ${[...union].join(",")}`);
 t(
   "R9g moa 参考席/聚合席配置完整",
   Array.isArray(moa.references) && moa.references.length >= 2 && new Set(moa.references).size === moa.references.length &&

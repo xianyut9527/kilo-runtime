@@ -257,6 +257,37 @@ try {
   t("EOF 尾缓冲的 error 帧（无换行）→ 显式失败，不返回半截内容", () =>
     tailErr?.streamIncomplete === true && /tail_error/.test(String(tailErr?.message ?? "")) && requestCount === 1);
 
+  // ── ⑪ 审查修复回归：JSON 误标 SSE / timeoutMs=0 兜底 / 超长 SSE 单行中止 ──
+  resetServer([
+    (res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(`${sse(content("JSON-LABELED-SSE"))}${sse(finish("stop"))}data: [DONE]\n\n`);
+    },
+  ]);
+  let jsonSseOut = null, jsonSseErr = null;
+  try { jsonSseOut = await ask(askArgs({ model: "json-labeled-sse", attempts: 1 })); } catch (e) { jsonSseErr = e; }
+  t("application/json 承载 data: SSE → 复用已读文本正常解析（不触流锁错误）",
+    () => !jsonSseErr && jsonSseOut === "JSON-LABELED-SSE", String(jsonSseErr?.message ?? ""));
+
+  resetServer([]);
+  let zeroOut = null, zeroErr = null;
+  try { zeroOut = await ask(askArgs({ model: "timeout-zero", attempts: 1, timeoutMs: 0, idleMs: 0 })); }
+  catch (e) { zeroErr = e; }
+  t("timeoutMs=0 / idleMs=0 → 回退兜底超时而非瞬时失败",
+    () => !zeroErr && zeroOut === "FULL-ANSWER", String(zeroErr?.message ?? ""));
+
+  resetServer([
+    (res) => {
+      head(res);
+      res.write(`data: ${"x".repeat(1_100_000)}`);
+      res.end();
+    },
+  ]);
+  let hugeLineErr = null;
+  try { await ask(askArgs({ model: "huge-sse-line", attempts: 1 })); } catch (e) { hugeLineErr = e; }
+  t("超长无换行 SSE 单行 → 限额内中止并报明确错误",
+    () => /SSE 单行超过/.test(String(hugeLineErr?.message ?? "")), String(hugeLineErr?.message ?? ""));
+
   // ── ⑧ 无内容且无终局帧 → 仍按「空响应」分类 ──
   resetServer([
     (res) => { head(res); res.write(": keep-alive\n\n"); res.end(); },

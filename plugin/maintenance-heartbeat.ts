@@ -515,7 +515,11 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
       const reasons = computeMaintReasons(maintPathsFor(os.homedir()), now, isWin32);
       if (reasons.length === 0) return null;
       return `${TAG} ⚠️ 维护链路需要关注：${reasons.join("；")}。详情：${isWin32 ? "scripts/kilo-maintenance.ps1 -Status" : "scripts/db-maintain.sh --status"}`;
-    } catch { return null; }
+    } catch (e) {
+      // 扫描失败≠健康：留一条可观测日志（refresh 有 recheckAt 节流，不会刷屏），仍 fail-open 不阻断会话
+      try { console.error(`${TAG} 维护证据扫描失败，本次按健康处理（fail-open）：${String((e as Error)?.message ?? e)}`); } catch { /* 日志失败不影响主流程 */ }
+      return null;
+    }
   };
 
   // 意图下发（MoA P0-4）：证据=「日增超回收上限」。声明式白名单 {issuedAt, rounds}，原子
@@ -533,9 +537,14 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
         const issued = Date.parse(String(old?.issuedAt ?? ""));
         if (Number.isFinite(issued) && now - issued <= 86400000 && now - issued >= 0) return;
       } catch { /* 缺失/过期/损坏则刷新 */ }
-      const tmp = `${p.intentFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ issuedAt: new Date(now).toISOString(), rounds: intent.rounds }) + "\n");
-      fs.renameSync(tmp, p.intentFile);
+      const tmp = `${p.intentFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ issuedAt: new Date(now).toISOString(), rounds: intent.rounds }) + "\n");
+        fs.renameSync(tmp, p.intentFile);
+      } catch (e) {
+        try { fs.unlinkSync(tmp); } catch { /* 清理失败不覆盖原错误 */ }
+        throw e;
+      }
     } catch { /* never-throw */ }
   };
 

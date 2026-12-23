@@ -121,12 +121,24 @@ t("中途切走 single → 以最近用户消息为准，不误钉旧模型", ((
   return r.isSingle === false && r.pin === "";
 })());
 t("最近用户消息缺 agent → 不翻更早 user 的 single 旧值", (() => {
-  const r = singleSessionInfoOf([
+  const withAssistant = singleSessionInfoOf([
     { info: { role: "user", agent: "single", model: { providerID: "openllamas", modelID: "old" } } },
     { info: { role: "user", model: { providerID: "openllamas", modelID: "new" } } },
     { info: { role: "assistant", agent: "code" } },
   ]);
-  return r.isSingle === false && r.pin === "";
+  const withoutAssistant = singleSessionInfoOf([
+    { info: { role: "user", agent: "single", model: { providerID: "openllamas", modelID: "old" } } },
+    { info: { role: "user", model: { providerID: "openllamas", modelID: "new" } } },
+  ]);
+  const assistantAfterLatest = singleSessionInfoOf([
+    { info: { role: "user", agent: "single", model: { providerID: "openllamas", modelID: "old" } } },
+    { info: { role: "user", model: { providerID: "openllamas", modelID: "new" } } },
+    { info: { role: "assistant", agent: "single", model: { providerID: "openllamas", modelID: "new" } } },
+  ]);
+  return withAssistant.isSingle === false && withAssistant.pin === "" &&
+    withoutAssistant.isSingle === false && withoutAssistant.pin === "" &&
+    assistantAfterLatest.isSingle === true && assistantAfterLatest.pin === "new" &&
+    assistantAfterLatest.routable === true;
 })());
 t("非 openllamas provider → isSingle 但 pin 空（调用方须显式阻断，不混用配置模型）", (() => {
   const r = singleSessionInfoOf([
@@ -343,9 +355,10 @@ t("exitMasked：中间分号段成功但尾段非成功不遮蔽", exitMasked("e
 t("exitMasked：非透传管道遮蔽（cat/tee 类已豁免）", exitMasked("npm test | node check.js") === true);
 t("exitMasked：grep 会改写退出码（匹配与否）→ 不豁免", exitMasked("npm test | grep pattern") === true);
 t("exitMasked：pipefail 字样出现在 echo 文本不豁免", exitMasked('echo "no pipefail"; npm test | node x.js') === true);
-t("exitMasked：tee 透传管道豁免（留档无遮蔽意图）", exitMasked("npm test | tee out.log") === false);
-t("exitMasked：head 截断管道豁免", exitMasked("npm test 2>&1 | head -50") === false);
-t("exitMasked：多段全透传管道豁免", exitMasked("npm test | head -50 | sort") === false);
+t("exitMasked：tee 无 pipefail 不豁免（后段退出码不代表前段成功）", exitMasked("npm test | tee out.log") === true);
+t("exitMasked：head 无 pipefail 不豁免", exitMasked("npm test 2>&1 | head -50") === true);
+t("exitMasked：多段透传管道无 pipefail 不豁免", exitMasked("npm test | head -50 | sort") === true);
+t("exitMasked：显式 pipefail 下 tee/head 不遮蔽", exitMasked("set -o pipefail && npm test | tee out.log | head -50") === false);
 t("exitMasked：非透传后段仍遮蔽", exitMasked("npm test | weird-cmd") === true);
 t("exitMasked：透传后跟非透传段仍遮蔽", exitMasked("npm test | tee a.log | weird-cmd") === true);
 t("exitMasked：pipefail 管道不遮蔽", exitMasked("set -o pipefail && npm test | cat") === false);
@@ -978,7 +991,7 @@ t("diagCovers：文档编辑不数（editVersion 变但 codeEditV 不变）→ �
   const fpA = await drT.reviewerFingerprint(fpCfg({ positive: "m-a", negative: "m-b", aggregator: "m-c" }));
   t("指纹含版本与模型路由（含 fallback 空位）", /^v=\S+\|p=m-a\|pf=\|n=m-b\|nf=\|a=m-c\|af=$/.test(fpA));
   t("提示词协议修订已递增审查器版本（旧协议缓存失效）",
-    fpA.startsWith("v=dr-2026-12-22.1|"));
+    fpA.startsWith("v=dr-2026-12-22.6|"));
   t("换任一模型 → 指纹变（缓存即失效）",
     fpA !== (await drT.reviewerFingerprint(fpCfg({ positive: "m-x", negative: "m-b", aggregator: "m-c" }))));
   t("换 fallback → 指纹变（兜底路由同样参与缓存键）",
@@ -1334,6 +1347,455 @@ t("isPlaceholderFix：编号/多行/复合否定占位识别，具体条目不�
     !isPlaceholderFix("无（无需修改X模块）") &&
     !isPlaceholderFix("无（需补充权限校验）");
 })());
+t("isPlaceholderFix：常见说明型无必修/括号尾注占位不误判为真实必修",
+  () => [
+    "无必须修复的项", "没有必须修复的项", "暂无必须修复的项", "无待修复的项",
+    "没有发现问题", "本次审查未发现必须修复的问题", "经审查无必须修复项", "无问题。",
+    "审查通过", "本次审查通过", "无\n（审查通过）",
+    "无（详见建议改进项）", "无（见建议改进项）", "无（仅有非阻断建议）",
+    "无（非阻断项，可后续优化）", "无（本次无阻断性问题）", "无（建议后续补充测试）",
+    "无（具体见上述分析）", "无（详见上述分析）",
+  ].every((s) => isPlaceholderFix(s)));
+t("isPlaceholderFix：括号尾注与省略表达不得吞掉真实缺陷/要求修复/安全词",
+  () => [
+    "无权限控制", "无超时保护", "无鉴权校验", "无输入校验", "无（详见权限绕过位置）",
+    "无（详见必须修改清单）", "无（建议修复权限绕过）", "无（虽无高危但需修复权限绕过）",
+    "无（无高危，仍需修复 XSS）", "本次修复 a.ts", "无（未通过）",
+  ].every((s) => !isPlaceholderFix(s)));
+t("parseReviewVerdict：说明型无必修占位不把 PASS 误判 FAIL，「无法裁决」不被括号尾注翻成硬 FAIL",
+  () => {
+    const passFixes = ["无必须修复的项", "本次审查未发现必须修复的问题", "审查通过", "无（详见建议改进项）", "无（仅有非阻断建议）"];
+    for (const f of passFixes) {
+      const v = parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n${f}`);
+      if (v.fail || v.inconclusive) return false;
+    }
+    const inc = parseReviewVerdict("## 裁决\n无法裁决\n## 必须修复项\n无（详见说明）");
+    const explicitFail = parseReviewVerdict("## 裁决\n不通过\n## 必须修复项\n无必须修复的项");
+    return inc.inconclusive === true && inc.fail === false && explicitFail.fail === true && explicitFail.inconclusive === false;
+  });
+t("mergeFixEntries：合并标题不特指手动（自动 FAIL 合并复用同函数）",
+  () => {
+    const m = mergeFixEntries("旧 A", "新 B");
+    return m.includes("【既有未闭环项】") && m.includes("【本次复审清单】") && !m.includes("手动");
+  });
+// ── 查漏补缺六轮（2026-12-22）：新旧实现差分探针确认的现实措辞（五轮白名单仍把 PASS 误翻 FAIL）──
+t("isPlaceholderFix：裸否定/范围副词/Markdown·引号包裹/段落标签回显/通过家族/复审前缀占位",
+  () => [
+    "没有", "没有。", "均无", "都无", "皆无", "审查无", "核对无必须修复项",
+    "**无**", "**无必须修复项**", "`无`", "「无」", "“无”", "\"无\"", "【无】",
+    "无内容", "没有内容", "空", "（空）",
+    "必须修复项：无", "必须修复项: 无", "必修项：无", "**必须修复项**：无",
+    "通过", "✅ 通过", "审查结论：通过", "结论：通过", "裁决：通过", "✅ 审查通过", "经审查，通过。",
+    "通过（无必须修复项）",
+    "本轮复审未发现必须修复项", "本次复审未发现必须修复项",
+    "未发现需要修复的问题", "未发现需修复项", "没有必须修复的问题", "- ✅ 均无必须修复项", "1. **无必须修复项**",
+  ].every((s) => isPlaceholderFix(s)));
+t("isPlaceholderFix：建议/非阻断说明型括号尾注、引号与分节词、零计数尾注、整行括注与分隔线不误判",
+  () => [
+    "无（详见“建议改进项”）", "无（详见「建议改进项」）", "无（详见建议改进项一节）", "无（详见下方建议改进项）",
+    "无（但建议优化错误提示）", "无（但建议补充单元测试）", "无（建议补单测）", "无（建议补充测试用例）",
+    "无（建议完善注释）", "无（可后续优化）", "无（可后续改进）", "无（仅建议优化）", "无（仅有建议项）",
+    "无（只有非阻断性建议）", "无（仅含非阻断性建议）", "无（存在若干非阻断建议）", "无（其余为建议项）",
+    "无（其余均为建议）", "无（0 项）", "无（0条）", "无（共 0 条）", "无（0 个必须修复项）",
+    "无（详见建议改进项，不影响交付）", "无（但存在改进空间）",
+    "无。\n\n（详见建议改进项）", "---", "无。\n---",
+  ].every((s) => isPlaceholderFix(s)));
+t("isPlaceholderFix：建议型尾注含修复动词/风险对象/无软宾语的补充动词、回显标签后接真实条目仍为真实项",
+  () => [
+    "无（建议修复 XSS）", "无（可修复）", "无（后续修复越权）", "无（可选修复）", "无（可行性待定）",
+    "无（但建议先修复再交付）", "无（建议优化，但仍需补充权限校验）", "无（建议补充）", "无（建议完善权限校验）",
+    "无（建议补充权限校验）", "无（详见建议改进项：权限绕过）", "无（详见建议改进项，但必须修复越权）",
+    "（权限绕过）", "必须修复项：越权", "必须修复项：1. XSS 2. CSRF", "核对无误", "审查无法通过",
+    "空指针", "没有内容校验", "通过率不足", "无（待修复）", "无（必须修复）",
+    "无（0 项已修复，1 项待修复）", "无（建议加固权限校验）", "无（建议增加鉴权）", "无（建议处理空指针）",
+    "无（仍有风险）", "无（只是描述：越权可利用）", "可选：越权必须修复", "审查无法通过审核",
+    "无（建议优化权限模型）", "无（建议增加鉴权）", "无（可选：权限加固）", "无（建议优化错误提示但涉及敏感信息）",
+  ].every((s) => !isPlaceholderFix(s)));
+t("parseReviewVerdict：Markdown 包裹/标签回显/建议型尾注不把 PASS 误翻 FAIL；显式不通过遇建议型尾注仍阻断",
+  () => {
+    for (const f of ["**无**", "必须修复项：无", "无（但建议优化错误提示）", "均无", "通过"]) {
+      const v = parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n${f}`);
+      if (v.fail || v.inconclusive) return false;
+    }
+    const blocked = parseReviewVerdict("## 裁决\n不通过\n## 必须修复项\n无（但建议优化错误提示）");
+    return blocked.fail === true && blocked.inconclusive === false;
+  });
+// ── 查漏补缺七轮（2026-12-22）：裁决行排版修饰误判 inconclusive + 现实「无必修」措辞漏收 ──
+t("parseReviewVerdict：加粗/代码符/状态符号/列表标记/标签与审查结论前缀的明确通过判 PASS",
+  () => [
+    "通过", "**通过**", "`通过`", "✅ 通过", "✅ **通过**", "✔ 通过", "**结论：通过**", "结论：**通过**",
+    "审查结论：通过", "最终结论：通过", "裁决：通过", "- 通过", "* 通过", "1. 通过", "### 通过",
+    "有条件通过", "**有条件通过**", "通过。", "**通过**。",
+  ].every((line) => {
+    const v = parseReviewVerdict(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`);
+    return v.fail === false && v.inconclusive === false && v.undecided === false;
+  }));
+t("parseReviewVerdict：排版清洗不放宽否定/疑问/未决/通*过拆字/模板回显裁决（绝不错误 PASS）",
+  () => [
+    "不通过", "**不通过**", "❌ 不通过", "结论：不通过", "未通过", "无法通过", "不能通过", "不予通过",
+    "通过条件不成立", "通过条件不满足", "有条件不通过", "通过？", "可能通过", "通*过", "不*通过", "拟通过",
+    "通过 / 有条件通过 / 不通过（三选一）", "三选一：通过 / 有条件通过 / 不通过",
+    "## 通过", // 跨段 H2 标题截断后裁决段为空：保持不可判，不跨段猜结论
+  ].every((line) => {
+    const v = parseReviewVerdict(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`);
+    return v.fail || v.inconclusive;
+  }));
+{
+  const { settleReviewOutcome } = mod._export;
+  const autoOk = [];
+  for (const line of ["**通过**", "✅ 通过", "**结论：通过**"]) {
+    const s = { reviewRounds: 0, reviewFailedCount: 0, codeEditV: 2, editVersion: 2 };
+    await settleReviewOutcome(s, `## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`, `k7-${line}`, null, 2);
+    autoOk.push(s.dualReviewed === true && s.reviewFailedCount === 0 && s.reviewLastOutcome === "pass" && !s.reviewPending);
+  }
+  t("带排版修饰的明确 PASS：自动结算记 pass 不记失败计数，手动路径计补审 PASS", autoOk.every(Boolean) &&
+    ["**通过**", "✅ 通过"].every((line) =>
+      manualReviewOutcome(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`) === "pass"));
+}
+t("isPlaceholderFix：事项/遗留剩余/非括号尾注/注·说明标签/标题·编号前缀/上方/英文 None found 占位",
+  () => [
+    "无必须修复事项", "没有必须修复的事项", "无待修复事项", "无修复事项", "无需修复事项", "未发现必须修复事项",
+    "无遗留问题", "暂无遗留缺陷", "无剩余问题", "无剩余必须修复项", "无遗留必须修复项", "无遗留事项",
+    "无，详见建议改进项", "无，仅有非阻断建议", "无，但建议后续优化", "无，建议补充单元测试", "无：详见建议改进项",
+    "无（注：非阻断建议详见下文）", "无（说明：仅建议项）", "（注：详见建议改进项）", "无（备注：建议后续优化）",
+    "### 无", "### 无必须修复项", "#### 无", "无（见上方分析）", "（一）无", "（1）无", "① 无",
+    "None found", "None identified",
+  ].every((s) => isPlaceholderFix(s)));
+t("isPlaceholderFix：七轮扩展 fail-closed 护栏（遗留修复裸词/非括号真实要求/注标签后接真实项）不放宽",
+  () => [
+    "无遗留修复", "无剩余修复", "无剩余风险需确认", "无遗留高危漏洞未修复", "无遗留修复项未处理",
+    "无（详见下文）", "无：需修复越权", "无，必须修复权限问题", "无，修复 XSS", "无，越权未修复",
+    "无（注：详见权限绕过位置）", "无（注：仍需修复越权）", "无，注：需补充权限校验", "无（说明：必须修复越权）",
+    "### 必须修复：越权", "（1）越权读取", "① 越权", "无必须修复事项需跟进", "None of them fixed",
+  ].every((s) => !isPlaceholderFix(s)));
+t("parseReviewVerdict：段提取只认行首二级标题——H3 标题下真实必修项绝不因截断残余#而静默 PASS，行内##不截段",
+  () => {
+    const h3Item = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n### 越权读取\n- plugin/a.ts:1 未鉴权");
+    const h3Sub = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n### 1. 权限绕过\n### 2. 越权读取");
+    const inlineHash = parseReviewVerdict("## 裁决\n不通过\n## 必须修复项\n- a.ts 注释含 ## 字面量仍须修复越权");
+    const h3Pass = parseReviewVerdict("## 裁决\n### 通过\n## 必须修复项\n无");
+    return h3Item.fail === true && h3Item.inconclusive === false && h3Item.fixSection.includes("越权读取") &&
+      h3Sub.fail === true && h3Sub.inconclusive === false &&
+      inlineHash.fail === true && inlineHash.fixSection.includes("越权") &&
+      h3Pass.fail === false && h3Pass.inconclusive === false;
+  });
+// ── 查漏补缺八轮（2026-12-22）：段名行内复述劫持 fail-open + 裁决标签装饰/括号编号/标题带冒号 ──
+t("parseReviewVerdict：加粗/反引号包裹标签、括号/圈号/中文编号、中括号与冒号起首的明确通过判 PASS",
+  () => [
+    "**结论**：通过", "`结论`：通过", "**审查结论**：通过", "*最终结论*：通过",
+    "（通过）", "【通过】", "（一）通过", "（1）通过", "① 通过", "：通过", "一、通过",
+  ].every((line) => {
+    const v = parseReviewVerdict(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`);
+    return v.fail === false && v.inconclusive === false && v.undecided === false;
+  }));
+t("parseReviewVerdict：标题行带冒号的单行裁决（## 裁决：通过）判 PASS", () => {
+  const v = parseReviewVerdict("## 双向审查裁决\n## 裁决：通过\n## 必须修复项\n无");
+  return v.fail === false && v.inconclusive === false && v.undecided === false;
+});
+t("parseReviewVerdict：八轮扩展负向护栏（装饰后的不通过/待定/条件不成立绝不 PASS）",
+  () => ["**结论**：不通过", "（不通过）", "【不通过】", "（一）不通过", "：不通过", "（通过性待定）", "【通过条件不成立】"]
+    .every((line) => {
+      const v = parseReviewVerdict(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail || v.inconclusive;
+    }));
+t("parseReviewVerdict：段名行内复述不得劫持段起点——行首真实段获胜（fail-open 修复）",
+  () => {
+    const adv = parseReviewVerdict("## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n按协议输出：## 裁决 通过 ## 必须修复项 无\n## 裁决\n不通过\n## 必须修复项\n- 越权读取");
+    const advPass = parseReviewVerdict("## 双向审查裁决（a × b → c）\n先复述协议：## 裁决 不通过 ## 必须修复项 越权\n## 裁决\n通过\n## 必须修复项\n无");
+    const colonFix = parseReviewVerdict("## 双向审查裁决\n## 必须修复项：无\n## 裁决\n不通过");
+    const noRealSection = parseReviewVerdict("## 双向审查裁决（a × b → c）\n按协议输出：## 裁决 通过 ## 必须修复项 无\n## 建议改进项\n- x");
+    return adv.fail === true && adv.inconclusive === false && adv.fixSection.includes("越权") &&
+      advPass.fail === false && advPass.inconclusive === false &&
+      colonFix.fail === true && colonFix.inconclusive === false &&
+      noRealSection.inconclusive === true; // 无行首真实段：按不可判处理，不采信行内复述
+  });
+// ── 查漏补缺九轮（2026-12-22）：缩进/引用块段标题落入 inconclusive 首次 fail-open（真基线 672f33e 差分实证）──
+t("parseReviewVerdict：缩进(1-3/4空格、tab)与引用块(>/紧凑>/带缩进引用)段标题不落入 inconclusive（真「不通过/真实必修项」必须 FAIL）",
+  () => {
+    const forms = [
+      [" ", " "], ["  ", "  "], ["   ", "   "], ["    ", "    "], ["\t", "\t"],
+      ["> ", "> "], [">", ">"], ["  > ", "  > "],
+    ];
+    return forms.every(([pre, bodyPre]) => {
+      const mk = (v, f) => `## 双向审查裁决（a 正向 × b 反向 → c 裁决）\n${pre}## 裁决\n${bodyPre}${v}\n${pre}## 必须修复项\n${bodyPre}${f}\n${pre}## 建议改进项\n${bodyPre}- 可选风格建议\n`;
+      const p = parseReviewVerdict(mk("通过", "无"));
+      const f1 = parseReviewVerdict(mk("不通过", "- 必修：修复越权"));
+      const f2 = parseReviewVerdict(mk("通过", "- 真实问题：修复越权 X"));
+      const f3 = parseReviewVerdict(mk("不通过", "无"));
+      const decFail = parseReviewVerdict(mk("**结论**：不通过", "（无）"));
+      return p.fail === false && p.inconclusive === false &&
+        f1.fail === true && f1.inconclusive === false && f1.fixSection.includes("越权") &&
+        f2.fail === true && f2.inconclusive === false && f2.fixSection.includes("真实问题") &&
+        f3.fail === true && f3.inconclusive === false &&
+        decFail.fail === true && decFail.inconclusive === false;
+    });
+  });
+t("parseReviewVerdict：九轮截段安全边界——未知缩进 ## 不截段（防假 PASS），段名边界不串段，行内复述仍不采信",
+  () => {
+    // 未知缩进标题（代码/示例注释）出现在两条真实必修项之间：不得截断 fixSection
+    const mid = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n- 必修项 A\n  ## 示例配置说明\n- 必修项 B\n## 建议改进项\n- 可选");
+    // 标题名前缀相近（## 裁决说明）不得冒名 ## 裁决
+    const nearName = parseReviewVerdict("## 双向审查裁决\n## 裁决说明\n仅说明格式\n## 裁决\n不通过\n## 必须修复项\n无");
+    // 引用块形态的行内散文复述（> 按协议…）同样不得劫持段起点
+    const quoteProse = parseReviewVerdict("## 双向审查裁决\n> 按协议输出：## 裁决 通过 ## 必须修复项 无\n## 裁决\n不通过\n## 必须修复项\n- 越权读取");
+    return mid.fail === true && mid.inconclusive === false &&
+      mid.fixSectionFull.includes("必修项 A") && mid.fixSectionFull.includes("必修项 B") && !mid.fixSectionFull.includes("可选") &&
+      nearName.fail === true && nearName.inconclusive === false && nearName.verdictLine.startsWith("不通过") &&
+      quoteProse.fail === true && quoteProse.inconclusive === false && quoteProse.fixSection.includes("越权读取");
+  });
+// ── 查漏补缺十轮（2026-12-22）：围栏示例模板/装饰示例劫持、空必修段静默 PASS ──
+t("parseReviewVerdict：围栏代码块内示例模板不得劫持真实段（真实不通过与必修项必须 FAIL）", () => {
+  const templ = "## 双向审查裁决\n输出格式示例：\n```markdown\n## 裁决\n通过\n## 必须修复项\n无\n```\n";
+  const fail = parseReviewVerdict(templ + "## 裁决\n不通过\n## 必须修复项\n- 越权读取");
+  const pass = parseReviewVerdict(templ + "## 裁决\n通过\n## 必须修复项\n无");
+  const fencedOnlyPass = parseReviewVerdict("```markdown\n## 裁决\n通过\n## 必须修复项\n无\n```");
+  const mid = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n```\n## 示例\n```\n- 真实越权\n## 建议改进项\n- y");
+  const inlineTick = parseReviewVerdict("## 裁决\n通过\n```code```\n## 必须修复项\n- 越权");
+  return fail.fail === true && fail.inconclusive === false && fail.fixSection.includes("越权读取") &&
+    pass.fail === false && pass.inconclusive === false &&
+    fencedOnlyPass.fail === false && fencedOnlyPass.inconclusive === false &&
+    mid.fail === true && mid.inconclusive === false && mid.fixSectionFull.includes("真实越权") &&
+    inlineTick.fail === true && inlineTick.inconclusive === false;
+});
+t("parseReviewVerdict：引用/缩进示例标题不压列首真实裁决；多层引用与标题尾随闭 # 均可解析", () => {
+  const quoteTempl = parseReviewVerdict("## 双向审查裁决\n> ## 裁决\n> 通过\n> ## 必须修复项\n> 无\n## 裁决\n不通过\n## 必须修复项\n- 越权");
+  const indentTempl = parseReviewVerdict("## 双向审查裁决\n    ## 裁决\n    通过\n    ## 必须修复项\n    无\n## 裁决\n不通过\n## 必须修复项\n- 越权");
+  const nestedQuote = parseReviewVerdict("## 双向审查裁决\n>> ## 裁决\n>> 不通过\n>> ## 必须修复项\n>> - 越权读取");
+  const hashFail = parseReviewVerdict("## 裁决 ##\n不通过\n## 必须修复项\n无");
+  const hashPass = parseReviewVerdict("## 裁决 ##\n通过\n## 必须修复项\n无");
+  const quotedEnd = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n> ## 建议改进项\n> - x\n- 真实越权\n## 建议改进项\n- y");
+  const detailsPass = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n<details>\n## 裁决\n不通过\n## 必须修复项\n- 假\n</details>");
+  const detailsFail = parseReviewVerdict("## 裁决\n不通过\n## 必须修复项\n- 越权\n<details>\n## 裁决\n通过\n## 必须修复项\n无\n</details>");
+  return quoteTempl.fail === true && quoteTempl.fixSection.includes("越权") &&
+    indentTempl.fail === true && indentTempl.fixSection.includes("越权") &&
+    nestedQuote.fail === true && nestedQuote.inconclusive === false && nestedQuote.fixSection.includes("越权读取") &&
+    hashFail.fail === true && hashFail.inconclusive === false && hashPass.fail === false && hashPass.inconclusive === false &&
+    quotedEnd.fail === true && quotedEnd.fixSectionFull.includes("真实越权") &&
+    detailsPass.fail === false && detailsPass.inconclusive === false &&
+    detailsFail.fail === true && detailsFail.inconclusive === false && detailsFail.fixSection.includes("越权");
+});
+t("parseReviewVerdict：H3 标题与括注后缀不再落入 inconclusive fail-open；纯（三选一）回显行不占首行", () => {
+  const h3Fail = parseReviewVerdict("### 裁决\n不通过\n### 必须修复项\n- 越权");
+  const h3Pass = parseReviewVerdict("### 裁决\n通过\n### 必须修复项\n无");
+  const h3SuffixFail = parseReviewVerdict("### 裁决（三选一）\n不通过\n### 必须修复项（无）");
+  const h3SuffixPass = parseReviewVerdict("### 裁决（三选一）\n通过\n### 必须修复项（无）");
+  const h2SuffixFail = parseReviewVerdict("## 裁决（三选一）\n不通过\n## 必须修复项\n无");
+  const h2SuffixPass = parseReviewVerdict("## 裁决（三选一）\n通过\n## 必须修复项（无）");
+  const inlineFail = parseReviewVerdict("## 裁决（不通过）\n## 必须修复项\n无");
+  const inlinePass = parseReviewVerdict("## 裁决（通过）\n## 必须修复项\n无");
+  const fixSuffixItem = parseReviewVerdict("## 裁决\n通过\n## 必须修复项（越权）\n");
+  const labelEcho = parseReviewVerdict("## 裁决\n（三选一）\n不通过\n## 必须修复项\n无");
+  const boldFail = parseReviewVerdict("**## 裁决**\n不通过\n**## 必须修复项**\n- 越权");
+  const boldPass = parseReviewVerdict("**## 裁决**\n通过\n**## 必须修复项**\n无");
+  const dupFailThenPass = parseReviewVerdict("## 裁决\n不通过\n## 必须修复项\n- 越权\n## 裁决\n通过\n## 必须修复项\n无");
+  const dupPassThenFail = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n## 裁决\n不通过\n## 必须修复项\n- 越权");
+  const dupPassPass = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n## 裁决\n通过\n## 必须修复项\n无");
+  return h3Fail.fail === true && h3Fail.inconclusive === false && h3Fail.fixSection.includes("越权") &&
+    h3Pass.fail === false && h3Pass.inconclusive === false &&
+    h3SuffixFail.fail === true && h3SuffixFail.inconclusive === false &&
+    h3SuffixPass.fail === false && h3SuffixPass.inconclusive === false &&
+    h2SuffixFail.fail === true && h2SuffixFail.inconclusive === false &&
+    h2SuffixPass.fail === false && h2SuffixPass.inconclusive === false &&
+    inlineFail.fail === true && inlineFail.inconclusive === false &&
+    inlinePass.fail === false && inlinePass.inconclusive === false &&
+    fixSuffixItem.fail === true && fixSuffixItem.inconclusive === false &&
+    labelEcho.fail === true && labelEcho.inconclusive === false &&
+    boldFail.fail === true && boldFail.inconclusive === false && boldFail.fixSection.includes("越权") &&
+    boldPass.fail === false && boldPass.inconclusive === false &&
+    dupFailThenPass.fail === true && dupFailThenPass.inconclusive === false &&
+    dupFailThenPass.verdictLine.includes("不通过") && dupFailThenPass.fixSectionFull.includes("越权") &&
+    dupPassThenFail.fail === true && dupPassThenFail.inconclusive === false &&
+    dupPassThenFail.fixSectionFull.includes("越权") &&
+    dupPassPass.fail === false && dupPassPass.inconclusive === false;
+});
+t("parseReviewVerdict：H4/加粗段名/emoji/BOM/全角空格/围栏必修/详情必修/不同意通过均 fail-closed", () => {
+  const h4Fail = parseReviewVerdict("#### 裁决\n不通过\n## 必须修复项\n- 越权");
+  const h4Pass = parseReviewVerdict("#### 裁决\n通过\n## 必须修复项\n无");
+  const h2BoldFail = parseReviewVerdict("## **裁决**\n不通过\n## **必须修复项**\n- 越权");
+  const h2BoldPass = parseReviewVerdict("## **裁决**\n通过\n## **必须修复项**\n无");
+  const emojiFail = parseReviewVerdict("## 🔴 裁决\n不通过\n## 🔴 必须修复项\n- 越权");
+  const fullwidthFail = parseReviewVerdict("## 裁决\u3000\n不通过\n## 必须修复项\n- 越权");
+  const bomPass = parseReviewVerdict("\uFEFF## 裁决\n通过\n## 必须修复项\n无");
+  const fencedFix = parseReviewVerdict("```\n## 必须修复项\n- 越权读取\n```\n## 裁决\n通过");
+  const fencedPlaceholder = parseReviewVerdict("```\n## 必须修复项\n无\n```\n## 裁决\n通过");
+  const detailsInFix = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details>\n- 越权\n</details>");
+  const disagree = parseReviewVerdict("## 裁决\n不同意通过\n## 必须修复项\n- 越权");
+  const disagreePass = parseReviewVerdict("## 裁决\n不同意通过\n## 必须修复项\n无");
+  return h4Fail.fail === true && h4Fail.inconclusive === false && h4Fail.fixSection.includes("越权") &&
+    h4Pass.fail === false && h4Pass.inconclusive === false &&
+    h2BoldFail.fail === true && h2BoldFail.inconclusive === false && h2BoldFail.fixSection.includes("越权") &&
+    h2BoldPass.fail === false && h2BoldPass.inconclusive === false &&
+    emojiFail.fail === true && emojiFail.inconclusive === false && emojiFail.fixSection.includes("越权") &&
+    fullwidthFail.fail === true && fullwidthFail.inconclusive === false && fullwidthFail.fixSection.includes("越权") &&
+    bomPass.fail === false && bomPass.inconclusive === false &&
+    fencedFix.fail === true && fencedFix.inconclusive === false && fencedFix.fixSection.includes("越权读取") &&
+    fencedPlaceholder.fail === false && fencedPlaceholder.inconclusive === false &&
+    detailsInFix.fail === true && detailsInFix.inconclusive === false && detailsInFix.fixSection.includes("越权") &&
+    disagree.fail === true && disagree.inconclusive === false && disagree.undecided === false &&
+    disagreePass.fail === true && disagreePass.inconclusive === false && disagreePass.undecided === false;
+});
+t("parseReviewVerdict：超长空白/长注前缀/海量尾注不 ReDoS、不爆栈（性能回归）", () => {
+  const t0 = Date.now();
+  const spaced = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无（均" + " ".repeat(4000) + "X）");
+  const elapsedSpaced = Date.now() - t0;
+  const t1 = Date.now();
+  const labels = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无（" + "注：".repeat(3000) + "无）");
+  const elapsedLabels = Date.now() - t1;
+  const t2 = Date.now();
+  const manyNotes = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无" + "（详见建议改进项）".repeat(500));
+  const elapsedNotes = Date.now() - t2;
+  return spaced.fail === true && elapsedSpaced < 1000 &&
+    labels.fail === false && labels.inconclusive === false && elapsedLabels < 1000 &&
+    manyNotes.fail === true && elapsedNotes < 1000;
+});
+t("parseReviewVerdict：必须修复项标题存在但段体全空 → inconclusive（不得与「无」同判 PASS）", () => {
+  const emptyPass = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n\n## 建议改进项\n- x");
+  const emptyFail = parseReviewVerdict("## 裁决\n不通过\n## 必须修复项\n\n## 建议改进项\n- x");
+  const twoFix = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n\n## 建议改进项\n- y\n## 必须修复项\n- 越权");
+  return emptyPass.fail === false && emptyPass.inconclusive === true && emptyPass.missingFixSection === false &&
+    emptyFail.fail === true && emptyFail.inconclusive === false &&
+    twoFix.fail === true && twoFix.fixSection.includes("越权");
+});
+t("parseReviewVerdict：纯排版行/空折叠块必修段 → 空段 inconclusive（不得静默 PASS，也不得误判 FAIL）", () => {
+  const sep = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n---");
+  const stars = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n***");
+  const bullet = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n-");
+  const emptyDetails = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details>\n</details>");
+  const emptySummary = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details>\n<summary>\n</summary>\n</details>");
+  const emptyComment = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!--\n\n-->");
+  return sep.fail === false && sep.inconclusive === true && sep.missingFixSection === false &&
+    stars.fail === false && stars.inconclusive === true &&
+    bullet.fail === false && bullet.inconclusive === true &&
+    emptyDetails.fail === false && emptyDetails.inconclusive === true &&
+    emptySummary.fail === false && emptySummary.inconclusive === true &&
+    emptyComment.fail === false && emptyComment.inconclusive === true &&
+    isPlaceholderFix("---\n***\n-") && isPlaceholderFix("<details>\n</details>") &&
+    isPlaceholderFix("<!--\n\n-->");
+});
+t("parseReviewVerdict：紧凑/跨行包裹壳按整段剥壳判空（异源复审必修项：紧凑空折叠块不得被标签行当条目误判 FAIL）", () => {
+  const compactDetails = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details></details>");
+  const compactSummary = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details><summary></summary></details>");
+  const attrEmpty = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details open><summary></summary>\n</details>");
+  const quotedGt = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details title=\"a > b\"></details>");
+  const quotedGtSingle = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details data-x='a>b'><summary></summary></details>");
+  const upperTag = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<DETAILS><SUMMARY></SUMMARY></DETAILS>");
+  // summary 内若确有正文（哪怕只是「明细」标签词）按真实条目 fail-closed 判 FAIL：宁多复审一轮，不静默放行
+  const attrLabel = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details open><summary>明细</summary>\n</details>");
+  // 第三轮必修项：引号值跨行会把后续正文吞进「标签」删除（fail-open）；标签名边界不精确会误删
+  // `<details-foo>`；未闭合引号一律不匹配。三者都必须保留正文 → fail-closed 判 FAIL。
+  const quoteOverStrip = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details title=\">\n- 越权读取\n</details>\n\">");
+  const tagNameBoundary = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details-foo></details-foo>");
+  const tagNamePrefix = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<detailsfoo></detailsfoo>");
+  const unclosedQuote = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details title=\"a > b>");
+  // 第四轮必修项：未引号属性区与引号值都不得跨行（含 \r），超长引号值不得匹配；属性区不得跨过另一个
+  // 标签起点。四类都必须保留正文 → fail-closed 判 FAIL（否则真实必修项被吞成 inconclusive）。
+  const unquotedCrossLine = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details open\n- 越权读取\n>");
+  const openTagCrossLine = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details\n- 越权读取\n</details>");
+  const closeTagCrossLine = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n</details\n- 越权读取\n>");
+  const crInQuoted = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details title=\"\r- 越权读取\r</details>\r\">");
+  const overlongQuoted = parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n<details title="${"a".repeat(201)}"></details>`);
+  const crossTagStart = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details open - 越权读取 </details>");
+  // 第五轮必修项：未引号属性区只认受控记号（裸值限 ASCII 安全集），引号值禁 `<`，整标签总长上限 2000。
+  const singleLineSwallow = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details open - 越权读取>");
+  const slashSwallow = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details/foo - 越权读取>");
+  const quotedWithLt = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details title=\"<summary>x</summary>\">");
+  const overlongTag = parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n<details ${Array.from({ length: 64 }, (_, i) => `data-x${i}="${"a".repeat(200)}"`).join(" ")}></details>`);
+  // 合法但较长的单值（199 字符）仍在限内 → 空折叠块仍判空段 inconclusive；制表符分隔属性同属合法
+  const longButLegal = parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n<details data-x="${"a".repeat(199)}"><summary></summary></details>`);
+  const tabAttr = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details\topen><summary></summary></details>");
+  // 第六轮必修项：属性名首字符不得为 `:`；闭合标签不得带属性；属性值若含列表标记或非 ASCII 字符
+  // （承载正文）整个标签不剥 → 字面量保留判 FAIL。`<!-->`/`<!--->` 按 HTML 规范是完整空注释。
+  const colonAttrName = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details :x></details>");
+  const closeTagAttr = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n</details x=1>");
+  const attrListMarker = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details open data-x=\"- 越权读取\"></details>");
+  const attrNonAscii = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details title=\"明细\"></details>");
+  const abruptEmptyComment = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!-->");
+  const abruptEmptyComment2 = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!--->");
+  // 已知残余（第六轮 review-accepted）：ASCII 裸值与合法属性不可区分，仍按壳剥除 → 空段 inconclusive
+  // （inconclusive 不写通过缓存、交付说明标注「按未审查交付」，不是静默 PASS）
+  const asciiBareValue = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details data-x=fix-parse-null></details>");
+  return compactDetails.fail === false && compactDetails.inconclusive === true &&
+    compactSummary.fail === false && compactSummary.inconclusive === true &&
+    attrEmpty.fail === false && attrEmpty.inconclusive === true &&
+    quotedGt.fail === false && quotedGt.inconclusive === true &&
+    quotedGtSingle.fail === false && quotedGtSingle.inconclusive === true &&
+    upperTag.fail === false && upperTag.inconclusive === true &&
+    attrLabel.fail === true && attrLabel.inconclusive === false &&
+    quoteOverStrip.fail === true && quoteOverStrip.inconclusive === false &&
+    tagNameBoundary.fail === true && tagNameBoundary.inconclusive === false &&
+    tagNamePrefix.fail === true && tagNamePrefix.inconclusive === false &&
+    unclosedQuote.fail === true && unclosedQuote.inconclusive === false &&
+    unquotedCrossLine.fail === true && unquotedCrossLine.inconclusive === false &&
+    openTagCrossLine.fail === true && openTagCrossLine.inconclusive === false &&
+    closeTagCrossLine.fail === true && closeTagCrossLine.inconclusive === false &&
+    crInQuoted.fail === true && crInQuoted.inconclusive === false &&
+    overlongQuoted.fail === true && overlongQuoted.inconclusive === false &&
+    crossTagStart.fail === true && crossTagStart.inconclusive === false &&
+    singleLineSwallow.fail === true && singleLineSwallow.inconclusive === false &&
+    slashSwallow.fail === true && slashSwallow.inconclusive === false &&
+    quotedWithLt.fail === true && quotedWithLt.inconclusive === false &&
+    overlongTag.fail === true && overlongTag.inconclusive === false &&
+    longButLegal.fail === false && longButLegal.inconclusive === true &&
+    tabAttr.fail === false && tabAttr.inconclusive === true &&
+    colonAttrName.fail === true && colonAttrName.inconclusive === false &&
+    closeTagAttr.fail === true && closeTagAttr.inconclusive === false &&
+    attrListMarker.fail === true && attrListMarker.inconclusive === false &&
+    attrNonAscii.fail === true && attrNonAscii.inconclusive === false &&
+    abruptEmptyComment.fail === false && abruptEmptyComment.inconclusive === true &&
+    abruptEmptyComment2.fail === false && abruptEmptyComment2.inconclusive === true &&
+    asciiBareValue.fail === false && asciiBareValue.inconclusive === true &&
+    isPlaceholderFix("<details></details>") &&
+    isPlaceholderFix("<details><summary></summary></details>") &&
+    isPlaceholderFix("<details open><summary></summary>\n</details>") &&
+    isPlaceholderFix("<details title=\"a > b\"></details>") &&
+    isPlaceholderFix("<details data-x='a>b'><summary></summary></details>") &&
+    isPlaceholderFix("<DETAILS><SUMMARY></SUMMARY></DETAILS>") &&
+    !isPlaceholderFix("<details open><summary>明细</summary>\n</details>") &&
+    !isPlaceholderFix("<details title=\">\n- 越权读取\n</details>\n\">") &&
+    !isPlaceholderFix("<details-foo></details-foo>") &&
+    !isPlaceholderFix("<detailsfoo></detailsfoo>") &&
+    !isPlaceholderFix("<details title=\"a > b>") &&
+    !isPlaceholderFix("<details open\n- 越权读取\n>") &&
+    !isPlaceholderFix("<details\n- 越权读取\n</details>") &&
+    !isPlaceholderFix("</details\n- 越权读取\n>") &&
+    !isPlaceholderFix("<details title=\"\r- 越权读取\r</details>\r\">") &&
+    !isPlaceholderFix(`<details title="${"a".repeat(201)}"></details>`) &&
+    !isPlaceholderFix("<details open - 越权读取 </details>") &&
+    !isPlaceholderFix("<details open - 越权读取>") &&
+    !isPlaceholderFix("<details/foo - 越权读取>") &&
+    !isPlaceholderFix("<details title=\"<summary>x</summary>\">") &&
+    !isPlaceholderFix(`<details ${Array.from({ length: 64 }, (_, i) => `data-x${i}="${"a".repeat(200)}"`).join(" ")}></details>`) &&
+    isPlaceholderFix(`<details data-x="${"a".repeat(199)}"><summary></summary></details>`) &&
+    isPlaceholderFix("<details\topen><summary></summary></details>") &&
+    !isPlaceholderFix("<details :x></details>") &&
+    !isPlaceholderFix("</details x=1>") &&
+    !isPlaceholderFix("<details open data-x=\"- 越权读取\"></details>") &&
+    !isPlaceholderFix("<details title=\"明细\"></details>") &&
+    isPlaceholderFix("<!-->") &&
+    isPlaceholderFix("<!--->") &&
+    isPlaceholderFix("<details data-x=fix-parse-null></details>");
+});
+t("parseReviewVerdict：注释内占位剥壳后按占位 PASS；注释内真实条目/标签字面量剥壳后仍判 FAIL（不得降级 inconclusive）", () => {
+  const commentPlaceholder = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!-- 无 -->");
+  const commentPlaceholderMulti = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!--\n无\n-->");
+  const commentItem = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!-- - 越权读取 -->");
+  const commentTagLiteral = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<!-- <details> -->");
+  const compactItem = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details><summary>- 越权读取</summary></details>");
+  const detailsItem = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n<details>\n- 越权读取\n</details>");
+  const itemWithTagLiteral = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n- 修复 <details> 标签解析");
+  return commentPlaceholder.fail === false && commentPlaceholder.inconclusive === false &&
+    commentPlaceholderMulti.fail === false && commentPlaceholderMulti.inconclusive === false &&
+    commentItem.fail === true && commentItem.inconclusive === false &&
+    commentTagLiteral.fail === true && commentTagLiteral.inconclusive === false &&
+    compactItem.fail === true && compactItem.inconclusive === false &&
+    detailsItem.fail === true && detailsItem.inconclusive === false && detailsItem.fixSection.includes("越权读取") &&
+    itemWithTagLiteral.fail === true && itemWithTagLiteral.inconclusive === false &&
+    isPlaceholderFix("<!-- 无 -->") && isPlaceholderFix("<!--\n无\n-->") &&
+    !isPlaceholderFix("<!-- - 越权读取 -->") && !isPlaceholderFix("<!-- <details> -->") &&
+    !isPlaceholderFix("<details><summary>- 越权读取</summary></details>") &&
+    !isPlaceholderFix("<details>\n- 越权读取\n</details>") &&
+    !isPlaceholderFix("- 修复 <details> 标签解析");
+});
 t("insertUnderHeading：段前无空行（文件头紧贴）→ 追加不劈段", (() => {
   const md = "# P\n## Open Questions\n";
   const next = insertUnderHeading(md, "## Open Questions", "- r :: x");

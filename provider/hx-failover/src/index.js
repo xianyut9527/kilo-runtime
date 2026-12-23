@@ -382,7 +382,16 @@ function withSseGuard(baseFetch, enabled) {
       // url 落事件前脱敏（去掉 query，防密钥/令牌入 failover-events；兼容 Request/URL 入参）
       const rawUrl = typeof input === "string" ? input : (typeof input?.url === "string" ? input.url : undefined);
       const url = rawUrl && rawUrl.includes("?") ? rawUrl.slice(0, rawUrl.indexOf("?")) : rawUrl;
-      return new Response(sseGuardStream(res.body, { url }), {
+      // 事件归属当前请求模型（model-score 按 from/model 计入执行稳定性；缺归属会被当无模型事件）
+      let model;
+      try {
+        if (typeof init?.body === "string" && init.body) {
+          const parsed = JSON.parse(init.body);
+          if (typeof parsed?.model === "string" && parsed.model.trim()) model = parsed.model.trim();
+        }
+      } catch { /* 非 JSON 请求原样放行，不强求归属 */ }
+      const meta = model ? { url, from: model } : { url };
+      return new Response(sseGuardStream(res.body, meta), {
         status: res.status,
         statusText: res.statusText,
         headers,

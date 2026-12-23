@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=ab6afd94f7d89ebc7757904c63cbb2e8486c98983363f557ee3d871e02f1bf95
+// kilo-build: src-sha256=f4f8355790069bf68cb6ae8cce8697e5e8422694e5a04c7dadbe60da3ee6617a
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)
@@ -28722,7 +28722,16 @@ function withSseGuard(baseFetch, enabled) {
       }
       const rawUrl = typeof input2 === "string" ? input2 : typeof input2?.url === "string" ? input2.url : void 0;
       const url2 = rawUrl && rawUrl.includes("?") ? rawUrl.slice(0, rawUrl.indexOf("?")) : rawUrl;
-      return new Response(sseGuardStream(res.body, { url: url2 }), {
+      let model;
+      try {
+        if (typeof init?.body === "string" && init.body) {
+          const parsed = JSON.parse(init.body);
+          if (typeof parsed?.model === "string" && parsed.model.trim()) model = parsed.model.trim();
+        }
+      } catch {
+      }
+      const meta3 = model ? { url: url2, from: model } : { url: url2 };
+      return new Response(sseGuardStream(res.body, meta3), {
         status: res.status,
         statusText: res.statusText,
         headers
