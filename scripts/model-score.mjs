@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseJsonTolerant } from "./lib/probe-config.mjs";
 
 const TAG = "model-score";
 
@@ -28,6 +29,7 @@ const NON_FAILURE_EVENT_ACTIONS = new Set([
   "compaction_effort_near_miss",
   "compaction_effort_clamped",
   "single_lock",
+  "ask_deadline_abort",
 ]);
 // 每模型步耗时采样上限(环形覆盖,防病态大库把全量 elapsed 数组撑爆内存;无序覆盖≈分布近似采样)
 const MAX_SAMPLES = 20000;
@@ -187,6 +189,7 @@ function usage() {
     "  --sessions N   最多覆盖最近 N 个活跃会话(默认 800)",
     "  --current MODEL 当前执行模型(缺省读配置 agent[default_agent||code].model;用于 taskTypes picks.keepCurrent)",
     "  --json         输出单个 JSON 对象(供 agent 读取)",
+    "  --compact      输出紧凑路由摘要 JSON(供 agent 按需路由;不含大段口径说明/逐模型明细)",
     "  --help         显示本帮助",
   ].join("\n");
 }
@@ -891,6 +894,8 @@ export function parseFailoverLines(text, sinceMs, state = { badLines: 0 }) {
     // 属审查席链路,不是主执行链路——此前按 o.model 归因进执行稳定性,会把「审查席 404/503/网络错误」
     // 记成模型执行不稳(minimax-m4/kimi 实测被污染)。单独收集,绝不进执行 failEvents(2026-12-15 二轮审计)。
     if (o.kind === "hx-client") {
+      // 非失败遥测(如 ask_deadline_abort:审查席到点主动让位,非模型失败)不进审查席失败聚合
+      if (NON_FAILURE_EVENT_ACTIONS.has(String(o.action ?? ""))) continue;
       if (!Array.isArray(state.reviewSeat)) state.reviewSeat = [];
       // 记录数硬上限:超大轮转日志/高频审查调用不得把内存撑爆;超限只计数留痕
       if (state.reviewSeat.length >= MAX_TOTAL_ROWS) {
@@ -960,6 +965,8 @@ export function summarizeReviewSeats(records, opts = {}) {
   const tau = opts.tauDays ?? 7;
   const by = new Map();
   for (const r of Array.isArray(records) ? records : []) {
+    const a = String(r?.action ?? "");
+    if (NON_FAILURE_EVENT_ACTIONS.has(a)) continue; // 已知非失败遥测不计入审查席失败
     const raw = typeof r?.model === "string" && r.model.trim() ? r.model.trim() : "(unknown)";
     const key = raw.toLowerCase();
     let g = by.get(key);
@@ -971,7 +978,6 @@ export function summarizeReviewSeats(records, opts = {}) {
       g = { model: raw, baseModel: base, variant, askFail: 0, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, errors: Object.create(null), failWeight: 0, lastTs: null };
       by.set(key, g);
     }
-    const a = String(r?.action ?? "");
     if (a === "ask_fail") g.askFail += 1;
     else if (a === "body_shrink_retry") g.bodyShrinkRetry += 1;
     else if (a === "rate_limit_cooldown") g.rateLimitCooldown += 1;
@@ -1112,19 +1118,44 @@ export function currentModelConfigInfo(raw) {
 export function currentModelFromConfig(raw) {
   return currentModelConfigInfo(raw).model;
 }
+function hasProviderBaseURL(raw) {
+  const opts = raw?.provider?.openllamas?.options ?? raw?.provider?.hx?.options ?? {};
+  return typeof opts.baseURL === "string" && opts.baseURL.trim().length > 0;
+}
+// 配置候选与 lib/hx-client.ts 的 loadCfg 同口径：KILO_CONFIG_DIR → 默认 CLI 配置目录，
+// 各试 kilo.json / kilo.jsonc（容错 JSONC：注释/尾逗号/多 BOM）；跳过无可用 agent 模型或无
+// provider baseURL 的桩（Desktop runtime 只含权限/MCP、空 agent:{} 或半写配置），首个可用配置
+// 为准；全部不可用才回退 firstParsed 按缺失/不可读报状态。
 export function resolveCurrentModel(explicit) {
   if (explicit != null) {
     const model = normalizeCurrentModel(explicit);
     return { model, source: "explicit", status: model ? "ok" : "explicit-empty" };
   }
-  const cfgDir = process.env.KILO_CONFIG_DIR || path.join(os.homedir(), ".config", "kilo");
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(cfgDir, "kilo.json"), "utf8"));
-    const info = currentModelConfigInfo(raw);
-    return { model: info.model, source: "config", status: info.status };
-  } catch (e) {
-    return { model: null, source: "config", status: e?.code === "ENOENT" ? "config-missing" : "config-unreadable" };
+  const defaultDir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "kilo");
+  const primaryDir = process.env.KILO_CONFIG_DIR || defaultDir;
+  const dirs = path.resolve(primaryDir) === path.resolve(defaultDir) ? [primaryDir] : [primaryDir, defaultDir];
+  let firstParsed = null;
+  let readFailed = false;
+  for (const dir of dirs) {
+    for (const name of ["kilo.json", "kilo.jsonc"]) {
+      let raw;
+      try {
+        raw = parseJsonTolerant(fs.readFileSync(path.join(dir, name), "utf8"));
+      } catch (e) {
+        if (e?.code !== "ENOENT") readFailed = true;
+        continue;
+      }
+      if (!firstParsed) firstParsed = raw;
+      const info = currentModelConfigInfo(raw);
+      if (info.status === "ok" && hasProviderBaseURL(raw)) return { model: info.model, source: "config", status: info.status };
+    }
   }
+  if (firstParsed) {
+    const info = currentModelConfigInfo(firstParsed);
+    if (info.status === "ok") return { model: null, source: "config", status: "provider-missing" };
+    return { model: info.model, source: "config", status: info.status };
+  }
+  return { model: null, source: "config", status: readFailed ? "config-unreadable" : "config-missing" };
 }
 
 async function main() {
@@ -1137,6 +1168,7 @@ async function main() {
   let sessionsLimit = 800;
   let currentModelArg = null;
   let jsonOut = false;
+  let compactOut = false;
   const argv = process.argv.slice(2);
   let i = 0;
   while (i < argv.length) {
@@ -1155,6 +1187,7 @@ async function main() {
     else if (arg === "--sessions") sessionsLimit = Number(val());
     else if (arg === "--current") currentModelArg = val();
     else if (arg === "--json") jsonOut = true;
+    else if (arg === "--compact") compactOut = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(usage());
       return;
@@ -1425,7 +1458,9 @@ async function main() {
   const currentInfo = resolveCurrentModel(currentModelArg);
   const currentModelRef = currentInfo.model;
   const currentModel = canonicalModelKey(currentModelRef);
-  const datasetTruncated = sessionsCapped || rowsCapped || taskTypeFeatureCapped;
+  // failover 事件读失败/触顶同样属于数据截断：否则覆盖率已报 eventReadErrors/eventRowsCapped，
+  // truncated 仍为 false 且 picks 照常给「可择优/switchAllowed」（2026-12-23 查漏）。
+  const datasetTruncated = sessionsCapped || rowsCapped || taskTypeFeatureCapped || eventRowsCapped || eventReadErrors > 0;
   const taskTypes = summarizeTaskTypes({
     sessions: sessionMeta,
     sessionTypes,
@@ -1501,7 +1536,7 @@ async function main() {
     reviewSeats,
     reviewSeatsByBase,
     taskTypeNote:
-      "taskTypes 按确定性元数据分桶(仅聚合工具名/part 类型/mime 计数,不输出/不落盘正文;SQLite json_extract 仍需解析 JSON data 列): 代码实现=有 edit/write/apply_patch/multiedit 等写工具、patch 或 bash/shell 内写文件命令(命令位白名单判定,只读 grep/echo 文本/建目录等不误计;混合任务优先代码,不被截图/浏览器自检抢类); 视觉/UI=无代码编辑且含图片/浏览器工具; 方案/规划=显式 plan agent; 审查/复核=verify/纯审查; 调研/分析=只读检索; 其他=无信号或未知。含 dual_review 的实现任务按主工作归代码,但审查席仍走硬约束面板,不由任务类型 picks 选择。explore/只读 general 等支撑子会话按同任务继承父类型,显式 plan/verify 或强异类信号(编辑/图片/纯审查)独立归类; 父出窗孤儿/环路按自身归类并计入 coverage.taskTypeOrphans/Cycles,继承次数计入 taskTypeInherited; agent 缺失不猜测 plan,计入 taskTypeUnknownAgent。类型内只用该类型会话的 step/error/verdict 行计算速度/质量,composite=(0.35*速度分+0.4*质量分)/0.75; 类型内 stability=null(不可用),failover 事件无会话归属不重复摊入各类型,仅以全局模型 selectable 作为门槛(globalSelectable/globalStability 留痕)。类型内仍需步数≥min-steps 且有效票≥min-verdicts; 「审查/复核」与「其他」picks=null 仅审计不参与执行路由且不得回落岗位 picks; 窗口会话/行数/特征会话(上限 4000;超顶溢出会话不进入分桶,避免污染「其他」)截断时 picks=null 且 pickStatus=数据截断。picks.keepCurrent 使用同类型综合分对比当前模型(--current 或配置 agent[default_agent||code].model; default_agent 存在但缺 model 时不回退 code; 配置 model 与独立 variant 字段合并并保留 @variant,顶层 currentModel 仍输出 base 兼容且另给 currentModelRef/currentModelSource/currentModelStatus,状态含 ok/agent-missing/agent-model-missing/model-invalid/explicit-empty/config-missing/config-unreadable; 两侧按 base+variant 精确归一化,provider 前缀/大小写容忍,当前无 variant 且账本只有 @variant 键时不误认 current,保守标 ambiguous): currentEvidence=present/missing/insufficient/ambiguous/no-baseline, keepCurrentReason 记录 no-current-baseline/current-is-best/current-within-noise/switch-candidate/current-missing-in-type/current-insufficient-evidence/current-ambiguous; 无当前基准时 pickStatus=无当前基准、keepCurrent=null、switchAllowed=false、trialSuggested=false; 当前无同口径数据或维度不足时保守 keepCurrent=true 并给 trialSuggested=true(仅人工/任务边界试用信号,不自动切), 多个账本键身份碰撞时标记 currentAmbiguous 不任意选; picks.switchAllowed 仅在 keepCurrent=false 时为 true,仅其他候选高于当前 >5 才 keepCurrent=false。类型内输出 badTsRows 留痕。是否切换还需任务边界且 prompt 缓存损失可接受,同一会话中途不切。任务类型切片样本更稀疏、多重比较未校正,仅作只读建议(首周期 advisory-only),不自动改配置或脚本/审查执行路径。",
+      "taskTypes 按确定性元数据分桶(仅聚合工具名/part 类型/mime 计数,不输出/不落盘正文;SQLite json_extract 仍需解析 JSON data 列): 代码实现=有 edit/write/apply_patch/multiedit 等写工具、patch 或 bash/shell 内写文件命令(命令位白名单判定,只读 grep/echo 文本/建目录等不误计;混合任务优先代码,不被截图/浏览器自检抢类); 视觉/UI=无代码编辑且含图片/浏览器工具; 方案/规划=显式 plan agent; 审查/复核=verify/纯审查; 调研/分析=只读检索; 其他=无信号或未知。含 dual_review 的实现任务按主工作归代码,但审查席仍走硬约束面板,不由任务类型 picks 选择。explore/只读 general 等支撑子会话按同任务继承父类型,显式 plan/verify 或强异类信号(编辑/图片/纯审查)独立归类; 父出窗孤儿/环路按自身归类并计入 coverage.taskTypeOrphans/Cycles,继承次数计入 taskTypeInherited; agent 缺失不猜测 plan,计入 taskTypeUnknownAgent。类型内只用该类型会话的 step/error/verdict 行计算速度/质量,composite=(0.35*速度分+0.4*质量分)/0.75; 类型内 stability=null(不可用),failover 事件无会话归属不重复摊入各类型,仅以全局模型 selectable 作为门槛(globalSelectable/globalStability 留痕)。类型内仍需步数≥min-steps 且有效票≥min-verdicts; 「审查/复核」与「其他」picks=null 仅审计不参与执行路由且不得回落岗位 picks; 窗口会话/行数/特征会话(上限 4000;超顶溢出会话不进入分桶,避免污染「其他」)截断时 picks=null 且 pickStatus=数据截断。picks.keepCurrent 使用同类型综合分对比当前模型(--current 或配置 agent[default_agent||code].model; default_agent 存在但缺 model 时不回退 code; 配置 model 与独立 variant 字段合并并保留 @variant,顶层 currentModel 仍输出 base 兼容且另给 currentModelRef/currentModelSource/currentModelStatus,状态含 ok/agent-missing/agent-model-missing/model-invalid/provider-missing/explicit-empty/config-missing/config-unreadable; 两侧按 base+variant 精确归一化,provider 前缀/大小写容忍,当前无 variant 且账本只有 @variant 键时不误认 current,保守标 ambiguous): currentEvidence=present/missing/insufficient/ambiguous/no-baseline, keepCurrentReason 记录 no-current-baseline/current-is-best/current-within-noise/switch-candidate/current-missing-in-type/current-insufficient-evidence/current-ambiguous; 无当前基准时 pickStatus=无当前基准、keepCurrent=null、switchAllowed=false、trialSuggested=false; 当前无同口径数据或维度不足时保守 keepCurrent=true 并给 trialSuggested=true(仅人工/任务边界试用信号,不自动切), 多个账本键身份碰撞时标记 currentAmbiguous 不任意选; picks.switchAllowed 仅在 keepCurrent=false 时为 true,仅其他候选高于当前 >5 才 keepCurrent=false。类型内输出 badTsRows 留痕。是否切换还需任务边界且 prompt 缓存损失可接受,同一会话中途不切。任务类型切片样本更稀疏、多重比较未校正,仅作只读建议(首周期 advisory-only),不自动改配置或脚本/审查执行路径。",
     routeOrder:
       "硬约束/可用性 → 当前模型护栏 → taskTypes[任务类型].picks.best(仅可执行类型且 pickStatus=可择优且 keepCurrent=false、switchAllowed=true;无当前基准/数据截断终止) → 岗位 picks → 配置冷启动默认。任务类型为审查/复核、其他、数据截断或 picks=null 时终止动态路由(不回落岗位 picks),审查/复核沿用既有异源/作者自审硬约束与专席路由；任何建议不自动写 kilo.json 或改执行路径。",
     hardConstraints:
@@ -1509,6 +1544,47 @@ async function main() {
     note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2);stability.routeWeight(hard+cooldown,通道路由/冷却类)与 stability.modelWeight(askfail/integrity/retry/cancelled)按归因分列且 routeWeight+modelWeight=failWeight,默认稳定分仍取 failWeight+apiErrorWeight(分列仅供复核,不改择优)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;速度分以窗口内「步数达标且有 EWMA」的最快模型为 100 基线(该基线可能是质量缺失模型),故速度分随窗口成分漂移、跨窗口不可直接比较,输出 speedBaseline 与每模型 speed.baselineMs/baselineModel 供复核(speedBaseline 另含 eligibleModels/medianEwmaMs 作基线敏感性参考,不改变默认线性速度分);每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;effectiveBreakdown/degradedBreakdown 分列有效票与降级票的通过/有条件/不通过计数(满足 total=effective+degraded 且 effective=effectiveBreakdown 之和),rateEwma={weightSum,weightedValueSum} 使 rate=weightedValueSum/weightSum 可复核;quality.independent={effective,breakdown,rate,rateEwma} 只统计非降级且非作者自审的独立票,scores.qualityIndependent 同门槛但不入 composite/择优(默认口径不变),供跨模型比较复核;无裁决节的链路故障判定用结构锚点(`dual_review:` 行首注记中的两路/单路失败、无法裁决、席位失败、断路器跳过,或插件独有的 `X失败（已试 N 个模型）` 标记)归 unable(审查基础设施故障)而非 unparsed(格式漂移)——正文引用「边界失败/正向失败」等词不会误判;同源/降级复核与作者自审同样只认行首标注行(`> 降级复核：`/`> 同源复核：`、`> 会话执行模型同模（作者自审）`),正文提及不触发;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败,eventRowsCapped/reviewSeatDropped 表示事件行/审查席记录达到 200000 上限后的截断与丢弃计数;kind=hx-client 的 moa/dual_review 直连遥测(只有 model 无 from)不计入执行稳定性,单独汇总为 reviewSeats(按模型×动作×错误枚举,@variant 后缀单列,inLedger=false 表示该名字不在执行账本里,多为测试夹具污染)、reviewSeatsByBase(把同一 baseModel 的 variant 行合并聚合,避免同模型失败被拆散显得更健康);失败事件缺 from/model 时计入 coverage.eventsWithoutModel,不塞进 unknown 假模型,eventsWithoutModelByAction 按动作拆分该计数(诊断无归属失败来源);from 为空串时回退 o.model;coverage.eventsWithoutLedger 列出「出现在 failover 事件但账本零步数」的模型名(测试夹具/历史残留,不参与评分,列出以便发现污染);reviewSeats 与 failover 事件同样按相邻轮转文件重叠窗去重,coverage.reviewSeatDuplicates 记录其重复行数;failoverTakeovers 按 from→to 汇总带 to 的接管事件(如 channel_fallback;仅观测,失败仍按 from 归因),接管后的执行步已计入 to 账本;coverage.eventsWithoutLedger 对账本做 exact/base(@variant) 双命中匹配。新增字段均为 additive+nullable,schemaVersion 保持 1,严格消费者应忽略未知键并容忍 null。",
   };
 
+  if (compactOut) {
+    const compactTaskTypes = {};
+    for (const type of TASK_TYPES) {
+      const t = taskTypes[type] ?? {};
+      const tp = t.picks;
+      compactTaskTypes[type] = {
+        pickStatus: t.pickStatus ?? null,
+        sessions: t.sessions ?? 0,
+        steps: t.steps ?? 0,
+        best: tp?.best ?? null,
+        spreadVsCurrent: tp?.spreadVsCurrent ?? null,
+        noise: tp?.noise ?? null,
+        currentEvidence: tp?.currentEvidence ?? null,
+        keepCurrent: tp?.keepCurrent ?? null,
+        keepCurrentReason: tp?.keepCurrentReason ?? null,
+        switchAllowed: tp?.switchAllowed ?? false,
+        trialSuggested: tp?.trialSuggested ?? false,
+      };
+    }
+    const compactPicks = {};
+    for (const [role, p] of Object.entries(picks ?? {})) {
+      compactPicks[role] = {
+        best: p.best,
+        runnerUp: p.runnerUp ?? null,
+        spread: p.spread ?? null,
+        noise: p.noise === true,
+      };
+    }
+    const compact = {
+      schemaVersion: 1,
+      windowDays: days,
+      currentModel,
+      currentModelRef,
+      currentModelStatus: currentInfo.status,
+      truncated: datasetTruncated,
+      picks: compactPicks,
+      taskTypes: compactTaskTypes,
+    };
+    console.log(JSON.stringify(compact));
+    return;
+  }
   if (jsonOut) {
     console.log(JSON.stringify(result, null, 2));
     return;

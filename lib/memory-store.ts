@@ -326,7 +326,8 @@ export function density(entry, now, projectKey) {
 
 // ── A7 usage 回流（get/cite 计分 + search 弱反馈）───────────
 // get/cite：按 (id, UTC 日) 批内去重——同条同日多次读只计 1 分（防单会话循环刷分）；
-// lastUsed 取组内首个事件 ts（事件时间，非编译时间）；ws 累加项目亲和。
+// lastUsed 取组内首个事件 ts 且不回退（Math.max：旧事件晚到不得覆盖 pending reinforce 的
+// 幂等锚 lastUsed，否则重放会双计）；ws 累加项目亲和。
 // search：只计 searchHits/aff，不动 hits/lastUsed（防热条目自证循环）；按 (id, ws, UTC 日)
 // 持久去重（entry.searchLast），重放幂等——day 已固化，即使 cursor 失效也不双计。
 // 返回 {applied, consumed, deduped}（search 计入 applied/deduped）。
@@ -362,7 +363,7 @@ export function applyUsage(entries, usageEvents, now) {
   }
   for (const g of groups.values()) {
     g.entry.hits = (g.entry.hits ?? 0) + 1;
-    g.entry.lastUsed = g.firstTs;
+    g.entry.lastUsed = Math.max(g.entry.lastUsed ?? 0, g.firstTs);
     bumpAffinity(g.entry, g.ws);
   }
   const applied = groups.size + searchApplied;
@@ -575,9 +576,23 @@ export function parsePendingOps(text) {
 
 // pending 消费：add 走与 mem_add 完全同一管线（同 lint/去重/投毒语义），reinforce 幂等重放，
 // flag 走 flagEntry；失败（rejected/flag 拒绝/未知 id）按 dropped/原地计数返回，不抛错。
+// reinforce op 按 ts 升序施加（乱序入队时 lastUsed>=ts 幂等锚会误丢较新的 op）；非 reinforce op
+// 保持原相对位置，只重排 reinforce 槽位。
 export function applyPendingOps(entries, ops, now) {
   const counts = { added: 0, reinforced: 0, skipped: 0, deduped: 0, rejected: 0, flagged: 0, dropped: 0 };
-  for (const op of ops) {
+  const ordered = ops.slice();
+  const rIdx = [];
+  const rOps = [];
+  for (let i = 0; i < ordered.length; i++) {
+    if (ordered[i]?.op === "reinforce") { rIdx.push(i); rOps.push(ordered[i]); }
+  }
+  rOps.sort((a, b) => {
+    const ta = Number.isFinite(a?.ts) ? a.ts : Number.MAX_SAFE_INTEGER;
+    const tb = Number.isFinite(b?.ts) ? b.ts : Number.MAX_SAFE_INTEGER;
+    return ta - tb;
+  });
+  for (let k = 0; k < rIdx.length; k++) ordered[rIdx[k]] = rOps[k];
+  for (const op of ordered) {
     if (op.op === "add") {
       const r = addWithPipeline(entries, op, now);
       const key = r.action === "skip" ? "skipped" : r.action;
@@ -1001,9 +1016,139 @@ function readIfExists(file) {
   try { return fs.readFileSync(file, "utf8"); } catch { return ""; }
 }
 
+// ── 队列文件原子认领（防「整文件截空」吞掉并发追加、防截空失败重复施加）────────
+// 认领模型：消费方先把 live 队列文件 rename 成唯一 claim 文件再读取。rename 之后并发写者
+// 只能新建/追加新的 live 文件，清理 claim 时不会误删并发内容；rename 失败（如文件被占用
+// EBUSY/EPERM）→ 本轮不消费该 live 文件，零副作用（不重复 hits、不重复 consumed 审计）。
+// 上轮崩溃遗留的 claim（stale）由 listQueueClaims 找回并消费，不丢内容。
+// claim 文件名 `...claim-<13位ms时间戳>-<pid>-<rand>`；旧命名可能无 pid（如 `.claim-0000000000000-stale`）。
+// 属主 pid 存活（kill(pid,0) 成功或 EPERM）且未超宽限期的 claim 不得重放——两进程并发 ingestSources
+// 时后来者会把前者在途 claim 再消费一遍（行与 consumed 审计翻倍）；pid 明确死亡（ESRCH）立即视为
+// stale；无 pid/解析失败/超宽限期按时间戳（缺失时用 mtime）与宽限期保守判定，超窗重放避免崩溃锁死。
+const CLAIM_STALE_MS = 90_000;
+function claimPidDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (e) { return e?.code === "ESRCH"; }
+}
+function isStaleClaim(claim, now) {
+  const base = path.basename(claim);
+  const tag = ".claim-";
+  const idx = base.lastIndexOf(tag);
+  const parts = idx >= 0 ? base.slice(idx + tag.length).split("-") : [];
+  const ts = parts.length && /^\d+$/.test(parts[0]) ? Number(parts[0]) : NaN;
+  const pid = parts.length > 1 && /^\d+$/.test(parts[1]) ? Number(parts[1]) : NaN;
+  if (claimPidDead(pid)) return true;
+  let createdAt = ts;
+  if (!Number.isFinite(createdAt)) {
+    try { createdAt = fs.statSync(claim).mtimeMs; } catch { return false; }
+  }
+  return now - createdAt > CLAIM_STALE_MS;
+}
+export function listQueueClaims(liveFile) {
+  const dir = path.dirname(liveFile);
+  const prefix = path.basename(liveFile) + ".claim-";
+  const now = Date.now();
+  try {
+    return fs.readdirSync(dir)
+      .filter((n) => n.startsWith(prefix))
+      .sort()
+      .map((n) => path.join(dir, n))
+      .filter((claim) => isStaleClaim(claim, now));
+  } catch { return []; }
+}
+
+export function claimQueueFile(liveFile) {
+  const claim = `${liveFile}.claim-${String(Date.now()).padStart(13, "0")}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  try { fs.renameSync(liveFile, claim); return claim; }
+  catch { return null; } // ENOENT（无待消费）/ EBUSY、EPERM（被占用）→ 本轮跳过
+}
+
+// claim 增量排空：旧句柄在认领/恢复后仍可向 claim 追加。循环把自 pos 起的字节交给 sink，
+// 连续两轮 stat 不再增长且删除前最后核对 size===pos 才算稳定；短读（readSync 少于请求量）
+// 不推进游标并判未稳定，保留 claim 下轮重放（add/reinforce 有幂等锚，不丢字节）。
+// 已接受残余：末次核对与 rm 之间的亚毫秒窗口仍可能与旧句柄写入竞争（POSIX unlink 语义固有）。
+function drainClaimBytes(claim, startFrom, sink) {
+  let pos = Number.isFinite(startFrom) ? startFrom : 0;
+  let stable = 0;
+  for (let i = 0; i < 16 && stable < 2; i++) {
+    const size = fs.statSync(claim).size;
+    if (size <= pos) { stable++; continue; }
+    const fd = fs.openSync(claim, "r");
+    try {
+      const buf = Buffer.alloc(size - pos);
+      let got = 0;
+      while (got < buf.length) {
+        const n = fs.readSync(fd, buf, got, buf.length - got, pos + got);
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got > 0) sink(buf.subarray(0, got));
+      if (got < buf.length) return { ok: false, pos };
+      pos += got;
+    } finally { fs.closeSync(fd); }
+    stable = 0;
+  }
+  if (stable < 2) return { ok: false, pos };
+  try { if (fs.statSync(claim).size !== pos) return { ok: false, pos }; } catch { return { ok: false, pos }; }
+  return { ok: true, pos };
+}
+
+// 追加 chunk 前若 live 末字节不是换行（并发写者留下半行/手工编辑），先补一个换行，
+// 避免新行与残尾粘连成一条损坏记录。settle 尾字节追赶与 restore 恢复共用同一口径。
+function appendLiveChunkNormalized(liveFile, chunk, state) {
+  let prefix = "";
+  if (!state.started) {
+    state.started = true;
+    try {
+      const st = fs.statSync(liveFile);
+      if (st.size > 0) {
+        const fd = fs.openSync(liveFile, "r");
+        try {
+          const b = Buffer.alloc(1);
+          fs.readSync(fd, b, 0, 1, st.size - 1);
+          const last = b.toString("utf8");
+          if (last !== "\n" && last !== "\r") prefix = "\n";
+        } finally { fs.closeSync(fd); }
+      }
+    } catch { /* live 不存在：直接追加创建 */ }
+  }
+  const data = prefix ? Buffer.concat([Buffer.from(prefix, "utf8"), chunk]) : chunk;
+  fs.appendFileSync(liveFile, data);
+}
+
+// 落盘成功后清理 claim：消费期间仍持旧句柄的写者可能向 claim 追加了尾字节，把增量原样回补
+// 到 live 再删 claim；live 不存在（无并发新写者）时补建空文件，保持「消费后截空且文件存在」契约。
+export function settleQueueClaim(claim, liveFile, consumedBytes) {
+  let tailOk = true;
+  try {
+    const tailState = { started: false };
+    tailOk = drainClaimBytes(claim, consumedBytes, (chunk) => appendLiveChunkNormalized(liveFile, chunk, tailState)).ok;
+  } catch { tailOk = false; }
+  if (tailOk) {
+    try { fs.rmSync(claim, { force: true }); } catch { /* 删除失败：下轮 stale claim 重放（add/reinforce 有去重锚） */ }
+  }
+  // 补建空 live 只能 appendFileSync（O_APPEND|O_CREAT，不截断）。existsSync 后再
+  // writeFileSync(liveFile, "") 存在 TOCTOU：并发写者若在两次调用之间创建并写入 live，
+  // 空串写会把其内容截空（2026-12-23 查漏）。
+  try { fs.appendFileSync(liveFile, ""); }
+  catch { /* live 路径异常（父目录不可写等）：保持原状 */ }
+}
+
+// 施加/落盘失败时把 claim 内容恢复回 live：只追加（appendFileSync），不做「读 live → 覆盖写」
+// 的非原子读改写——恢复期间并发写者新追加的内容绝不会被旧快照覆盖；恢复写失败则保留 claim
+// 交下轮 stale 恢复（两种情况都不丢内容；崩溃双份由 add 去重/reinforce 幂等锚兜底）。
+export function restoreQueueClaim(claim, liveFile) {
+  try {
+    const sinkState = { started: false };
+    if (drainClaimBytes(claim, 0, (chunk) => appendLiveChunkNormalized(liveFile, chunk, sinkState)).ok) fs.rmSync(claim, { force: true });
+  } catch { /* 恢复失败：保留 claim，下轮恢复 */ }
+}
+
 // 常规摄入：inbox（agent 兜底写通道）+ legacy notes 围栏外区（skipLegacy 控制）。
 // v3 走 addWithPipeline 同一管线（lint/脱敏/去重/投毒语义与 mem_add 完全一致）；
-// 成功消费的 inbox 原始行追加 consumed（带时间戳头）后把 inbox 截空——「截空即确认」。
+// inbox 先原子认领再消费（claim 认领模型：并发追加不被截空吞掉、截空失败不重复施加），
+// 成功消费的 inbox 原始行追加 consumed（带时间戳头）后清理 claim。
 // store 仅在有实际写入动作时落盘（纯 skip/rejected 不写）。
 export function ingestSources({ notesFile, inboxFile, storePath, consumedFile, skipLegacy }, now) {
   const counts = { added: 0, reinforced: 0, skipped: 0, rejected: 0, quarantined: 0, consumed: 0 };
@@ -1023,14 +1168,29 @@ export function ingestSources({ notesFile, inboxFile, storePath, consumedFile, s
     if (counts.added || counts.reinforced || counts.quarantined) saveStoreAtomic(storePath, entries);
   };
 
-  // ① inbox：解析产出条数与消费行数分开记；half-baked 行不无限重试（consumed 头有时间戳可对账）
-  // 落库成功后再截空 inbox 并写 consumed：写盘失败/崩溃时保留原文，下轮管线 hash 去重幂等重放。
-  const inboxRaw = readIfExists(inboxFile);
-  if (inboxRaw.trim()) {
+  // ① inbox：先原子认领（上轮崩溃遗留的 claim 一并认领）再消费——认领后并发写者只能写新的
+  // live 文件，清理 claim 不会吞掉并发追加；施加失败恢复原文（不丢不重放），成功后清理 claim
+  // 并写 consumed 审计。认领失败（文件被占用）→ 本轮零副作用（不重复 hits、不重复审计）。
+  const inboxClaims = listQueueClaims(inboxFile);
+  const freshInboxClaim = claimQueueFile(inboxFile);
+  if (freshInboxClaim) inboxClaims.push(freshInboxClaim);
+  for (const claim of inboxClaims) {
+    let buf;
+    try { buf = fs.readFileSync(claim); } catch { continue; }
+    const inboxRaw = buf.toString("utf8");
+    if (!inboxRaw.trim()) {
+      settleQueueClaim(claim, inboxFile, buf.length);
+      continue;
+    }
     const lessons = parseLessonLines(inboxRaw);
     const consumedLines = inboxRaw.split(/\r?\n/).filter((l) => l.trim().startsWith("- "));
-    applyLessons(lessons, "inbox");
-    counts.consumed = consumedLines.length;
+    try {
+      applyLessons(lessons, "inbox");
+    } catch (e) {
+      restoreQueueClaim(claim, inboxFile);
+      throw e;
+    }
+    counts.consumed += consumedLines.length;
     if (consumedLines.length) {
       try {
         fs.mkdirSync(path.dirname(consumedFile), { recursive: true });
@@ -1041,7 +1201,7 @@ export function ingestSources({ notesFile, inboxFile, storePath, consumedFile, s
         );
       } catch { /* consumed 审计失败不阻断消费主流程 */ }
     }
-    try { fs.writeFileSync(inboxFile, "", "utf8"); } catch { /* 截空失败下轮幂等重放 */ }
+    settleQueueClaim(claim, inboxFile, buf.length);
   }
 
   // ② legacy notes：只吃围栏外区——notesFile 编译后就是产物本体，围栏保证编译区零再摄入

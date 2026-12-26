@@ -5,22 +5,26 @@
   "$schema": "https://app.kilo.ai/config.json",
 
   "model": "openllamas/deepseek-v4.1-flash-1214",
-  "small_model": "openllamas/glm-5.3-flash",
+  "small_model": "openllamas/minimax-m3.1-flash",
   "memory_model": "openllamas/minimax-m3.1-flash",
-  "subagent_model": "openllamas/deepseek-v4.1-flash-1214",
-  "subagent_depth": 2,
+  // 2026-12-24 MoA：子代理改用实测更快的 1017（主执行/审查链不变）
+  "subagent_model": "openllamas/deepseek-v4.1-flash-1017",
+  "subagent_depth": 1,
   "default_agent": "code",
 
   "enabled_providers": ["openllamas"],
 
-  "snapshot": true,
-  "autoupdate": true,
+  // 关闭快照写放大（减少 event/summary_diffs 膨胀；QG 用 git diff 不受影响；代价是 UI 快照回滚按钮不可用）
+  "snapshot": false,
+  // 2026-12-24 MoA：关闭后台自动更新，防运行中替换二进制/插件导致版本错位与重启抖动
+  "autoupdate": false,
   "share": "disabled",
   "privacy_mode": true,
-  "web_search": true,
+  // 与 tools.websearch=false / permission.websearch=deny 对齐（宿主该键只建工具可用性 filter，true 会被 deny 遮蔽成死配置）
+  "web_search": false,
   "reasoning_display": "headline",
-  "formatter": true,
-  "lsp": true,
+  "formatter": false,
+  "lsp": false,
   "remote_control": false,
 
   // 会话注入文件。路径占位符由 installer 替换为绝对路径（Kilo 不展开 ~）；
@@ -29,11 +33,34 @@
     "__KILO_CONFIG__/INSTRUCTIONS.md",
     "__KILO_CONFIG__/GLOBAL-NOTES.md",
   ],
+  // skills.paths 只管附加扫描目录（置 [] 不会阻止默认 ~/.agents/skills 被扫）；真正阻止 <available_skills>
+  // 注入系统提示的是下方 permission.skill deny + tools.skill=false。需要时模型直接 read ~/.agents/skills/<name>/SKILL.md
   "skills": {
-    "paths": ["__KILO_HOME__/.agents/skills"],
+    "paths": [],
+  },
+  // 关闭 15 个低频/编排类工具 schema，降低首包工具定义 token 与误选率；需要某工具时删除对应 false 键即可恢复
+  "tools": {
+    "agent_manager": false,
+    "agent_manager_models": false,
+    "cron_create": false,
+    "cron_delete": false,
+    "cron_list": false,
+    "schedule_wakeup": false,
+    "cancel_wakeup": false,
+    "board_post": false,
+    "board_read": false,
+    "goal": false,
+    "goal_report": false,
+    "chart": false,
+    "open_plan": false,
+    "skill": false,
+    "websearch": false,
   },
 
-  // 被 agent/failover/moa/dual_review 引用的模型合计 ≤7（2026-12-22 glm-5.3-flash 进 small_model/orchestrator/failover 链后由 ≤6 扩为 ≤7）。
+  // 被 agent/failover/moa/dual_review 引用的模型合计 ≤7：deepseek-v4.1-flash-1214、
+  // deepseek-v4.1-flash-1017、minimax-m3.1-flash、minimax-m4、glm-5.4、kimi-k3.1-pro、
+  // qwen3.8-flash 恰 7 个；glm-5.3-flash 已退出 small_model/orchestrator/failover 链，
+  // 仅留手动注册池。
   "agent": {
     "code": {
       "model": "openllamas/deepseek-v4.1-flash-1214",
@@ -57,8 +84,8 @@
       "variant": "low",
     },
     "orchestrator": {
-      "model": "openllamas/glm-5.3-flash",
-      "variant": "high",
+      "model": "openllamas/minimax-m3.1-flash",
+      "variant": "medium",
     },
     "verify": {
       // 复核模型应与主执行异源。
@@ -75,6 +102,7 @@
         "mem_flag": "deny",
         "todowrite": "deny",
         "bash": {
+          "*": "ask",
           "node -e*": "deny",
           "node --eval*": "deny",
           "node -p*": "deny",
@@ -181,12 +209,14 @@
     "preserve_recent_tokens": 24000,
     "reserved": 32000,
     // 压缩触发阈值（上下文窗口百分比）。
-    "threshold_percent": 85,
+    // context=200000、output/reserved=32000 → 可用输入硬顶 168000；85%（170K）触发晚于硬顶会
+    // 导致 Compaction exhausted（实测溢出在 168K–171K），65%（130K）提前触发留出余量。
+    "threshold_percent": 65,
   },
 
   "tool_output": {
-    "max_lines": 800,
-    "max_bytes": 8192,
+    "max_lines": 1200,
+    "max_bytes": 16384,
   },
 
   "watcher": {
@@ -322,6 +352,10 @@
     "edit": {
       "*": "ask",
       "src/**": "allow",
+      "plugin/**": "allow",
+      "scripts/**": "allow",
+      "lib/**": "allow",
+      "provider/**": "allow",
       "package-lock.json": "deny",
       "**/package-lock.json": "deny",
       "npm-shrinkwrap.json": "deny",
@@ -337,7 +371,7 @@
     },
     "external_directory": "ask",
     "webfetch": "allow",
-    "websearch": "allow",
+    "websearch": "deny",
     "moa": "ask",
     "dual_review": "allow",
     "kilo_memory_save": "allow",
@@ -348,7 +382,7 @@
     "mem_cite": "allow",
     "mem_flag": "allow",
     "lsp": "allow",
-    "skill": "allow",
+    "skill": { "*": "deny" },
     "semantic_search": "allow",
     "playwright_*": "ask",
     "todowrite": "allow",
@@ -382,7 +416,7 @@
     },
   },
 
-  "shared_agent_board": true,
+  "shared_agent_board": false,
 
   "experimental": {
     "task_model_selection": true,
@@ -398,7 +432,7 @@
       "options": {
         "baseURL": "https://openllamas.com/v1",
         // 仅限 moa/dual_review；主链路超时由 chunkTimeout 控制。
-        "timeout": 480000,
+        "timeout": 300000,
         // 流式空闲看门狗，也用作 moa/dual_review 的首字节/空闲超时。
         "chunkTimeout": 180000,
         // 为缺失 reasoning_content 的 assistant 历史补空串，防上游 400。
@@ -410,15 +444,16 @@
         // SSE 守卫（缺省开）：200 流内 error 帧显式失败交会话级重试；false 关闭。
         "sseGuard": true,
         // models 是当前模型之后的备用后缀；运行时会把当前模型置于链首再去重。
-        // 末位固定实测快且视觉可用的模型（qwen3.8-flash）；glm-5.3-flash 实测偏慢，
-        // 仅按 2026-12-22 路由定稿保留在 small_model/orchestrator 与链第 2 跳。
+        // 链序：deepseek-v4.1-flash-1214 稳定主力（近 14d p50 9.5s / cacheHit 88.6%）→
+        // deepseek-v4.1-flash-1017 实测最快（用户实测速度首位、VISION-OK）→
+        // minimax-m3.1-flash 收尾；链内全部已注册且视觉可用。
+        // glm-5.3-flash（实测慢）与 qwen3.8-flash 退出自动降级链，避免拖慢主链。
         "failover": {
           "chain": {
             "models": [
               "deepseek-v4.1-flash-1214",
-              "glm-5.3-flash",
+              "deepseek-v4.1-flash-1017",
               "minimax-m3.1-flash",
-              "qwen3.8-flash",
             ],
           },
         },
@@ -428,11 +463,13 @@
           "references": ["minimax-m4", "glm-5.4"],
           // 参考席兜底只在参考席取自配置时生效（调用方显式传 references/单模型钉扎视为精确指定，
           // 不套 fallback）；缺省等价空列表=旧行为。fallback 回答该席原本的视角提示词。
-          "reference_fallbacks": ["qwen3.8-flash"],
+          // 2026-12-24 MoA：追加第二后备 m3.1-flash 消除 qwen 单点；m3.1 非 moa 参考/聚合首选，
+          // 不触发 audit-config R9h 撞席约束；其余 dual fallback 维持单候选是因 R9h 禁兼任其他主席。
+          "reference_fallbacks": ["qwen3.8-flash", "minimax-m3.1-flash"],
           "aggregator": "kimi-k3.1-pro",
-          "aggregator_fallbacks": ["qwen3.8-flash"],
-          "aggregator_reserve_ms": 180000,
-          "reference_effort": "high",
+          "aggregator_fallbacks": ["qwen3.8-flash", "minimax-m3.1-flash"],
+          "aggregator_reserve_ms": 240000,
+          "reference_effort": "medium",
           "aggregator_effort": "high",
           "diversify": true,
           "perspectives": [
@@ -441,29 +478,48 @@
           ],
         },
         // 正/反并行审查，聚合席终审；boundary 为可选第三视角（空串关闭）。
-        // 反席首选为纯文本、带图时恒被跳过：视觉 fallback 为 qwen3.8-flash（与边界席同模，
-        // 输出标「同源复核」；核心正/反恢复 minimax vs qwen 异源）。所有 fallback 不含主执行 deepseek。
+        // 反席首选为纯文本、带图时恒被跳过：视觉 fallback 首选 qwen3.8-flash（与边界席同模，
+        // 输出标「同源复核」；第二后备 m3.1-flash 亦具视觉；核心正/反保持 minimax vs glm 异源）。
+        // 所有 fallback 不含主执行 deepseek；正/边界/裁决 fallback 受 R9h 限制仅可用非主席候选 m3.1。
         "dual_review": {
           "positive": "minimax-m4",
           "positive_fallbacks": ["minimax-m3.1-flash"],
           "negative": "glm-5.4",
-          "negative_fallbacks": ["qwen3.8-flash"],
+          "negative_fallbacks": ["qwen3.8-flash", "minimax-m3.1-flash"],
           "aggregator": "kimi-k3.1-pro",
           "aggregator_fallbacks": ["minimax-m3.1-flash"],
-          "aggregator_reserve_ms": 180000,
-          "positive_effort": "high",
-          "negative_effort": "high",
+          "aggregator_reserve_ms": 240000,
+          "positive_effort": "medium",
+          "negative_effort": "medium",
           "aggregator_effort": "high",
           "boundary": "qwen3.8-flash",
           "boundary_fallbacks": ["minimax-m3.1-flash"],
-          "boundary_effort": "high",
-          "boundary_timeout_ms": 120000,
+          "boundary_effort": "medium",
+          "boundary_timeout_ms": 150000,
         },
       },
       // variants 必须显式声明，否则选择器没有思考强度选项；
       // key=reasoningEffort 会映射为请求体 reasoning_effort。
       "models": {
         "deepseek-v4.1-flash-1214": {
+          "reasoning": true,
+          "variants": {
+            "low": { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high": { "reasoningEffort": "high" },
+            "max": { "reasoningEffort": "max" },
+          },
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"],
+          },
+          "limit": {
+            "context": 200000,
+            "output": 32000,
+          },
+        },
+        "deepseek-v4.1-flash-1017": {
           "reasoning": true,
           "variants": {
             "low": { "reasoningEffort": "low" },
@@ -504,23 +560,6 @@
           "variants": {
             "low": { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },
-            "high": { "reasoningEffort": "high" },
-            "max": { "reasoningEffort": "max" },
-          },
-          "attachment": true,
-          "modalities": {
-            "input": ["text", "image"],
-            "output": ["text"],
-          },
-          "limit": {
-            "context": 200000,
-            "output": 32000,
-          },
-        },
-        "kimi-k3": {
-          "reasoning": true,
-          "variants": {
-            "low": { "reasoningEffort": "low" },
             "high": { "reasoningEffort": "high" },
             "max": { "reasoningEffort": "max" },
           },

@@ -58,6 +58,10 @@ for (const name of [".env", ".env.local", ".env.production", ".env.production.lo
   t(`read ${name} 拦截`, await blocked("read", { filePath: `proj/${name}` }));
 }
 t("bash cat .env 拦截", await blocked("bash", { command: "cat /tmp/proj/.env" }));
+// 2026-12-23 查漏：--flag=value 形态整 token 被路径样子过滤丢弃，裸 .env 值需按 = 拆分后再判
+t("bash --env-file=.env 拦截（flag=value 拆分）", await blocked("bash", { command: "node --env-file=.env server.js" }));
+t("bash --env-file=.env.example 放行", !(await blocked("bash", { command: "node --env-file=.env.example server.js" })));
+t("bash --env-file=proj/.env.production 拦截", await blocked("bash", { command: "node --env-file=proj/.env.production server.js" }));
 t("bash cp .env.production 拦截", await blocked("bash", { command: "cp proj/.env.production /tmp/x" }));
 t("Windows 反斜杠路径 .env.local 拦截", await blocked("read", { filePath: "D:\\work\\proj\\.env.local" }));
 t("Windows 反斜杠路径 .env.example 放行", !(await blocked("read", { filePath: "D:\\work\\proj\\.env.example" })));
@@ -353,6 +357,49 @@ t("task mapping 词云 拒绝（ping 已移除豁免）", await blocked("task", 
 t("task short 但耗时 拒绝（short 已移除豁免）", await blocked("task", { description: "short in words but 30min of work", prompt: "x" }));
 // 非 task 工具不受本规则波及（防误伤面扩大）
 t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { command: "npm test" })));
+
+// ── 一键禁用开关：KILO_PERMISSION_GUARD_DISABLE（仅精确值 "1" 生效；动态读取可逆恢复） ──
+{
+  const prevVal = process.env.KILO_PERMISSION_GUARD_DISABLE;
+  const cases = [
+    ["bash", { command: "rm -rf /tmp/x" }, "高危 bash rm -rf"],
+    ["bash", { command: "Remove-Item -Recurse -Force C:\\build" }, "高危 bash Remove-Item -Recurse -Force"],
+    ["read", { filePath: "proj/.env" }, "凭证 read .env"],
+    ["read", { filePath: "proj/auth.json" }, "凭证 read auth.json"],
+    ["task", { description: "analyze whole repo", prompt: "read all files" }, "task 非 background 长任务"],
+  ];
+  try {
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    for (const [tool, args, label] of cases) {
+      t(`禁用基线（未设 env）：${label} 拦截`, await blocked(tool, args));
+    }
+    process.env.KILO_PERMISSION_GUARD_DISABLE = "1";
+    // 禁用态可观测：stderr 告警且每工厂实例只告警一次（静默放行须与「正常放行」可区分）
+    const disabledWarns = [];
+    const warnOrig = console.warn;
+    console.warn = (...a) => { disabledWarns.push(a.map(String).join(" ")); };
+    try {
+      for (const [tool, args, label] of cases) {
+        t(`KILO_PERMISSION_GUARD_DISABLE=1：${label} 放行（不抛错）`, !(await blocked(tool, args)));
+      }
+    } finally { console.warn = warnOrig; }
+    t("KILO_PERMISSION_GUARD_DISABLE=1：禁用态 stderr 告警且仅一次",
+      () => disabledWarns.filter((w) => w.includes("KILO_PERMISSION_GUARD_DISABLE")).length === 1);
+    for (const val of ["0", "true"]) {
+      process.env.KILO_PERMISSION_GUARD_DISABLE = val;
+      for (const [tool, args, label] of cases) {
+        t(`KILO_PERMISSION_GUARD_DISABLE=${JSON.stringify(val)}：${label} 仍拦截`, await blocked(tool, args));
+      }
+    }
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    for (const [tool, args, label] of cases) {
+      t(`删除 env 后恢复拦截：${label}`, await blocked(tool, args));
+    }
+  } finally {
+    if (prevVal === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    else process.env.KILO_PERMISSION_GUARD_DISABLE = prevVal;
+  }
+}
 
 console.log(`\n${fail === 0 ? "✅" : "❌"} permission-guard 回归：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) console.log(`失败用例：\n  - ${failed.join("\n  - ")}`);

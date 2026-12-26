@@ -152,6 +152,23 @@ try {
   assert.match(implicitEffort.stdout, /FAIL R9i moa\/dual 关键席显式 effort/);
   cfg.provider.openllamas.options.moa.reference_effort = originalReferenceEffort;
 
+  // R9i（2026-12-23 查漏）：reference_fallbacks 同样下发 reference_effort，档位缺失必须点名 fallback
+  cfg.provider.openllamas.options.moa.reference_effort = "no-such-effort";
+  write();
+  const refFallbackEffort = run();
+  assert.equal(refFallbackEffort.status, 1, refFallbackEffort.stdout);
+  assert.match(refFallbackEffort.stdout, /FAIL R9i .*moa\.reference: qwen3\.8-flash 无 no-such-effort 档/);
+  cfg.provider.openllamas.options.moa.reference_effort = originalReferenceEffort;
+
+  // R12（2026-12-23 查漏）：主链 timeout 等门禁字段漂移必须被零漂移检查捕获
+  const originalTimeout = cfg.provider.openllamas.options.timeout;
+  cfg.provider.openllamas.options.timeout = originalTimeout + 1;
+  write();
+  const timeoutDrift = run();
+  assert.equal(timeoutDrift.status, 1, timeoutDrift.stdout);
+  assert.match(timeoutDrift.stdout, /FAIL R12 .*\$\.timeout/);
+  cfg.provider.openllamas.options.timeout = originalTimeout;
+
   const originalPerspectives = cfg.provider.openllamas.options.moa.perspectives;
   cfg.provider.openllamas.options.moa.perspectives = [];
   write();
@@ -214,7 +231,82 @@ try {
   const xdg = run({ XDG_CONFIG_HOME: xdgRoot, KILO_CONFIG_DIR: xdgKilo });
   assert.equal(xdg.status, 0, `${xdg.stdout}\n${xdg.stderr}`);
 
-  console.log("[test-audit-config] clean/self-review/pins/missing-subtree/config-dir passed");
+  // Desktop 运行态：KILO_CONFIG_DIR 指向仅含桩 .jsonc 的目录 → 审计回退默认 CLI 配置
+  const desktopStub = path.join(tmp, "desktop-runtime");
+  fs.mkdirSync(desktopStub, { recursive: true });
+  fs.writeFileSync(path.join(desktopStub, "kilo.jsonc"), JSON.stringify({ permission: { suggest: "deny" } }));
+  write();
+  const desktopRun = run({ KILO_CONFIG_DIR: desktopStub, XDG_CONFIG_HOME: path.join(tmp, ".config") });
+  assert.equal(desktopRun.status, 0, `${desktopRun.stdout}\n${desktopRun.stderr}`);
+
+  // BOM 前缀（单 BOM）部署 kilo.json：候选选择与 R1 strict JSON 均须剥 BOM 后解析成功
+  fs.writeFileSync(deployed, "\uFEFF" + JSON.stringify(cfg, null, 2));
+  const bomRun = run();
+  assert.equal(bomRun.status, 0, `${bomRun.stdout}\n${bomRun.stderr}`);
+  assert.match(bomRun.stdout, /PASS R1/);
+  write();
+
+  // 独立配置目录仅含带 // 注释与尾随逗号的 kilo.jsonc（无 kilo.json）：须被选中并按 JSONC 宽容解析
+  const jsoncDir = path.join(tmp, "jsonc-config");
+  fs.mkdirSync(jsoncDir, { recursive: true });
+  const jsoncText = "// jsonc fixture\n" + JSON.stringify(cfg, null, 2).replace(/\n}$/, ",\n}") + "\n";
+  fs.writeFileSync(path.join(jsoncDir, "kilo.jsonc"), jsoncText);
+  const jsoncRun = run({ KILO_CONFIG_DIR: jsoncDir, XDG_CONFIG_HOME: path.join(tmp, "jsonc-xdg") });
+  assert.equal(jsoncRun.status, 0, `${jsoncRun.stdout}\n${jsoncRun.stderr}`);
+  assert.match(jsoncRun.stdout, /PASS R1/);
+
+  // 迁移窗口 legacy 形态：仅 provider.hx（无 provider.openllamas）不得崩溃，路由子树一致时仍全绿
+  const hxCfg = JSON.parse(JSON.stringify(cfg));
+  hxCfg.provider = { hx: hxCfg.provider.openllamas };
+  const hxDir = path.join(tmp, "hx-only-config");
+  fs.mkdirSync(hxDir, { recursive: true });
+  fs.writeFileSync(path.join(hxDir, "kilo.json"), JSON.stringify(hxCfg, null, 2));
+  const hxRun = run({ KILO_CONFIG_DIR: hxDir, XDG_CONFIG_HOME: path.join(tmp, "hx-xdg") });
+  assert.equal(hxRun.status, 0, `${hxRun.stdout}\n${hxRun.stderr}`);
+  assert.doesNotMatch(hxRun.stderr, /TypeError/);
+  assert.match(hxRun.stdout, /\[audit-config\] \d+ passed, 0 failed/);
+
+  // 无 provider 的桩配置：逐条报 FAIL 并正常汇总，不得在 rule 中途抛未捕获 TypeError
+  const noProviderDir = path.join(tmp, "no-provider-config");
+  fs.mkdirSync(noProviderDir, { recursive: true });
+  fs.writeFileSync(path.join(noProviderDir, "kilo.json"), JSON.stringify({ agent: { code: { model: cfg.agent.code.model } } }));
+  const noProviderRun = run({ KILO_CONFIG_DIR: noProviderDir, XDG_CONFIG_HOME: path.join(tmp, "no-provider-xdg") });
+  assert.equal(noProviderRun.status, 1, `${noProviderRun.stdout}\n${noProviderRun.stderr}`);
+  assert.doesNotMatch(noProviderRun.stderr, /TypeError/);
+  assert.match(noProviderRun.stdout, /FAIL R4 provider\.npm/);
+  assert.match(noProviderRun.stdout, /\[audit-config\] \d+ passed, \d+ failed/);
+
+  // 2026-12-26 查漏补缺：禁用工具与提示词/插件提醒/文档的一致性护栏。
+  // 背景：模板用顶层 tools.<name>=false 关闭 schedule_wakeup/goal/skill 后，INSTRUCTIONS、
+  // QG Start-Sleep 提醒与 single-model 文案仍把禁用工具当可用推荐或宣称 goal 保持可用。
+  {
+    const readRepo = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+    const toolsCfg = cfg.tools && typeof cfg.tools === "object" ? cfg.tools : {};
+    const instructionsMd = readRepo("INSTRUCTIONS.md");
+    const qgSrc = readRepo("plugin/quality-gate.ts");
+    if (toolsCfg.schedule_wakeup === false) {
+      assert.doesNotMatch(instructionsMd, /或 `schedule_wakeup`|用 `schedule_wakeup`/);
+      assert.doesNotMatch(qgSrc, /schedule_wakeup/);
+    }
+    if (toolsCfg.skill === false) {
+      assert.match(instructionsMd, /\.agents\/skills\/.*SKILL\.md/, "skill 工具关闭时 INSTRUCTIONS 须给出直接 read SKILL.md 的路径");
+    }
+    if (toolsCfg.goal === false) {
+      // 只禁「goal 保持可用/照常」的用户可见宣称，不误伤解释 permission 清理范围的注释。
+      const goalClaimRe = /todo\/goal\/dual_review[ 与/]*(?:保持可用|remain available|与 quality-gate)|保留 todo\/goal\/|todo\/goal\/quality-gate 照常/;
+      for (const rel of ["INSTRUCTIONS.md", "scripts/single-model.mjs", "docs/GUIDE.md", "docs/GUIDE-EN.md"]) {
+        assert.doesNotMatch(readRepo(rel), goalClaimRe, `${rel} 不得宣称 goal 工具随闭环保持可用（tools.goal 已关）`);
+      }
+    }
+    // 层 3 代码文件阈值口径：quality-gate 实现与中英文档一致（防改阈值漏改文档/注释）。
+    const thMatch = qgSrc.match(/\(codeEdits\?\.length \?\? 0\) >= (\d+)/);
+    assert.ok(thMatch, "isComplexDelivery 须保留 codeEdits 阈值表达式");
+    const th = Number(thMatch[1]);
+    assert.ok(readRepo("docs/GUIDE.md").includes(`≥${th} 个代码文件`), `GUIDE.md 阈值须与 QG ≥${th} 一致`);
+    assert.ok(readRepo("docs/GUIDE-EN.md").includes(`${th}+ code files`), `GUIDE-EN.md 阈值须与 QG ${th}+ 一致`);
+  }
+
+  console.log("[test-audit-config] clean/self-review/pins/missing-subtree/config-dir/desktop-fallback/bom/jsonc/hx-only/no-provider/disabled-tools-threshold passed");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

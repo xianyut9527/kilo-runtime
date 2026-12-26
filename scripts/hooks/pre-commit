@@ -2,4 +2,8 @@
 set -eu
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
-sh install.sh --check
+if ! sh install.sh --check; then
+  echo "[pre-commit] 检测到仓库与部署副本漂移，自动同步部署副本..." >&2
+  sh install.sh
+  sh install.sh --check
+fi

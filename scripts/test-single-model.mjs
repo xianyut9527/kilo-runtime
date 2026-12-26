@@ -367,6 +367,82 @@ try {
   assert.deepEqual(lockTemps(), [], "放弃恢复路径不得遗留 lock.tmp-*");
   fs.writeFileSync(configPath, originalText, "utf8");
 
+  // Desktop 运行态：KILO_CONFIG_DIR 仅含桩 .jsonc（无 kilo.json）→ 回退默认 CLI 配置目录
+  const desktopStub = path.join(tempRoot, "desktop-runtime");
+  const xdgRoot = path.join(tempRoot, "xdg");
+  fs.mkdirSync(desktopStub, { recursive: true });
+  fs.mkdirSync(path.join(xdgRoot, "kilo"), { recursive: true });
+  fs.writeFileSync(path.join(desktopStub, "kilo.jsonc"), JSON.stringify({ permission: { suggest: "deny" } }));
+  const fallbackConfig = path.join(xdgRoot, "kilo", "kilo.json");
+  fs.writeFileSync(fallbackConfig, originalText, "utf8");
+  const fallbackEnv = { ...env, KILO_CONFIG_DIR: desktopStub, XDG_CONFIG_HOME: xdgRoot, HOME: tempRoot, USERPROFILE: tempRoot };
+  const fbRun = spawnSync(process.execPath, [scriptPath, "enter", "--model", "kimi-k3.1-pro", "--dry-run"], { env: fallbackEnv, encoding: "utf8" });
+  assert.equal(fbRun.status, 0, `${fbRun.stdout}${fbRun.stderr}`);
+  assert.ok(fbRun.stdout.includes(`将写入 ${fallbackConfig}`), `应回退默认 CLI 配置：${fbRun.stdout}`);
+  assert.equal(fs.readFileSync(fallbackConfig, "utf8"), originalText, "dry-run 不得改配置");
+
+  // 主候选为带注释/尾逗号的 kilo.jsonc（无 kilo.json）：应按 loadCfg 同口径选中它，
+  // 不误回退默认 CLI 配置，且备份/恢复对 JSONC 原样无损（2026-12-23 查漏）
+  const jsoncDir = path.join(tempRoot, "jsonc-config");
+  const jsoncData = path.join(tempRoot, "jsonc-data");
+  fs.mkdirSync(jsoncDir, { recursive: true });
+  const jsoncPath = path.join(jsoncDir, "kilo.jsonc");
+  const jsoncBody = JSON.stringify(base, null, 2).split("\n").slice(1, -1).join("\n");
+  const jsoncText = `{\n  // 主候选 kilo.jsonc 注释\n${jsoncBody},\n}\n`;
+  fs.writeFileSync(jsoncPath, jsoncText, "utf8");
+  const jsoncEnv = { ...env, KILO_CONFIG_DIR: jsoncDir, XDG_DATA_HOME: jsoncData, XDG_CONFIG_HOME: path.join(tempRoot, "jsonc-xdg") };
+  const jsoncRun = (args) => spawnSync(process.execPath, [scriptPath, ...args], { env: jsoncEnv, encoding: "utf8" });
+  let jr = jsoncRun(["enter", "--model", "kimi-k3.1-pro", "--variant", "max", "--dry-run"]);
+  assert.equal(jr.status, 0, `${jr.stdout}${jr.stderr}`);
+  assert.ok(`${jr.stdout}${jr.stderr}`.includes(`将写入 ${jsoncPath}`), `应选中主候选 kilo.jsonc：${jr.stdout}${jr.stderr}`);
+  assert.equal(fs.readFileSync(jsoncPath, "utf8"), jsoncText, "dry-run 不得改 JSONC");
+  jr = jsoncRun(["enter", "--model", "kimi-k3.1-pro", "--variant", "max"]);
+  assert.equal(jr.status, 0, `${jr.stdout}${jr.stderr}`);
+  assert.equal(fs.existsSync(path.join(jsoncDir, "kilo.json")), false, "不得在 kilo.jsonc 旁另建 kilo.json");
+  assert.equal(fs.existsSync(path.join(jsoncData, "kilo", "kilo.json")), false, "不得误写到默认目录");
+  const jsoncState = JSON.parse(fs.readFileSync(path.join(jsoncData, "kilo", "single-model.json"), "utf8"));
+  assert.equal(path.resolve(jsoncState.configPath), path.resolve(jsoncPath));
+  assert.equal(path.dirname(path.resolve(jsoncState.backupPath)), path.resolve(jsoncDir), "备份应位于 JSONC 同目录");
+  assert.ok(path.basename(jsoncState.backupPath).startsWith("kilo.json.bak-single-"), "备份命名保持约定前缀");
+  jr = jsoncRun(["restore"]);
+  assert.equal(jr.status, 0, `${jr.stdout}${jr.stderr}`);
+  assert.equal(fs.readFileSync(jsoncPath, "utf8"), jsoncText, "JSONC 恢复须原样无损（含注释/尾逗号）");
+
+  // 主候选 kilo.json 为 {} 空桩、kilo.jsonc 为完整配置：不得无条件选桩（否则 enter 报缺少 provider.openllamas），
+  // 应继续尝试后续候选并选中 kilo.jsonc（与 hx-client loadCfg 口径对齐）
+  const stubCfgDir = path.join(tempRoot, "stub-primary-config");
+  const stubCfgData = path.join(tempRoot, "stub-primary-data");
+  fs.mkdirSync(stubCfgDir, { recursive: true });
+  fs.writeFileSync(path.join(stubCfgDir, "kilo.json"), "{}", "utf8");
+  const stubJsoncPath = path.join(stubCfgDir, "kilo.jsonc");
+  fs.writeFileSync(stubJsoncPath, originalText, "utf8");
+  const stubCfgEnv = {
+    ...env,
+    KILO_CONFIG_DIR: stubCfgDir,
+    XDG_DATA_HOME: stubCfgData,
+    XDG_CONFIG_HOME: path.join(tempRoot, "stub-primary-xdg"),
+  };
+  const stubCfgRun = spawnSync(process.execPath, [scriptPath, "enter", "--model", "kimi-k3.1-pro", "--variant", "max", "--dry-run"], { env: stubCfgEnv, encoding: "utf8" });
+  assert.equal(stubCfgRun.status, 0, `${stubCfgRun.stdout}${stubCfgRun.stderr}`);
+  assert.ok(`${stubCfgRun.stdout}${stubCfgRun.stderr}`.includes(`将写入 ${stubJsoncPath}`), `空桩 kilo.json 应跳过并选中 kilo.jsonc：${stubCfgRun.stdout}${stubCfgRun.stderr}`);
+  assert.equal(fs.readFileSync(stubJsoncPath, "utf8"), originalText, "dry-run 不得改 kilo.jsonc");
+
+  // 主候选 kilo.json 不可解析（坏 JSON）、kilo.jsonc 完整可用 → 继续尝试后续候选选中 kilo.jsonc
+  const badPrimaryDir = path.join(tempRoot, "bad-primary-config");
+  fs.mkdirSync(badPrimaryDir, { recursive: true });
+  fs.writeFileSync(path.join(badPrimaryDir, "kilo.json"), "{ not json", "utf8");
+  const badPrimaryJsonc = path.join(badPrimaryDir, "kilo.jsonc");
+  fs.writeFileSync(badPrimaryJsonc, originalText, "utf8");
+  const badPrimaryEnv = {
+    ...env,
+    KILO_CONFIG_DIR: badPrimaryDir,
+    XDG_DATA_HOME: path.join(tempRoot, "bad-primary-data"),
+    XDG_CONFIG_HOME: path.join(tempRoot, "bad-primary-xdg"),
+  };
+  const badPrimaryRun = spawnSync(process.execPath, [scriptPath, "enter", "--model", "kimi-k3.1-pro", "--variant", "max", "--dry-run"], { env: badPrimaryEnv, encoding: "utf8" });
+  assert.equal(badPrimaryRun.status, 0, `${badPrimaryRun.stdout}${badPrimaryRun.stderr}`);
+  assert.ok(`${badPrimaryRun.stdout}${badPrimaryRun.stderr}`.includes(`将写入 ${badPrimaryJsonc}`), `坏 kilo.json 应继续尝试 kilo.jsonc：${badPrimaryRun.stdout}${badPrimaryRun.stderr}`);
+
   // UI single 入口文件必须保留质量闭环工具；只读静态断言，防止提示词/权限回退到旧“纯测试”口径。
   const md = fs.readFileSync(path.join(ROOT, "agent", "single.md"), "utf8");
   const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md)?.[1] ?? "";

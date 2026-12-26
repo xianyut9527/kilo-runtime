@@ -211,6 +211,29 @@ assert.equal(seatKimi.rateLimitCooldown, 1);
 assert.ok(seatKimi.failWeight > 0.9 && seatKimi.failWeight <= 1, `rate_limit_cooldown 按 cooldown 权重≈1,实测 ${seatKimi.failWeight}`);
 assert.equal(summarizeReviewSeats([], { nowMs: NOW }).length, 0);
 assert.equal(summarizeReviewSeats(null, { nowMs: NOW }).length, 0);
+// ask_deadline_abort(审查席到点主动让位)属非失败遥测:不污染 unclassified/reviewSeat/askFail/failWeight
+const abortState = { badLines: 0, unclassified: 0 };
+const abortEvents = parseFailoverLines(
+  [
+    JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "ask_deadline_abort", model: "glm-5.4@medium" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), action: "ask_deadline_abort", model: "deepseek-v4.1-flash-1214" }),
+    JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "ask_fail", model: "glm-5.4@medium", status: 503, error: "http_503" }),
+  ].join("\n"),
+  NOW - 30 * day,
+  abortState,
+);
+assert.equal(abortEvents.length, 0);
+assert.equal(abortState.unclassified ?? 0, 0, "ask_deadline_abort 已登记非失败遥测,不计未分类");
+assert.equal(abortState.noModel ?? 0, 0);
+assert.equal(abortState.reviewSeat.length, 1, "ask_deadline_abort 不进审查席失败聚合,ask_fail 正常进入");
+const abortSeats = summarizeReviewSeats(abortState.reviewSeat, { nowMs: NOW, tauDays: 7 });
+assert.equal(abortSeats.length, 1);
+assert.equal(abortSeats[0].baseModel, "glm-5.4");
+assert.equal(abortSeats[0].askFail, 1);
+assert.equal(abortSeats[0].other, 0, "ask_deadline_abort 不计入 other");
+assert.ok(abortSeats[0].failWeight > 5.9 && abortSeats[0].failWeight <= 6, `仅 ask_fail 权重≈6,实测 ${abortSeats[0].failWeight}`);
+// 直接喂含 ask_deadline_abort 的原始记录同样被忽略(防御性同口径)
+assert.equal(summarizeReviewSeats([{ model: "glm-5.4", action: "ask_deadline_abort", ts: NOW }], { nowMs: NOW }).length, 0);
 // 按 baseModel 聚合 variant 行:同一模型的失败不得因 @high 拆行而显得更健康
 const baseAgg = aggregateReviewSeatsByBase([
   { model: "minimax-m4", baseModel: "minimax-m4", askFail: 4, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, failWeight: 18, errors: { network_error: 3, http_503: 1 }, lastTs: "2026-12-15T00:00:00Z", inLedger: true, steps: 79 },
@@ -1022,7 +1045,7 @@ try {
   db.prepare("INSERT INTO session VALUES (?,?,?,?)").run("s2", now - 1000, null, null); // 第二会话(agent 缺失):测 sessionsCapped 精度与 taskTypeUnknownAgent
   const cfgDir = path.join(tmp, "config");
   fs.mkdirSync(cfgDir);
-  fs.writeFileSync(path.join(cfgDir, "kilo.json"), JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@high" } } }));
+  fs.writeFileSync(path.join(cfgDir, "kilo.json"), JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@high" } }, provider: { openllamas: { options: { baseURL: "https://score.example/v1" } } } }));
   const baseEnv = { ...process.env, KILO_CONFIG_DIR: cfgDir };
   const scriptPath = path.join(HERE, "model-score.mjs");
   const runCli = (args) => spawnSync(process.execPath, [scriptPath, ...args], { encoding: "utf8", env: baseEnv });
@@ -1139,7 +1162,7 @@ try {
   // 无配置/配置缺失:currentModel=null,明确标无当前基准且禁止切换建议
   const noCfg = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
     encoding: "utf8",
-    env: { ...process.env, KILO_CONFIG_DIR: path.join(tmp, "missing-config") },
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: path.join(tmp, "missing-config"), XDG_CONFIG_HOME: path.join(tmp, "missing-xdg") },
   });
   assert.equal(noCfg.status, 0, `无配置夹具退出码异常: ${noCfg.stderr}`);
   const jn = JSON.parse(noCfg.stdout);
@@ -1154,6 +1177,115 @@ try {
   assert.equal(jn.taskTypes["代码实现"].picks.switchAllowed, false);
   assert.equal(jn.taskTypes["代码实现"].picks.trialSuggested, false);
 
+  // Desktop 运行态：KILO_CONFIG_DIR 指向仅含桩 .jsonc 的目录 → 回退默认 CLI 配置读当前模型
+  const desktopDir = path.join(tmp, "desktop-runtime");
+  const xdgAlt = path.join(tmp, "xdg-alt");
+  fs.mkdirSync(desktopDir, { recursive: true });
+  fs.mkdirSync(path.join(xdgAlt, "kilo"), { recursive: true });
+  fs.writeFileSync(path.join(desktopDir, "kilo.jsonc"), JSON.stringify({ permission: { suggest: "deny" } }));
+  fs.writeFileSync(path.join(xdgAlt, "kilo", "kilo.json"), JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@high" } }, provider: { openllamas: { options: { baseURL: "https://score.example/v1" } } } }));
+  const fbRun = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: desktopDir, XDG_CONFIG_HOME: xdgAlt },
+  });
+  assert.equal(fbRun.status, 0, `Desktop 回退夹具退出码异常: ${fbRun.stderr}`);
+  const jf = JSON.parse(fbRun.stdout);
+  assert.equal(jf.currentModel, "fast-a", "回退默认 CLI 配置读当前模型");
+  assert.equal(jf.currentModelRef, "fast-a@high");
+  assert.equal(jf.currentModelSource, "config");
+  assert.equal(jf.currentModelStatus, "ok");
+
+  // JSONC 注释 + 双 BOM：合法 kilo.jsonc 不得被判 config-unreadable 导致动态路由静默停摆
+  const jsoncDir = path.join(tmp, "jsonc-runtime");
+  const xdgEmpty = path.join(tmp, "xdg-empty");
+  fs.mkdirSync(jsoncDir, { recursive: true });
+  fs.mkdirSync(xdgEmpty, { recursive: true });
+  fs.writeFileSync(
+    path.join(jsoncDir, "kilo.jsonc"),
+    "\uFEFF\uFEFF{\n" +
+      "  // 行注释\n" +
+      "  /* 块注释 */\n" +
+      "  \"note\": \"https://example.invalid/x//y /* keep */\",\n" +
+      "  \"default_agent\": \"code\",\n" +
+      "  \"provider\": { \"openllamas\": { \"options\": { \"baseURL\": \"https://score.example/v1\", }, }, },\n" +
+      "  \"agent\": { \"code\": { \"model\": \"openllamas/jsonc-model@high\", }, },\n" +
+      "}\n",
+    "utf8",
+  );
+  const jsoncRun = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: jsoncDir, XDG_CONFIG_HOME: xdgEmpty },
+  });
+  assert.equal(jsoncRun.status, 0, `JSONC 配置夹具退出码异常: ${jsoncRun.stderr}`);
+  const jj = JSON.parse(jsoncRun.stdout);
+  assert.equal(jj.currentModel, "jsonc-model");
+  assert.equal(jj.currentModelRef, "jsonc-model@high");
+  assert.equal(jj.currentModelStatus, "ok");
+
+  // 空 agent:{} 桩（kilo.json）+ 后续完整配置（kilo.jsonc）：跳过桩继续尝试后续候选
+  const stubDir = path.join(tmp, "agent-stub-runtime");
+  fs.mkdirSync(stubDir, { recursive: true });
+  fs.writeFileSync(path.join(stubDir, "kilo.json"), JSON.stringify({ agent: {} }), "utf8");
+  fs.writeFileSync(
+    path.join(stubDir, "kilo.jsonc"),
+    "{\n  // 完整配置\n  \"default_agent\": \"code\",\n  \"provider\": { \"openllamas\": { \"options\": { \"baseURL\": \"https://score.example/v1\", }, }, },\n  \"agent\": { \"code\": { \"model\": \"openllamas/stub-fallback\", }, },\n}\n",
+    "utf8",
+  );
+  const stubRun = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: stubDir, XDG_CONFIG_HOME: xdgEmpty },
+  });
+  assert.equal(stubRun.status, 0, `空 agent 桩夹具退出码异常: ${stubRun.stderr}`);
+  const jsb = JSON.parse(stubRun.stdout);
+  assert.equal(jsb.currentModel, "stub-fallback", "空 agent:{} 桩应被跳过并回退后续完整配置");
+  assert.equal(jsb.currentModelStatus, "ok");
+
+  // 所有候选都无可用 agent：回退 firstParsed 报原状态（agent-missing）
+  const onlyStubDir = path.join(tmp, "only-agent-stub");
+  fs.mkdirSync(onlyStubDir, { recursive: true });
+  fs.writeFileSync(path.join(onlyStubDir, "kilo.json"), JSON.stringify({ agent: {} }), "utf8");
+  const onlyStubRun = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: onlyStubDir, XDG_CONFIG_HOME: xdgEmpty },
+  });
+  assert.equal(onlyStubRun.status, 0, `仅空 agent 桩夹具退出码异常: ${onlyStubRun.stderr}`);
+  const jos = JSON.parse(onlyStubRun.stdout);
+  assert.equal(jos.currentModel, null);
+  assert.equal(jos.currentModelSource, "config");
+  assert.equal(jos.currentModelStatus, "agent-missing");
+
+  // 主候选有 agent.model 但无 provider.baseURL（loadCfg 不可用）→ 跳过回退默认 CLI 配置，不拿 runtime 忽略的文件作基准
+  const partialDir = path.join(tmp, "partial-runtime");
+  const partialXdg = path.join(tmp, "partial-xdg");
+  fs.mkdirSync(partialDir, { recursive: true });
+  fs.mkdirSync(path.join(partialXdg, "kilo"), { recursive: true });
+  fs.writeFileSync(path.join(partialDir, "kilo.json"), JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/partial-model@high" } } }));
+  fs.writeFileSync(
+    path.join(partialXdg, "kilo", "kilo.json"),
+    JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@high" } }, provider: { openllamas: { options: { baseURL: "https://partial-fallback.example/v1" } } } }),
+  );
+  const partialRun = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: partialDir, XDG_CONFIG_HOME: partialXdg },
+  });
+  assert.equal(partialRun.status, 0, `无 provider 主候选夹具退出码异常: ${partialRun.stderr}`);
+  const jp = JSON.parse(partialRun.stdout);
+  assert.equal(jp.currentModel, "fast-a", "与 loadCfg 同口径跳过无 provider.baseURL 的主候选并回退默认配置");
+  assert.equal(jp.currentModelRef, "fast-a@high");
+  assert.equal(jp.currentModelStatus, "ok");
+
+  // 全部候选均有 agent.model 但无 provider.baseURL → 无当前基准并明确 provider-missing，不误报配置可用
+  const onlyPartialRun = spawnSync(process.execPath, [scriptPath, "--db", dbPath, "--events", evPath, "--days", "2", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: tmp, USERPROFILE: tmp, KILO_CONFIG_DIR: partialDir, XDG_CONFIG_HOME: xdgEmpty },
+  });
+  assert.equal(onlyPartialRun.status, 0, `仅无 provider 夹具退出码异常: ${onlyPartialRun.stderr}`);
+  const jop = JSON.parse(onlyPartialRun.stdout);
+  assert.equal(jop.currentModel, null);
+  assert.equal(jop.currentModelSource, "config");
+  assert.equal(jop.currentModelStatus, "provider-missing");
+  assert.equal(jop.taskTypes["代码实现"].pickStatus, "无当前基准");
+
   // 文本模式烟测(此前仅测 --json,文本渲染路径零覆盖):基线/接管/审查席(base 合并)/任务类型行均须出现
   const textRun = runCli(["--db", dbPath, "--events", evPath, "--days", "2"]);
   assert.equal(textRun.status, 0, `文本模式退出码异常: ${textRun.stderr}`);
@@ -1164,6 +1296,65 @@ try {
   assert.match(textRun.stdout, /failover 接管\(from→to,仅观测\): slow-b→fast-a×1/);
   assert.match(textRun.stdout, /审查席失败\(baseModel 合并,仅观测\): minimax-m4=/);
   assert.match(textRun.stdout, /未归属模型事件\(缺 from\/model,不计入模型稳定性\): 1 \(sse_error_frame×1\)/);
+
+  // --compact:单行紧凑路由摘要(供 agent 按需路由;不含 note/routeOrder/hardConstraints/coverage/models/reviewSeats 等大字段)
+  const compactRun = runCli(["--db", dbPath, "--events", evPath, "--days", "2", "--compact"]);
+  assert.equal(compactRun.status, 0, `--compact 退出码异常: ${compactRun.stderr}`);
+  const compactText = compactRun.stdout.trim();
+  assert.equal(compactText.includes("\n"), false, "--compact 仅输出单行 JSON");
+  assert.ok(compactText.length < 4000, `--compact 体积应 <4KB,实测 ${compactText.length}`);
+  const jc = JSON.parse(compactText);
+  assert.equal(jc.schemaVersion, 1);
+  assert.equal(jc.windowDays, 2);
+  assert.equal(jc.currentModel, "fast-a");
+  assert.equal(jc.currentModelRef, "fast-a@high");
+  assert.equal(jc.currentModelStatus, "ok");
+  assert.equal(jc.truncated, false);
+  for (const key of ["note", "routeOrder", "hardConstraints", "coverage", "models", "reviewSeats", "reviewSeatsByBase", "taskTypeNote", "failoverTakeovers", "speedBaseline"]) {
+    assert.equal(Object.hasOwn(jc, key), false, `--compact 不得含 ${key}`);
+  }
+  assert.deepEqual(Object.keys(jc.taskTypes), TASK_TYPES);
+  assert.equal(jc.taskTypes["代码实现"].pickStatus, "可择优");
+  assert.equal(jc.taskTypes["代码实现"].best, "fast-a");
+  assert.equal(jc.taskTypes["代码实现"].spreadVsCurrent, 0);
+  assert.equal(jc.taskTypes["代码实现"].noise, false);
+  assert.equal(jc.taskTypes["代码实现"].keepCurrent, true);
+  assert.equal(jc.taskTypes["代码实现"].switchAllowed, false);
+  assert.equal(jc.taskTypes["代码实现"].trialSuggested, false);
+  assert.equal(jc.taskTypes["代码实现"].sessions, 1);
+  assert.equal(jc.taskTypes["审查/复核"].pickStatus, "不参与择优");
+  assert.equal(jc.taskTypes["审查/复核"].best, null);
+  assert.equal(jc.picks["执行"].best, "fast-a");
+  assert.equal(jc.picks["执行"].noise, false);
+  // --compact 与 --json 同传优先输出紧凑摘要
+  const compactOverride = runCli(["--db", dbPath, "--events", evPath, "--days", "2", "--json", "--compact"]);
+  assert.equal(compactOverride.status, 0, `--json --compact 退出码异常: ${compactOverride.stderr}`);
+  const jco = JSON.parse(compactOverride.stdout);
+  assert.equal(Object.hasOwn(jco, "taskTypes"), true);
+  assert.equal(Object.hasOwn(jco, "coverage"), false, "--compact 优先于 --json");
+
+  // ask_deadline_abort(审查席到点主动让位)属非失败遥测:不计未分类/不污染审查席失败聚合;对照 ask_fail 正常计数
+  const abortTs = new Date(now).toISOString();
+  const abortHx = JSON.stringify({ ts: abortTs, kind: "hx-client", action: "ask_deadline_abort", model: "kimi-k3.1-pro@high" });
+  const abortPlain = JSON.stringify({ ts: abortTs, action: "ask_deadline_abort", model: "deepseek-v4.1-flash-1214" });
+  const controlAskFail = JSON.stringify({ ts: abortTs, kind: "hx-client", action: "ask_fail", model: "minimax-m4", status: 503, error: "http_503" });
+  const abortEvPath = path.join(tmp, "abort-events.jsonl");
+  fs.writeFileSync(abortEvPath, [abortHx, abortHx, abortPlain, controlAskFail].join("\n"));
+  const abortRun = runCli(["--db", dbPath, "--events", abortEvPath, "--days", "2", "--json"]);
+  assert.equal(abortRun.status, 0, `ask_deadline_abort 夹具退出码异常: ${abortRun.stderr}`);
+  const ja = JSON.parse(abortRun.stdout);
+  assert.equal(ja.coverage.eventUnclassified, 0, "ask_deadline_abort 属已登记非失败遥测,不计未分类");
+  assert.equal(ja.coverage.eventRows, 0, "ask_deadline_abort 不进执行 failover 事件");
+  assert.equal(ja.coverage.eventsWithoutModel, 0, "ask_deadline_abort 缺 from 不报未归属模型事件");
+  assert.equal(ja.coverage.reviewSeatEvents, 1, "仅对照 ask_fail 进入审查席记录,ask_deadline_abort 被忽略");
+  assert.equal(ja.coverage.reviewSeatDuplicates, 0);
+  assert.equal(ja.reviewSeats.length, 1);
+  assert.equal(ja.reviewSeats[0].baseModel, "minimax-m4");
+  assert.equal(ja.reviewSeats[0].askFail, 1, "对照 ask_fail 仍正常计数(证明事件文件确实被读取)");
+  assert.equal(ja.reviewSeats[0].other, 0);
+  assert.ok(ja.reviewSeats[0].failWeight > 5.9 && ja.reviewSeats[0].failWeight <= 6);
+  assert.equal(ja.reviewSeats.some((s) => s.baseModel === "kimi-k3.1-pro"), false, "ask_deadline_abort 不得生成审查席失败行");
+  assert.equal(ja.reviewSeats.some((s) => s.baseModel === "deepseek-v4.1-flash-1214"), false);
 
   // sessionsCapped 精度:LIMIT+1 探测——上限 1、窗口内 2 个会话 → 标截断且只取最近 1 个
   const one = runCli(["--db", dbPath, "--events", evPath, "--days", "2", "--sessions", "1", "--json"]);
@@ -1253,6 +1444,18 @@ try {
     assert.equal(jsh.taskTypes["其他"].sessions, 1, `只读/建目录/echo 文本会话不误计(NO_UDF=${noUdf})`);
     assert.equal(jsh.coverage.shellWriteMode, noUdf === "1" ? "js-fallback" : "sqlite-udf", `shell 判定路径须可观测(NO_UDF=${noUdf})`);
   }
+  // failover 事件读取失败（目录冒充事件文件）→ eventReadErrors>0 且 truncated=true、picks 全禁
+  const errEvPath = path.join(tmp, "ev-read-error.jsonl");
+  fs.mkdirSync(errEvPath, { recursive: true });
+  const errRun = runCli(["--db", dbPath, "--events", errEvPath, "--days", "2", "--json"]);
+  assert.equal(errRun.status, 0, `事件读失败夹具退出码异常: ${errRun.stderr}`);
+  const jev = JSON.parse(errRun.stdout);
+  assert.equal(jev.coverage.eventReadErrors, 1, "目录冒充事件文件应计入 eventReadErrors");
+  assert.equal(jev.taskTypes["代码实现"].picks, null, "事件读失败截断窗口不产出任务类型 picks");
+  assert.equal(jev.taskTypes["代码实现"].pickStatus, "数据截断");
+  const errCompact = runCli(["--db", dbPath, "--events", errEvPath, "--days", "2", "--compact"]);
+  assert.equal(errCompact.status, 0, `事件读失败 compact 退出码异常: ${errCompact.stderr}`);
+  assert.equal(JSON.parse(errCompact.stdout).truncated, true, "事件读失败必须标 truncated");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

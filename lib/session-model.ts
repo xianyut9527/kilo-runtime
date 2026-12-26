@@ -75,6 +75,30 @@ export function singleSessionInfoOf(list) {
   return { isSingle: true, pin: routable ? id : "", providerID, routable, blocked: !!id && !routable };
 }
 
+// 无回复/续跑注入（heartbeat noReply、QG 出口续跑）的宿主钉扎参数：{ agent?, model?, variant? }。
+// 宿主 SessionPrompt.prepare 实证（7.10.0，离线探针复现）：不传 model 时取 agent 默认模型，
+// 会把用户选定的会话模型覆盖掉；不传 variant 且会话模型恰为 agent 默认模型时，会回落到
+// agent 默认 variant（如 code@high 把用户的 default 档翻成 high）。variant "default" 在
+// provider options 查找中等同未指定，却在比较时按省略处理 → 有模型就必须显式带 variant，
+// 缺失/"default" 统一归一为 "default"。字段来源兼容 session 行（model:{id,providerID,variant}）
+// 与消息 info（providerID/modelID/variant 平铺）。
+export function promptPinOf(source) {
+  const src = source?.info && typeof source.info === "object" ? source.info : source;
+  if (!src || typeof src !== "object") return {};
+  const agent = String(src.agent || src.mode || "").trim();
+  const { providerID, id } = modelIdOf(src);
+  const modelVariant = src.model && typeof src.model === "object" ? src.model.variant : "";
+  let variant = String(src.variant ?? modelVariant ?? "").trim();
+  if (/^(null|undefined|none)$/i.test(variant)) variant = "";
+  const out = {};
+  if (agent) out.agent = agent;
+  if (id && providerID) {
+    out.model = { providerID, modelID: id };
+    out.variant = variant || "default";
+  }
+  return out;
+}
+
 // 会话当前执行模型（作者模型口径，与 singleSessionInfoOf 同一取法）：最近一条 user/assistant
 // 消息上的模型——换模型后旧消息不再代表当前模型。只认运行时来源，不回退配置默认 agent：
 // 回退会把其他 agent 产出的代码算到默认模型头上。取不到返回空串，调用方不标注。

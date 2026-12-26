@@ -106,15 +106,46 @@ try {
   const hxMod = await bundle(path.join(ROOT, "lib", "hx-client.ts"));
   const { askWithDeadline, aggReserveOf } = hxMod;
 
-  // ── aggReserveOf：聚合硬预留解析（缺省 120s；上限 180s；不超过本次总预算）──
+  // ── aggReserveOf：聚合硬预留解析（缺省 120s；上限 240s；不超过本次总预算）──
   t("aggReserveOf 缺省 120s（total 480s）", () => aggReserveOf(undefined, 480_000) === 120_000);
   t("aggReserveOf 配置 180s 生效", () => aggReserveOf({ aggregator_reserve_ms: 180_000 }, 480_000) === 180_000);
-  t("aggReserveOf 配置超上限 180s 截断", () => aggReserveOf({ aggregator_reserve_ms: 999_999 }, 480_000) === 180_000);
+  t("aggReserveOf 配置 240s 生效", () => aggReserveOf({ aggregator_reserve_ms: 240_000 }, 480_000) === 240_000);
+  t("aggReserveOf 配置超上限 240s 截断", () => aggReserveOf({ aggregator_reserve_ms: 999_999 }, 480_000) === 240_000);
   t("aggReserveOf 不超过本次总预算（total 2s → 2s）",
     () => aggReserveOf({ aggregator_reserve_ms: 120_000 }, 2_000) === 2_000);
   t("aggReserveOf 非法/0 回退缺省并按总预算截断",
     () => aggReserveOf({ aggregator_reserve_ms: 0 }, 100_000) === 100_000 &&
       aggReserveOf({ aggregator_reserve_ms: "nope" }, 480_000) === 120_000);
+  t("aggReserveOf 第三参 capMs 仅收紧不放大（0→0；负/非法忽略；大值仍受 240s 上限）",
+    () => aggReserveOf(undefined, 480_000, 30_000) === 30_000
+      && aggReserveOf({ aggregator_reserve_ms: 240_000 }, 480_000, 0) === 0
+      && aggReserveOf({ aggregator_reserve_ms: 240_000 }, 480_000, -1) === 240_000
+      && aggReserveOf({ aggregator_reserve_ms: 240_000 }, 480_000, "x") === 240_000
+      && aggReserveOf(undefined, 480_000, 999_999) === 120_000);
+  const qgSrcCap = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  const drSrcCap = fs.readFileSync(path.join(ROOT, "plugin", "dual-review.ts"), "utf8");
+  t("QG runDualReview（single/常规两分支）均传 review_wait_ms: REVIEW_WAIT_MS（共享等待上限）",
+    () => /runner\.runDualReview\s*\(/.test(qgSrcCap)
+      && (qgSrcCap.match(/review_wait_ms:\s*REVIEW_WAIT_MS/g) ?? []).length >= 2);
+  t("dual-review review_wait_ms 经 reserveCapOf 兜底 780s 并传给 aggReserveOf 第三参",
+    () => /overrides\?\.review_wait_ms/.test(drSrcCap)
+      && /reserveCapOf\(overrides\?\.review_wait_ms,\s*timeoutMs\)/.test(drSrcCap)
+      && /wait\s*-\s*timeoutMs\s*-\s*AGG_MIN_BUDGET_MS/.test(drSrcCap)
+      && /aggReserveOf\(dr,\s*timeoutMs,\s*reserveCapOf\(/.test(drSrcCap));
+  const { reserveCapOf, REVIEW_WAIT_CAP_MS } = drMod._export;
+  t("reserveCapOf 兜底 780s：480s 扇出 → 预留上限 210s；300s 扇出 → 390s（再受 240s 配置上限夹取）",
+    () => REVIEW_WAIT_CAP_MS === 780_000
+      && reserveCapOf(undefined, 480_000) === 210_000
+      && reserveCapOf(undefined, 300_000) === 390_000
+      && reserveCapOf(780_000, 480_000) === 210_000
+      && reserveCapOf(780_000, 900_000) === 0);
+  t("480s 扇出最坏墙钟守住 ≤780s（缺省/显式 override 均经 aggReserveOf cap 夹取）",
+    () => {
+      const worst = (drOpts, wait) => 480_000 + aggReserveOf(drOpts, 480_000, reserveCapOf(wait, 480_000)) + 90_000;
+      return worst({ aggregator_reserve_ms: 999_999 }, undefined) <= 780_000
+        && worst({ aggregator_reserve_ms: 240_000 }, 780_000) <= 780_000
+        && worst({ aggregator_reserve_ms: 240_000 }, 700_000) <= 700_000;
+    });
   let requests = 0;
   const server = http.createServer((_req, _res) => {
     requests++;
@@ -211,9 +242,23 @@ try {
     });
   t("moa 聚合席不与任一参考席同族",
     () => !opts.moa.references.includes(opts.moa.aggregator));
-  t("moa/dual 聚合预留 180s，且多视角与参考席一一对应",
-    () => opts.moa.aggregator_reserve_ms === 180_000 && opts.dual_review.aggregator_reserve_ms === 180_000 &&
+  t("moa/dual 聚合预留 240s，且多视角与参考席一一对应",
+    () => opts.moa.aggregator_reserve_ms === 240_000 && opts.dual_review.aggregator_reserve_ms === 240_000 &&
       opts.moa.diversify === true && opts.moa.perspectives.length === opts.moa.references.length);
+  // 审查最坏墙钟必须落在 quality-gate 等待上限内（2026-12-23）：runDualReview 硬上界 =
+  // 扇出 options.timeout + 聚合硬预留（aggReserveOf，上限 240s）+ fallback 保底 90s。预留上限
+  // 180s→240s 后该约束开始依赖 timeout 取值（480s 时 810s > 780s，门禁会在裁决落地前放弃
+  // 等待）；REVIEW_WAIT_MS 从源码读取，改模板或常量任一处破约即红。
+  t("审查最坏墙钟 ≤ quality-gate 等待上限：扇出 timeout + 聚合预留 + 90s 保底",
+    () => {
+      const qgSrc = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+      const m = qgSrc.match(/const\s+REVIEW_WAIT_MS\s*=\s*([\d_]+)/);
+      if (!m) return false;
+      const waitMs = Number(m[1].replace(/_/g, ""));
+      const fanout = Number(opts.timeout);
+      if (!Number.isFinite(fanout) || fanout <= 0 || !Number.isFinite(waitMs)) return false;
+      return fanout + aggReserveOf(opts.dual_review, fanout) + 90_000 <= waitMs;
+    });
   t("聚合 fallback 不含主编码模型（禁止作者自审，锁结构不锁型号）",
     () => {
       const a = opts.dual_review.aggregator_fallbacks || [];
@@ -304,6 +349,55 @@ try {
   t("moa 路由兜底明细同时保留（诊断用）", () => /路由兜底：.*agg-primary/.test(moaOut));
   moaServer.closeAllConnections?.();
   await new Promise((resolve) => moaServer.close(resolve));
+
+  // ── moa 401 早停（2026-12-23 查漏，与 dual-review askRoute 同口径）：同 key 失效不续试后续候选/保底窗 ──
+  const moa401Seen = [];
+  const moa401Server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      let model = "";
+      try { model = JSON.parse(body)?.model ?? ""; } catch { /* 忽略 */ }
+      moa401Seen.push(model);
+      if (model === "ref-a" || model === "agg-primary") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "invalid api key" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "参考观点" } }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((resolve) => moa401Server.listen(0, "127.0.0.1", resolve));
+  const moa401Port = moa401Server.address().port;
+  const moa401CfgDir = path.join(tmpData, "cfg-moa401");
+  fs.mkdirSync(moa401CfgDir, { recursive: true });
+  process.env.KILO_CONFIG_DIR = moa401CfgDir;
+  fs.writeFileSync(path.join(moa401CfgDir, "kilo.json"), JSON.stringify({
+    provider: { openllamas: { options: {
+      baseURL: `http://127.0.0.1:${moa401Port}`,
+      timeout: 20000,
+      chunkTimeout: 5000,
+      moa: {
+        references: ["ref-a", "ref-b"],
+        reference_fallbacks: ["ref-fb"],
+        aggregator: "agg-primary",
+        aggregator_fallbacks: ["agg-fb"],
+      },
+    } } },
+  }));
+  const moa401Mod = await bundle(path.join(ROOT, "plugin", "moa.ts"));
+  const moa401Out = await (await moa401Mod.Moa({}))?.tool?.moa.execute({ task: "401 早停测试" });
+  t("moa 401 早停：参考席与聚合席 401 均不续试 fallback（不空烧）",
+    () => !moa401Seen.includes("ref-fb") && !moa401Seen.includes("agg-fb") &&
+      moa401Seen.filter((m) => m === "agg-primary").length === 1 &&
+      moa401Seen.filter((m) => m === "ref-a").length === 1);
+  t("moa 401 早停：错误计数只报实际尝试数并保留参考视角",
+    () => /聚合失败（已试 1 个模型）/.test(moa401Out) && /参考观点/.test(moa401Out));
+  moa401Server.closeAllConnections?.();
+  await new Promise((resolve) => moa401Server.close(resolve));
 
   // ── moa 视角分工（2026-11-23 多模型视角互补增强）：≥2 参考席各领不同指定视角 lens，
   //    聚合保留分歧；diversify:false / 单席 / perspectives 缺省回退内置三条（图纸必修①）。──
@@ -1084,8 +1178,9 @@ try {
     () => bndOn.seen.length === 4 && bndOn.seen.some((r) => r.model === "b-ok") &&
       bndOn.seen.find((r) => r.model === "agg-x")?.prompt.includes("边界视角审查结论") &&
       bndOn.seen.find((r) => r.model === "agg-x")?.prompt.includes("边界未发现实质问题"));
-  t("boundary 启用：输出头含边界席与原始结论段",
-    () => /× b-ok 边界 → agg-x 裁决/.test(bndOn.out) && bndOn.out.includes("### 边界\n边界未发现实质问题"));
+  t("boundary 启用：输出头含边界席与原始结论段，附录前有独立 H2 协议边界",
+    () => /× b-ok 边界 → agg-x 裁决/.test(bndOn.out) && bndOn.out.includes("### 边界\n边界未发现实质问题") &&
+      /## 原始结论\n\n<details><summary>原始结论<\/summary>/.test(bndOn.out));
 
   const bndFail = await runBnd({ ...bndBase, boundary: "b-fail" });
   t("boundary 失败不短路正反：裁决仍落地 + 缺席显式标注（图纸必修③⑤）",
@@ -1147,10 +1242,10 @@ try {
     const p = BOUNDARY_PROMPT("素材", "t");
     return p.includes("边界条件") && p.includes("安全") && p.includes("回归");
   });
-  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2、dr-2026-12-22.3、dr-2026-12-22.4、dr-2026-12-22.5、dr-2026-12-22.6）──
-  t("审查器版本递增到 dr-2026-12-22.6（十二/十三轮裁决解析口径变更，旧缓存失效）",
-    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-22.6" &&
-      fpOff.startsWith("v=dr-2026-12-22.6|"));
+  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2、dr-2026-12-22.3、dr-2026-12-22.4、dr-2026-12-22.5、dr-2026-12-22.6）／审查口径统一（dr-2026-12-23.1）／原始结论 H2 边界（dr-2026-12-24.1）──
+  t("审查器版本递增到 dr-2026-12-24.1（原始结论 H2 边界 + 必修段 details 口径变更，旧缓存失效）",
+    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-24.1" &&
+      fpOff.startsWith("v=dr-2026-12-24.1|"));
   t("各席一致硬条款：仅三类必修 / 证据形式·措辞·报告结构·偏好·非必需测试只建议 / 已关闭项须新证据重开 / 不可判定不计覆盖不单独必修 / 无法裁决不写通过 / 裁决段仅裁决席输出", () => {
     const agg = AGGREGATE_PROMPT("素材", "正", "反", tagX);
     const all = [POSITIVE_PROMPT("素材", "t"), NEGATIVE_PROMPT("素材", "t"), agg, BOUNDARY_PROMPT("素材", "t")];
@@ -1167,6 +1262,17 @@ try {
   t("AGGREGATE 依据段要求报告不可判定条目数（逐项计数，无则写 0）", () => {
     const p = AGGREGATE_PROMPT("素材", "正", "反", tagX);
     return p.includes("不可判定") && p.includes("条目数") && p.includes("逐项计数") && p.includes("无则写 0");
+  });
+  t("AGGREGATE 覆盖裁决：证据锚定 + 盲区/截断无法核实者维持不可判定且不得升级必须修复", () => {
+    const p = AGGREGATE_PROMPT("素材", "正", "反", tagX);
+    return p.includes("覆盖裁决") && p.includes("证据锚定") &&
+      p.includes("维持「不可判定」") && p.includes("不得升级为必须修复项") &&
+      p.includes("每条必须修复项须注明代码/素材证据位置");
+  });
+  t("POSITIVE 覆盖对照：缺失须可见证据，截断/盲区不可核实标不可判定不得判缺失", () => {
+    const p = POSITIVE_PROMPT("素材", "t");
+    return p.includes("可见证据依据") && p.includes("不得据不可见内容判缺失") &&
+      p.includes("覆盖对照") && p.includes("不得静默漏项");
   });
 
   const sessionCalls = [];

@@ -82,7 +82,40 @@ IVAC_PAGES=20000   # incremental_vacuum 每次回收页数（4096B×20000≈80MB
 IVAC_ROUNDS=20     # 显式/意图模式的回收趟数上限；默认自动模式按实际 freelist 计算（20..100）
 IVAC_ROUNDS_AUTO=1 # 未显式传 --ivac-rounds / 未消费 reclaim-intent 时，避免固定 20 趟残留 GB 级空闲页
 
-usage() { sed -n '/^# 用法：/,/^#   .\/db-maintain.sh --ivac-rounds/p' "$0" | sed 's/^# \{0,1\}//'; }
+# 纯 bash 输出用法段（2026-12-24 提速）：旧实现 `sed | sed` 每次 --help 起 2 个进程。
+# 语义同旧 sed：从 `# 用法：` 行起至 `#   ./db-maintain.sh --ivac-rounds` 行（含）止，去掉行首 `# ` 或 `#`。
+# 兜底字面量与上方文件头用法段逐字节一致：供 `bash -s`（stdin 执行时 $0/BASH_SOURCE 指向 bash 本体）
+# 或源文件不可读时输出，绝不允许 --help 静默 exit 0 却零输出。
+USAGE_FALLBACK='用法：
+  ./db-maintain.sh               清理（默认保留最近 30 天会话）
+  ./db-maintain.sh --days N      自定义保留天数
+  ./db-maintain.sh --status      只读体检，不动数据
+  ./db-maintain.sh --no-vacuum   只 DELETE 不做 VACUUM（短锁，适合 Kilo 仍在运行）
+  ./db-maintain.sh --force       检测到其它 kilo 写者时仍执行 VACUUM（默认拒绝）
+  ./db-maintain.sh --batch N     调整 event 每批删除行数（默认 20000）
+  ./db-maintain.sh --batch-msg N 调整 message 每批删除行数（默认 2000，级联 part 更重）
+  ./db-maintain.sh --batch-part N 调整所有孤儿子表每批删除行数（默认 2000，part 表达式索引最重）
+  ./db-maintain.sh --ivac N      调整 incremental_vacuum 每次回收页数（默认 20000=80MB）
+  ./db-maintain.sh --ivac-rounds N 调整回收趟数上限（缺省按 freelist 自动计算并夹到 20..100）'
+usage() {
+  local src="${BASH_SOURCE[0]//\\//}" on=0 printed=0 line
+  case "${src##*/}" in bash|bash.exe|sh) src="" ;; esac
+  if [ -n "$src" ] && [ -f "$src" ] && [ -r "$src" ]; then
+    while IFS= read -r line; do
+      if [ "$on" = "0" ]; then
+        case "$line" in '# 用法：'*) on=1 ;; *) continue ;; esac
+      fi
+      case "$line" in
+        '# '*) printf '%s\n' "${line#"# "}" ;;
+        '#'*)  printf '%s\n' "${line#"#"}" ;;
+        *)     printf '%s\n' "$line" ;;
+      esac
+      printed=1
+      case "$line" in '#   ./db-maintain.sh --ivac-rounds'*) break ;; esac
+    done < "$src"
+  fi
+  [ "$printed" = "1" ] || printf '%s\n' "$USAGE_FALLBACK"
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -103,7 +136,8 @@ done
 
 # 参数校验：--days 0 会把 cutoff=now 导致删光含当日的全部 message；
 # --batch 0 会让 DELETE ... LIMIT 0 删零行却进入死循环（before>0, after==before）。
-validate_int() { echo "$1" | grep -qE '^[0-9]+$' && [ "$1" -ge "$2" ]; }
+# 纯 bash 校验（旧写法每参数起一个 grep 进程；6 个参数 × ~50ms）：
+validate_int() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge "$2" ]; }
 validate_int "$DAYS" 1       || { echo "FAIL: --days 必须是 ≥1 的整数（0 会删光所有消息）" >&2; exit 2; }
 validate_int "$BATCH_EVENT" 1 || { echo "FAIL: --batch 必须是 ≥1 的整数" >&2; exit 2; }
 validate_int "$BATCH_MSG" 1   || { echo "FAIL: --batch-msg 必须是 ≥1 的整数" >&2; exit 2; }
@@ -136,10 +170,23 @@ run_timeout() {
 }
 
 # 文件字节数（macOS 适配）：GNU stat 用 -c %s，BSD/macOS stat 用 -f %z；二者不通用。
+# 2026-12-24 提速：不存在的文件直接 0（旧写法缺失文件要起两次失败的 stat）；GNU/BSD 风格在父 shell
+# 启动时预探测一次（size_bytes 调用点多为 $(size_bytes ...) 子 shell，内部赋值不会回传父 shell，
+# 故必须在顶层预填 STAT_STYLE 缓存才会生效）。
+STAT_STYLE=""
+if stat -c %s /dev/null >/dev/null 2>&1; then STAT_STYLE=c
+elif stat -f %z /dev/null >/dev/null 2>&1; then STAT_STYLE=f; fi
 size_bytes() {
   local n
-  n="$(stat -c %s "$1" 2>/dev/null)" && { printf '%s' "$n"; return 0; }
-  n="$(stat -f %z "$1" 2>/dev/null)" && { printf '%s' "$n"; return 0; }
+  [ -n "$1" ] && [ -e "$1" ] || { echo 0; return 0; }
+  if [ -z "$STAT_STYLE" ]; then
+    if n="$(stat -c %s "$1" 2>/dev/null)"; then STAT_STYLE=c; else STAT_STYLE=f; fi
+  fi
+  if [ "$STAT_STYLE" = "c" ]; then
+    n="$(stat -c %s "$1" 2>/dev/null)" && { printf '%s' "$n"; return 0; }
+  else
+    n="$(stat -f %z "$1" 2>/dev/null)" && { printf '%s' "$n"; return 0; }
+  fi
   echo 0
 }
 
@@ -177,13 +224,29 @@ if ! run_timeout 600 "$EXT" db "SELECT COUNT(*) FROM sqlite_master" --format tsv
   exit 1
 fi
 
+# 2026-12-24 提速：q/qs 的 CLI 输出改落临时文件再用 bash 内建 `$(<file)` 读回（与命令替换同样剥尾换行）。
+# 旧写法 `out="$(run_timeout ...)"` 每次调用多 fork 一个子 shell（MSYS fork 实测 ~30-40ms × 30+ 次/轮）；
+# 结果写全局 _QOUT（q 不再打印 stdout），调用方直接用 _QOUT，省掉调用点的 $(...) 子 shell。
+# 临时文件用 mktemp 原子独占创建（不可预测名，防共享 /tmp 预创建抢占/符号链接竞态），每次运行仅起一次
+# 进程（相对一轮 30+ 次 q 调用可忽略）；mktemp 缺失或 TMPDIR 不可写时回退 ""（走下方命令替换分支）。
+_Q_TMP="$(umask 077; mktemp "${TMPDIR:-/tmp}/kilo-db-maintain.qout.XXXXXX" 2>/dev/null || true)"
+if [ -z "$_Q_TMP" ] || [ -L "$_Q_TMP" ] || [ ! -f "$_Q_TMP" ]; then _Q_TMP=""; fi
+trap 'if [ -n "${_Q_TMP:-}" ]; then rm -f "$_Q_TMP" 2>/dev/null || true; fi' EXIT
+
 # 单条语句：退出码即真相（失败时把 CLI 的真实错误写到 stderr，去掉 ANSI 与 Bun 栈帧噪声）
+# 成功时输出在全局 _QOUT（调用方不再用 $(q ...) 捕获）。
 q() {
-  local out rc=0
-  out="$(run_timeout 600 "$EXT" db "$1" --format tsv --pure 2>&1)" || rc=$?
+  local rc=0 out
+  if [ -n "$_Q_TMP" ] && : >"$_Q_TMP" 2>/dev/null; then
+    run_timeout 600 "$EXT" db "$1" --format tsv --pure >"$_Q_TMP" 2>&1 || rc=$?
+    _QOUT="$(<"$_Q_TMP")"
+  else
+    out="$(run_timeout 600 "$EXT" db "$1" --format tsv --pure 2>&1)" || rc=$?
+    _QOUT="$out"
+  fi
   if [ "$rc" -ne 0 ]; then
     echo "  FAIL: $1" >&2
-    printf '%s\n' "$out" \
+    printf '%s\n' "$_QOUT" \
       | sed 's/\x1b\[[0-9;]*m//g' \
       | grep -v '^[[:space:]]*at ' \
       | grep -v '^[[:space:]]*[0-9]*[[:space:]]*|' \
@@ -192,20 +255,39 @@ q() {
       | head -3 >&2 || true
     return "$rc"
   fi
-  printf '%s\n' "$out"
+}
+
+# 纯 bash 数值解析助手（2026-12-24 提速）：旧写法 `printf | tail -n1 | tr -d '\r' | awk '{print $1+0}'`
+# 每处每次调用起 3 个进程；Windows/MSYS 实测单次进程创建 ~50-60ms，一轮维护的计数/PRAGMA 解析累计数秒。
+# 等价语义（结果写全局 _INT，不建子 shell）：取输出最后一行 → 去掉所有 \r → 取首个空白分隔字段 →
+# 以数字开头的取十进制前缀（等价 awk `$1+0`，去前导零），否则 0。
+# COUNT(*)/PRAGMA page_count/freelist_count/page_size/auto_vacuum 恒为非负整数。
+_set_int() {
+  local s="$1" d
+  s="${s%$'\n'}"
+  s="${s##*$'\n'}"
+  s="${s//$'\r'/}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%%[[:space:]]*}"
+  case "$s" in
+    [0-9]*) d="${s%%[!0-9]*}" ;;
+    *) d="" ;;
+  esac
+  if [ -n "$d" ]; then _INT=$((10#$d)); else _INT=0; fi
 }
 
 # 标量计数（--format tsv 的第一行是列名，取最后一行为值）
 # q 失败必须向上传播：delete_batched 依赖它，绝不能把「查询失败」当成「0 行」。
+# 结果写全局 _CNT（不再打印，调用方零子 shell 读取；旧写法 $(cnt ...) 每次多 fork 一个子 shell）。
 cnt() {
-  local out
-  out=$(q "SELECT COUNT(*) c FROM $1") || return 1
-  printf '%s\n' "$out" | tail -n1 | tr -d '\r' | awk '{print $1+0}'
+  q "SELECT COUNT(*) c FROM $1" || return 1
+  _set_int "$_QOUT"
+  _CNT=$_INT
 }
 cnt_where() {
-  local out
-  out=$(q "SELECT COUNT(*) c FROM $1 WHERE $2") || return 1
-  printf '%s\n' "$out" | tail -n1 | tr -d '\r' | awk '{print $1+0}'
+  q "SELECT COUNT(*) c FROM $1 WHERE $2" || return 1
+  _set_int "$_QOUT"
+  _CNT=$_INT
 }
 
 # sqlite3 直连（2026-10-08 专项）：kilo db CLI 每次调用是独立连接，且实测不持久化
@@ -262,8 +344,13 @@ qs() {
     echo "  FAIL: sqlite3 不可用: $1" >&2
     return 3
   fi
-  local out rc=0
-  out="$(run_timeout 600 "$SQLITE3_BIN" "$DB" "$1" 2>&1)" || rc=$?
+  local rc=0 out
+  if [ -n "$_Q_TMP" ] && : >"$_Q_TMP" 2>/dev/null; then
+    run_timeout 600 "$SQLITE3_BIN" "$DB" "$1" >"$_Q_TMP" 2>&1 || rc=$?
+    out="$(<"$_Q_TMP")"
+  else
+    out="$(run_timeout 600 "$SQLITE3_BIN" "$DB" "$1" 2>&1)" || rc=$?
+  fi
   if [ "$rc" -ne 0 ]; then
     echo "  FAIL(sqlite3): $1" >&2
     printf '%s\n' "$out" | head -3 >&2
@@ -272,32 +359,83 @@ qs() {
   printf '%s\n' "$out"
 }
 
-gb() { awk -v b="$1" 'BEGIN{printf "%.2f", b/1073741824}'; }
+# 纯 bash GB 格式化（2026-12-24 提速；旧写法每次起一个 awk 进程 ~50ms，一轮 5 次 ≈0.25s）：
+# 按字节四舍五入到 0.01 GB，精确半分位取偶（round-half-even，与 awk printf "%.2f" 实测一致：
+# 0.125→0.12 / 0.375→0.38 / 0.625→0.62），非数字输入按 0。
+# 结果写全局 _GB（不打印）：调用方零子 shell 读取（旧写法 $(gb ...) 每次多 fork 一个子 shell）。
+gb() {
+  local b="${1:-0}" cents r
+  case "$b" in ''|*[!0-9]*) b=0 ;; esac
+  cents=$(( (b * 100) / 1073741824 ))
+  r=$(( (b * 100) % 1073741824 ))
+  if [ "$r" -gt 536870912 ] || { [ "$r" -eq 536870912 ] && [ $(( cents % 2 )) -ne 0 ]; }; then
+    cents=$(( cents + 1 ))
+  fi
+  _GB="$(( cents / 100 )).$(printf '%02d' $(( cents % 100 )))"
+}
+
+# memory 目录文件计数（2026-12-24 提速）：旧写法 find|wc|tr 每次 3 个进程。
+# 支持 globstar 的 bash（4.0+：Git Bash 5.x / Linux）直接用 `**/*` 计数；bash 3.2（macOS 自带）
+# 无 globstar → 回退 find。两者都不递归跟随符号链接目录（同 find -P）。
+_mem_files_count() {
+  local n=0 f
+  if shopt -s globstar 2>/dev/null; then
+    shopt -s dotglob nullglob
+    for f in "$HOME/.local/share/kilo/memory"/**/*; do
+      if [ -f "$f" ] && [ ! -L "$f" ]; then n=$(( n + 1 )); fi
+    done
+    shopt -u globstar dotglob nullglob
+    printf '%s' "$n"
+  else
+    find "$HOME/.local/share/kilo/memory" -type f 2>/dev/null | wc -l | tr -d ' '
+  fi
+}
 
 # 写者检测：VACUUM 在 Kilo 存活时执行会长时间占锁、打断并发会话
 # KILO_WRITERS 显式注入：仅供离线回归桩使用（测试机可能没有 kilo 进程，无法稳定触发门禁）
+# 2026-12-24 提速：pgrep 输出行数用 bash 计数（省 wc|tr）；tasklist 加 /FI 只查 kilo.exe 并用
+# bash 计数（旧版全量 tasklist + grep -ic 实测 ~410ms/次，/FI 过滤 ~170ms；MSYS/Cygwin 下 /FI
+# 会被路径转换，必须写 //FI）。过滤后的行只可能是 kilo.exe 行，与旧 grep -ic 'kilo\.exe' 等价。
+# 注意：调用方均以 $(writers) 子 shell 调用，函数内缓存变量不会回传父 shell（死缓存已移除）；
+# 复用由调用处在同一检查点取一次赋给变量实现，VACUUM 前后各查一次仍是刻意设计（清理期间可能启动 Kilo）。
 writers() {
   if [ -n "${KILO_WRITERS:-}" ]; then echo "$KILO_WRITERS"; return; fi
   if command -v pgrep >/dev/null 2>&1; then
-    local n
-    n=$(pgrep -x kilo 2>/dev/null | wc -l | tr -d ' \r' || true)
-    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    local out n=0 _l
+    out=$(pgrep -x kilo 2>/dev/null || true)
+    if [ -n "$out" ]; then
+      while IFS= read -r _l; do n=$(( n + 1 )); done <<< "$out"
+    fi
     if [ "$n" -gt 0 ]; then echo "$n"; return; fi
   fi
   if command -v tasklist >/dev/null 2>&1; then
-    tasklist 2>/dev/null | grep -ic 'kilo\.exe' || true
+    local _l _c=0 tl
+    local -a _tl_args
+    case "${OSTYPE:-}" in
+      msys*|cygwin*) _tl_args=(//FI "IMAGENAME eq kilo.exe" //NH) ;;
+      *)             _tl_args=(/FI "IMAGENAME eq kilo.exe" /NH) ;;
+    esac
+    tl=$(tasklist "${_tl_args[@]}" 2>/dev/null || true)
+    if [ -n "$tl" ]; then
+      while IFS= read -r _l; do
+        case "$_l" in *[kK][iI][lL][oO].[eE][xX][eE]*) _c=$(( _c + 1 )) ;; esac
+      done <<< "$tl"
+    fi
+    echo "$_c"
   else
     echo 0
   fi
 }
 
 echo "== kilo.db 体检 =="
-echo "  文件: $DB  ($(gb "$(size_bytes "$DB")") GB, WAL $(gb "$(size_bytes "$DB-wal")") GB)"
-echo "  event:      $(cnt event) rows"
-echo "  part:       $(cnt part) rows"
-echo "  message:    $(cnt message) rows"
-echo "  session:    $(cnt session) rows"
-echo "  credential: $(cnt credential) rows (protected)"
+_b=$(size_bytes "$DB"); _w=$(size_bytes "$DB-wal")
+gb "$_b"; _gb_db=$_GB; gb "$_w"; _gb_wal=$_GB
+echo "  文件: $DB  ($_gb_db GB, WAL $_gb_wal GB)"
+cnt event || _CNT=""; echo "  event:      $_CNT rows"
+cnt part || _CNT=""; echo "  part:       $_CNT rows"
+cnt message || _CNT=""; echo "  message:    $_CNT rows"
+cnt session || _CNT=""; echo "  session:    $_CNT rows"
+cnt credential || _CNT=""; echo "  credential: $_CNT rows (protected)"
 echo "  kilo 写者:  $(writers) 个进程"
 
 # 可回收空间：--no-vacuum 只 DELETE 不缩文件，删除后的空闲页留在库里（freelist）。
@@ -308,18 +446,33 @@ echo "  kilo 写者:  $(writers) 个进程"
 # （体检是增强信息，不能反过来变成新的单点故障）。失败时 $(...) 产出**空串**而非 0：
 # 空串进 `[ -gt 0 ]` 会打 integer expression expected 噪声，故 awk 前先兜底空输入，
 # 保证 PAGE_COUNT 恒为数字（失败=0 → 整块静默跳过）。
-read_pragma() { q "$1" | tail -n1 | tr -d '\r' | awk '$1 ~ /^[0-9]+$/ {print $1+0; found=1} END{if(!found)exit 1}'; }
-PAGE_COUNT=$(read_pragma 'PRAGMA page_count') || PAGE_COUNT=0
-FREE_COUNT=$(read_pragma 'PRAGMA freelist_count') || FREE_COUNT=0
-PAGE_SIZE=$(read_pragma 'PRAGMA page_size') || PAGE_SIZE=0
+# 读 PRAGMA 标量（纯 bash 零进程，2026-12-24）：取最后一行首字段，必须纯数字（否则返回 1、无输出）；
+# q 失败同样返回 1、无输出——等价旧管道 `q | tail -n1 | tr -d '\r' | awk '$1 ~ /^[0-9]+$/ {print $1+0; found=1} END{if(!found)exit 1}'`。
+# 结果写全局 _PRAGMA（不打印；调用方零子 shell 读取，旧写法 $(read_pragma ...) 每次多 fork 一个子 shell）。
+read_pragma() {
+  local s f
+  _PRAGMA=""
+  q "$1" || return 1
+  s="$_QOUT"
+  s="${s%$'\n'}"
+  s="${s##*$'\n'}"
+  s="${s//$'\r'/}"
+  f="${s#"${s%%[![:space:]]*}"}"
+  f="${f%%[[:space:]]*}"
+  case "$f" in ''|*[!0-9]*) return 1 ;; esac
+  _PRAGMA="$((10#$f))"
+}
+read_pragma 'PRAGMA page_count' || _PRAGMA=0; PAGE_COUNT=$_PRAGMA
+read_pragma 'PRAGMA freelist_count' || _PRAGMA=0; FREE_COUNT=$_PRAGMA
+read_pragma 'PRAGMA page_size' || _PRAGMA=0; PAGE_SIZE=$_PRAGMA
 # auto_vacuum 模式（2026-10-08 引导死锁自诊断）：0=none（空闲页进 freelist 后永不自动归还，
 # 库只增不缩）/ 2=incremental（空闲页可被 incremental_vacuum 短锁增量回收，Kilo 在跑也安全）。
 # 体检即读出，供下方 --status 与 run 模式 SKIP_VACUUM 段判断是否处于「引导死锁」态。
-AV_MODE=$(read_pragma 'PRAGMA auto_vacuum') || AV_MODE=0
+read_pragma 'PRAGMA auto_vacuum' || _PRAGMA=0; AV_MODE=$_PRAGMA
 if [ "$PAGE_COUNT" -gt 0 ] && [ "$PAGE_SIZE" -gt 0 ]; then
-  FREE_GB=$(awk -v f="$FREE_COUNT" -v s="$PAGE_SIZE" 'BEGIN{printf "%.2f", f*s/1073741824}')
-  USED_GB=$(awk -v c="$PAGE_COUNT" -v f="$FREE_COUNT" -v s="$PAGE_SIZE" 'BEGIN{printf "%.2f", (c-f)*s/1073741824}')
-  FREE_PCT=$(awk -v f="$FREE_COUNT" -v c="$PAGE_COUNT" 'BEGIN{printf "%d", (c>0?100*f/c:0)}')
+  gb $(( FREE_COUNT * PAGE_SIZE )); FREE_GB=$_GB
+  gb $(( (PAGE_COUNT - FREE_COUNT) * PAGE_SIZE )); USED_GB=$_GB
+  FREE_PCT=$(( PAGE_COUNT > 0 ? 100 * FREE_COUNT / PAGE_COUNT : 0 ))
   echo "  可回收:     ${FREE_GB} GB 空闲页 / ${USED_GB} GB 有效页（空闲占比 ${FREE_PCT}%）"
 fi
 echo "  auto_vacuum: ${AV_MODE:-?}  $([ "${AV_MODE:-0}" = "2" ] && echo '(incremental：空闲页可短锁增量回收)' || echo '(none：空闲页永不自动归还，需一次性 VACUUM 引导为 2)')"
@@ -356,20 +509,28 @@ clear_bootstrap_flag() { rm -f "$FLAG_FILE" 2>/dev/null || true; }
 # KILO_MAINT_STATS=1 显式开启（离线回归注入用）。
 write_stats() {
   mkdir -p "$MAINT_DIR" 2>/dev/null || return 0
-  local prev_bytes prev_at prev_free prev_streak
-  prev_bytes=$(sed -n 's/^dbBytes=//p' "$STATS_FILE" 2>/dev/null | tail -1 | tr -d '\r' || true)
-  prev_at=$(sed -n 's/^updatedAt=//p' "$STATS_FILE" 2>/dev/null | tail -1 | tr -d '\r' || true)
-  prev_free=$(sed -n 's/^freeBytes=//p' "$STATS_FILE" 2>/dev/null | tail -1 | tr -d '\r' || true)
-  prev_streak=$(sed -n 's/^failStreak=//p' "$STATS_FILE" 2>/dev/null | tail -1 | tr -d '\r' || true)
+  local prev_bytes="" prev_at="" prev_free="" prev_streak="" line
+  # 纯 bash 读上一轮快照（2026-12-24 提速；旧写法 4 条 sed|tail|tr 管道 = 12 个进程/轮）：同 key 取最后一次出现。
+  if [ -r "$STATS_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line//$'\r'/}"
+      case "$line" in
+        dbBytes=*)    prev_bytes="${line#dbBytes=}" ;;
+        updatedAt=*)  prev_at="${line#updatedAt=}" ;;
+        freeBytes=*)  prev_free="${line#freeBytes=}" ;;
+        failStreak=*) prev_streak="${line#failStreak=}" ;;
+      esac
+    done < "$STATS_FILE"
+  fi
   case "$prev_bytes" in ''|*[!0-9]*) prev_bytes=""; prev_at="" ;; esac
   case "$prev_free"   in ''|*[!0-9]*) prev_free="" ;; esac
   case "$prev_streak" in ''|*[!0-9]*) prev_streak=0 ;; esac
   local bytes pc fc ps av w at free last_result fail_streak failed_at stats_ok=0 stats_read_failed=0
   bytes=$(size_bytes "$DB")
-  pc=$(read_pragma 'PRAGMA page_count') || { pc=0; stats_read_failed=1; }
-  fc=$(read_pragma 'PRAGMA freelist_count') || { fc=0; stats_read_failed=1; }
-  ps=$(read_pragma 'PRAGMA page_size') || { ps=0; stats_read_failed=1; }
-  av=$(read_pragma 'PRAGMA auto_vacuum') || { av=""; stats_read_failed=1; }
+  if read_pragma 'PRAGMA page_count'; then pc=$_PRAGMA; else pc=0; stats_read_failed=1; fi
+  if read_pragma 'PRAGMA freelist_count'; then fc=$_PRAGMA; else fc=0; stats_read_failed=1; fi
+  if read_pragma 'PRAGMA page_size'; then ps=$_PRAGMA; else ps=0; stats_read_failed=1; fi
+  if read_pragma 'PRAGMA auto_vacuum'; then av=$_PRAGMA; else av=""; stats_read_failed=1; fi
   w=$(writers)
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   free=$(( fc * ps ))
@@ -384,7 +545,7 @@ write_stats() {
     printf 'updatedAt=%s\ndbBytes=%s\n' "$at" "$bytes"
     printf 'freeBytes=%s\nfreePct=%s\nautoVacuum=%s\nwriters=%s\n' \
       "$free" \
-      "$(awk -v f="$fc" -v c="$pc" 'BEGIN{printf "%d",(c>0?100*f/c:0)}')" \
+      "$(( pc > 0 ? 100 * fc / pc : 0 ))" \
       "$av" "$w"
     printf 'lastResult=%s\nfailStreak=%s\nfailedAt=%s\n' "$last_result" "$fail_streak" "$failed_at"
   } > "$STATS_FILE.tmp" 2>/dev/null && mv "$STATS_FILE.tmp" "$STATS_FILE" 2>/dev/null && stats_ok=1 \
@@ -395,12 +556,20 @@ write_stats() {
     local hist_free="null"
     if [ "$stats_read_failed" = "0" ]; then hist_free="$free"; fi
     printf '{"at":"%s","dbBytes":%s,"freeBytes":%s}\n' "$at" "$bytes" "$hist_free" >> "$STATS_HISTORY_FILE" 2>/dev/null || true
-    local lines
-    lines=$(wc -l < "$STATS_HISTORY_FILE" 2>/dev/null | tr -d ' ' || true)
-    if [ "${lines:-0}" -gt "$STATS_HISTORY_MAX" ] 2>/dev/null; then
-      tail -n "$STATS_HISTORY_MAX" "$STATS_HISTORY_FILE" > "$STATS_HISTORY_FILE.tmp" 2>/dev/null \
-        && mv "$STATS_HISTORY_FILE.tmp" "$STATS_HISTORY_FILE" 2>/dev/null \
-        || rm -f "$STATS_HISTORY_FILE.tmp" 2>/dev/null || true
+    # 有界保留（纯 bash，2026-12-24 提速；旧写法 wc|tr + tail = 3 个进程/轮）：读入后仅保留末 STATS_HISTORY_MAX 行
+    local -a hist
+    hist=()
+    local hi=0
+    if [ -f "$STATS_HISTORY_FILE" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do hist[$hi]="$line"; hi=$(( hi + 1 )); done < "$STATS_HISTORY_FILE"
+    fi
+    if [ "$hi" -gt "$STATS_HISTORY_MAX" ]; then
+      local hs=$(( hi - STATS_HISTORY_MAX ))
+      if { for (( ; hs < hi; hs++ )); do printf '%s\n' "${hist[$hs]}"; done; } > "$STATS_HISTORY_FILE.tmp" 2>/dev/null; then
+        mv "$STATS_HISTORY_FILE.tmp" "$STATS_HISTORY_FILE" 2>/dev/null || rm -f "$STATS_HISTORY_FILE.tmp" 2>/dev/null || true
+      else
+        rm -f "$STATS_HISTORY_FILE.tmp" 2>/dev/null || true
+      fi
     fi
   fi
   return 0
@@ -457,7 +626,8 @@ VACUUM_MIN_PCT="${VACUUM_MIN_PCT:-25}"
 if [ "$MODE" = "status" ]; then
   # --status 是人工体检入口，必须覆盖 quick_check 不验证的索引内容/UNIQUE 一致性；
   # 大库虽比 quick_check 慢，但不能把损坏索引报成 ok。运行期仍按「每日 quick、周日 full」。
-  QC_OUT="$(q 'PRAGMA integrity_check' | tail -n1 | tr -d '\r')" || QC_OUT=''
+  q 'PRAGMA integrity_check' && QC_OUT="$_QOUT" || QC_OUT=''
+  QC_OUT="${QC_OUT%$'\n'}"; QC_OUT="${QC_OUT##*$'\n'}"; QC_OUT="${QC_OUT//$'\r'/}"
   if [ "$QC_OUT" = "ok" ]; then
     echo "  integrity:  ok (full)"
   else
@@ -481,9 +651,10 @@ if [ "$MODE" = "status" ]; then
     echo "  自愈 flag:   vacuum-needed.flag 存在（$(sed -n 's/^unresolvedSince=//p' "$FLAG_FILE" | tail -1) 起）——登录自愈将自动离线引导"
   fi
   if [ "$DO_VACUUM" = "1" ] && [ "$IS_LIVE" = "1" ]; then
-    if [ "$(writers)" -gt 0 ] && [ "${AV_MODE:-0}" = "2" ]; then
+    w_st=$(writers)
+    if [ "$w_st" -gt 0 ] && [ "${AV_MODE:-0}" = "2" ]; then
       echo "  维护建议:   Kilo 有写者 → 全量 VACUUM 跳过；auto_vacuum=2 已启用，每日维护会在线增量回收（无需关闭 Kilo）"
-    elif [ "$(writers)" -gt 0 ]; then
+    elif [ "$w_st" -gt 0 ]; then
       echo "  维护建议:   Kilo 有写者 → VACUUM 自动跳过；auto_vacuum≠2，引导死锁将由登录自愈自动处理（无需人工）"
     elif [ "${FREE_PCT:-0}" -ge "$VACUUM_MIN_PCT" ]; then
       echo "  维护建议:   空闲占比 ${FREE_PCT}% ≥ ${VACUUM_MIN_PCT}% 且无写者 → 现在跑 ./db-maintain.sh 可回收 ${FREE_GB} GB"
@@ -501,8 +672,12 @@ fi
 # 独占锁只有 VACUUM 需要；分批 DELETE 用短事务，Kilo 活着是安全的。
 # --force：显式要求即使有写者也要 VACUUM。
 SKIP_VACUUM=0
-if [ "$DO_VACUUM" = "1" ] && [ "$FORCE" != "1" ] && [ "$IS_LIVE" = "1" ] && [ "$(writers)" -gt 0 ]; then
-  echo "  跳过 VACUUM：检测到 $(writers) 个 kilo 进程在跑（独占锁会让在跑的会话写库失败）——"
+W_BEFORE=""
+if [ "$DO_VACUUM" = "1" ] && [ "$FORCE" != "1" ] && [ "$IS_LIVE" = "1" ]; then
+  W_BEFORE=$(writers)
+fi
+if [ "$DO_VACUUM" = "1" ] && [ "$FORCE" != "1" ] && [ "$IS_LIVE" = "1" ] && [ "${W_BEFORE:-0}" -gt 0 ] 2>/dev/null; then
+  echo "  跳过 VACUUM：检测到 ${W_BEFORE} 个 kilo 进程在跑（独占锁会让在跑的会话写库失败）——"
   echo "  本轮只做 DELETE 清理 + WAL checkpoint；空闲页留在库里，等无写者时再回收。" >&2
   # 引导死锁告警（2026-10-08）：auto_vacuum≠2 时 incremental_vacuum 是 no-op，本轮 DELETE 释放的
   # 空闲页没有任何自动回收者 → 库单调膨胀。必须一次性离线 VACUUM 引导 auto_vacuum=2；已是 2
@@ -537,6 +712,16 @@ INTEGRITY_FAILED=0   # 区分“清理语句失败”与“库完整性异常”
 # 超阈值只告警不中断（已提交的批次是有效进展，可重跑收敛）。
 now_ms() {
   local ns
+  # bash 5+ 自带 EPOCHREALTIME（秒.微秒）：零进程（2026-12-24）；bash 3.2（macOS 自带）回退 date。
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    case "$EPOCHREALTIME" in
+      *.[0-9][0-9][0-9][0-9][0-9][0-9])
+        ns="${EPOCHREALTIME/./}"
+        echo $(( 10#$ns / 1000 ))
+        return 0
+        ;;
+    esac
+  fi
   ns=$(date +%s%N 2>/dev/null || true)
   case "$ns" in
     ''|*[!0-9]*) echo $(( $(date +%s) * 1000 )) ;;
@@ -561,13 +746,13 @@ report_batch() {
 delete_batched() {
   local table="$1" where="$2" size="$3" label="$4" before after t0
   while :; do
-    before=$(cnt_where "$table" "$where") || { echo "    FAIL: 待删行计数失败（${table}）" >&2; return 1; }
+    if cnt_where "$table" "$where"; then before=$_CNT; else echo "    FAIL: 待删行计数失败（${table}）" >&2; return 1; fi
     case "$before" in ''|*[!0-9]*) echo "    FAIL: 待删行计数无效（${table}）: '$before'" >&2; return 1 ;; esac
     [ "$before" -eq 0 ] && return 0
     t0=$(now_ms)
     q "DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table WHERE $where LIMIT $size)" >/dev/null \
       || { echo "    FAIL: 分批删除失败（${table}）" >&2; return 1; }
-    after=$(cnt_where "$table" "$where") || { echo "    FAIL: 剩余行计数失败（${table}）" >&2; return 1; }
+    if cnt_where "$table" "$where"; then after=$_CNT; else echo "    FAIL: 剩余行计数失败（${table}）" >&2; return 1; fi
     case "$after" in ''|*[!0-9]*) echo "    FAIL: 剩余行计数无效（${table}）: '$after'" >&2; return 1 ;; esac
     report_batch "$before" "$after" "$t0" "$label"
     # 并发写入可能抵消删除；待删行数不降即退出，避免死循环。
@@ -633,23 +818,27 @@ delete_batched part "NOT EXISTS (SELECT 1 FROM session s WHERE s.id = part.sessi
 # 清理后重新采样（2026-10-25 查漏）：DELETE 释放的页只有在清理后才体现在 freelist；
 # 旧逻辑用清理前的 FREE_PCT 决定是否 VACUUM，导致「刚删掉 12.7GB 但清理前空闲 0%」
 # 的场景永远不触发 VACUUM。这里必须在 DELETE 之后重新计算，才符合阈值语义。
-PAGE_COUNT_AFTER=$(read_pragma 'PRAGMA page_count') || true
-FREE_COUNT_AFTER=$(read_pragma 'PRAGMA freelist_count') || true
-PAGE_SIZE_AFTER=$(read_pragma 'PRAGMA page_size') || true
+PAGE_COUNT_AFTER=""; read_pragma 'PRAGMA page_count' && PAGE_COUNT_AFTER=$_PRAGMA || true
+FREE_COUNT_AFTER=""; read_pragma 'PRAGMA freelist_count' && FREE_COUNT_AFTER=$_PRAGMA || true
+PAGE_SIZE_AFTER=""; read_pragma 'PRAGMA page_size' && PAGE_SIZE_AFTER=$_PRAGMA || true
 FREE_PCT_AFTER=${FREE_PCT:-0}
 FREE_GB_AFTER=${FREE_GB:-0}
 USED_GB_AFTER=${USED_GB:-0}
 if [ "${PAGE_COUNT_AFTER:-0}" -gt 0 ] && [ "${PAGE_SIZE_AFTER:-0}" -gt 0 ]; then
-  FREE_GB_AFTER=$(awk -v f="$FREE_COUNT_AFTER" -v s="$PAGE_SIZE_AFTER" 'BEGIN{printf "%.2f", f*s/1073741824}')
-  USED_GB_AFTER=$(awk -v c="$PAGE_COUNT_AFTER" -v f="$FREE_COUNT_AFTER" -v s="$PAGE_SIZE_AFTER" 'BEGIN{printf "%.2f", (c-f)*s/1073741824}')
-  FREE_PCT_AFTER=$(awk -v f="$FREE_COUNT_AFTER" -v c="$PAGE_COUNT_AFTER" 'BEGIN{printf "%d", (c>0?100*f/c:0)}')
+  gb $(( FREE_COUNT_AFTER * PAGE_SIZE_AFTER )); FREE_GB_AFTER=$_GB
+  gb $(( (PAGE_COUNT_AFTER - FREE_COUNT_AFTER) * PAGE_SIZE_AFTER )); USED_GB_AFTER=$_GB
+  FREE_PCT_AFTER=$(( PAGE_COUNT_AFTER > 0 ? 100 * FREE_COUNT_AFTER / PAGE_COUNT_AFTER : 0 ))
   echo "  清理后:      ${FREE_GB_AFTER} GB 空闲页 / ${USED_GB_AFTER} GB 有效页（空闲占比 ${FREE_PCT_AFTER}%）"
 fi
 
 # VACUUM 前二次写者检查：清理期间用户可能刚启动 Kilo；独占锁会打断会话。
 # 初始检查只覆盖清理前，不能代替这里的最终门禁。
-if [ "$DO_VACUUM" = "1" ] && [ "$FORCE" != "1" ] && [ "$IS_LIVE" = "1" ] && [ "$SKIP_VACUUM" = "0" ] && [ "$(writers)" -gt 0 ]; then
-  echo "  跳过 VACUUM：清理期间检测到 $(writers) 个 kilo 进程在跑（VACUUM 需独占锁）" >&2
+W_AFTER=""
+if [ "$DO_VACUUM" = "1" ] && [ "$FORCE" != "1" ] && [ "$IS_LIVE" = "1" ] && [ "$SKIP_VACUUM" = "0" ]; then
+  W_AFTER=$(writers)
+fi
+if [ "$DO_VACUUM" = "1" ] && [ "$FORCE" != "1" ] && [ "$IS_LIVE" = "1" ] && [ "$SKIP_VACUUM" = "0" ] && [ "${W_AFTER:-0}" -gt 0 ] 2>/dev/null; then
+  echo "  跳过 VACUUM：清理期间检测到 ${W_AFTER} 个 kilo 进程在跑（VACUUM 需独占锁）" >&2
   SKIP_VACUUM=1
 fi
 
@@ -664,7 +853,8 @@ if [ "$DO_VACUUM" = "1" ] && [ "$SKIP_VACUUM" = "0" ] && [ "${FREE_PCT_AFTER:-0}
   # 逆转回滚：sqlite3 "$DB" "PRAGMA auto_vacuum=0; VACUUM;"（同样需同连接）。
   # av_now 读取失败按 0 处理（set -o pipefail 下命令替换内失败会冒泡，需 || true 兜底）。
   if [ -n "$SQLITE3_BIN" ]; then
-    av_now="$(qs 'PRAGMA auto_vacuum;' | tail -n1 | tr -d '\r' | awk '{print $1+0}')" || av_now=0
+    _qo="$(qs 'PRAGMA auto_vacuum;')" || _qo=''
+    _set_int "$_qo"; av_now="$_INT"
     if [ "${av_now:-0}" = "2" ]; then
       q "VACUUM" >/dev/null || FAILED=1
       VACUUM_DONE=1
@@ -703,8 +893,10 @@ if [ "${KILO_MAINT_STATS:-0}" = "1" ] || { [ "$IS_LIVE" = "1" ] && [ "$MODE" = "
   consume_reclaim_intent
 fi
 if [ "$VACUUM_DONE" = "0" ]; then
-  AV_MODE="$(q 'PRAGMA auto_vacuum' | tail -n1 | tr -d '\r' | awk '{print $1+0}')" || AV_MODE=0
-  FL_NOW="$(q 'PRAGMA freelist_count' | tail -n1 | tr -d '\r' | awk '{print $1+0}')" || FL_NOW=0
+  q 'PRAGMA auto_vacuum' && _qo="$_QOUT" || _qo=''
+  _set_int "$_qo"; AV_MODE="$_INT"
+  q 'PRAGMA freelist_count' && _qo="$_QOUT" || _qo=''
+  _set_int "$_qo"; FL_NOW="$_INT"
   if [ "${AV_MODE:-0}" = "2" ] && [ "${FL_NOW:-0}" -ge "$IVAC_PAGES" ]; then
     FL_START="$FL_NOW"
     TOTAL_PAGES=0
@@ -729,7 +921,8 @@ if [ "$VACUUM_DONE" = "0" ]; then
         echo "  ⚠ 第 $ROUND 趟 incremental_vacuum 失败（下轮重试，不影响清理结果）" >&2
         break
       fi
-      FL_NOW="$(q 'PRAGMA freelist_count' | tail -n1 | tr -d '\r' | awk '{print $1+0}')" || FL_NOW="$BEFORE"
+      q 'PRAGMA freelist_count' && _qo="$_QOUT" || _qo="$BEFORE"
+      _set_int "$_qo"; FL_NOW="$_INT"
       RECLAIMED=$((BEFORE - FL_NOW))
       if [ "$RECLAIMED" -le 0 ]; then
         echo "  note: freelist 未下降（并发写入中），停止本轮增量回收" >&2
@@ -737,7 +930,8 @@ if [ "$VACUUM_DONE" = "0" ]; then
       fi
       TOTAL_PAGES=$((TOTAL_PAGES + RECLAIMED))
     done
-    echo "  ok（freelist $FL_START -> $FL_NOW 页，回收 $TOTAL_PAGES 页 / 约 $(awk -v p="$TOTAL_PAGES" -v s="${PAGE_SIZE:-4096}" 'BEGIN{printf "%.2f", p*s/1073741824}') GB，$ROUND 趟）"
+    gb $(( TOTAL_PAGES * ${PAGE_SIZE:-4096} )); _rec_gb=$_GB
+    echo "  ok（freelist $FL_START -> $FL_NOW 页，回收 $TOTAL_PAGES 页 / 约 ${_rec_gb} GB，$ROUND 趟）"
   fi
 fi
 
@@ -747,7 +941,7 @@ fi
 #   · 成功转换后不清 → live 库已是 2，但 stale flag 会一直挂到心跳 3 天超时；
 #   · 离线副本（KILO_DB 覆盖，IS_LIVE=0）绝不能删 live 状态的 flag（演练不污染生产）。
 if [ "$MODE" = "run" ] && [ "$IS_LIVE" = "1" ]; then
-  AV_FINAL=$(read_pragma 'PRAGMA auto_vacuum') || AV_FINAL=0
+  read_pragma 'PRAGMA auto_vacuum' || _PRAGMA=0; AV_FINAL=$_PRAGMA
   if [ "${AV_FINAL:-0}" = "2" ]; then
     clear_bootstrap_flag
   fi
@@ -769,14 +963,20 @@ fi
 # stats 记 lastResult=ok，心跳会把“库可能已损坏”的维护当健康。现在：
 #   · quick/full 命令失败 → FAILED=1；· 输出非 ok（含升级后的 integrity_check）→ FAILED=1。
 # FAILED 会在本轮末尾持久化 lastResult=failed 并以 exit 1 结束。
+# 纯 bash 等价旧 awk（2026-12-24 提速）：去 \r；任一行恰为 ok → 输出 ok；否则输出最后一个非空行；
+# 全空/无内容 → 返回 1（无输出）。q 失败同样返回 1。
 run_integrity_check() {
-  local raw
-  raw="$(q "$1")" || return 1
-  printf '%s\n' "$raw" | tr -d '\r' | awk '
-    /^ok$/ { healthy=1 }
-    NF { last=$0 }
-    END { if (healthy) print "ok"; else if (last != "") print last; else exit 1 }
-  '
+  local raw line healthy=0 last=""
+  q "$1" || return 1
+  raw="$_QOUT"
+  raw="${raw//$'\r'/}"
+  while IFS= read -r line; do
+    if [ "$line" = "ok" ]; then healthy=1; fi
+    case "$line" in *[![:space:]]*) last="$line" ;; esac
+  done <<< "$raw"
+  if [ "$healthy" = "1" ]; then printf 'ok\n'
+  elif [ -n "$last" ]; then printf '%s\n' "$last"
+  else return 1; fi
 }
 CHECK_FAILED=0
 CHECK_OUT="$(run_integrity_check "$CHECK_SQL")" || { CHECK_OUT=''; CHECK_FAILED=1; }
@@ -816,7 +1016,13 @@ fi
 #    已成功的 DB 清理/checkpoint/integrity，也不阻止外部更新 lastDb。失败项可单独重跑。
 echo ""
 echo "== storage-maintain（存储垃圾回收）=="
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 纯 bash 取脚本目录（2026-12-24 提速；旧写法 dirname 每次起一个外部进程）：
+_bsrc="${BASH_SOURCE[0]//\\//}"
+case "$_bsrc" in
+  */*) SCRIPT_DIR="${_bsrc%/*}"; [ -n "$SCRIPT_DIR" ] || SCRIPT_DIR="/" ;;
+  *)   SCRIPT_DIR="." ;;
+esac
+SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd)"
 # MSYS 路径转换：git-bash 下 node 是原生 Windows 程序，收到 /d/work/... 会解析成
 # D:\d\work\... → MODULE_NOT_FOUND（2026-10-07 实测：db-maintain 的自动回收步骤一直
 # 静默失败，session_diff/log/snapshot 因而从未被回收）。cygpath -m 转成 D:/... 形式；
@@ -853,10 +1059,12 @@ if [ "${KILO_MAINT_STATS:-0}" = "1" ] || { [ "$IS_LIVE" = "1" ] && [ "$MODE" = "
 fi
 
 echo "== 完成 =="
-echo "  文件: $(gb "$(size_bytes "$DB")") GB (WAL $(gb "$(size_bytes "$DB-wal")") GB)"
-echo "  event:      $(cnt event) rows"
-echo "  part:       $(cnt part) rows"
-echo "  memory 目录未动: $(find "$HOME/.local/share/kilo/memory" -type f 2>/dev/null | wc -l | tr -d ' ') files"
+_b=$(size_bytes "$DB"); _w=$(size_bytes "$DB-wal")
+gb "$_b"; _gb_db=$_GB; gb "$_w"; _gb_wal=$_GB
+echo "  文件: $_gb_db GB (WAL $_gb_wal GB)"
+cnt event || _CNT=""; echo "  event:      $_CNT rows"
+cnt part || _CNT=""; echo "  part:       $_CNT rows"
+echo "  memory 目录未动: $(_mem_files_count) files"
 
 if [ "$FAILED" != "0" ]; then
   if [ "${INTEGRITY_FAILED:-0}" = "1" ]; then

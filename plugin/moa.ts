@@ -38,6 +38,8 @@ const markDeadline = (e, tag) => {
   }
   return Object.assign(new Error(String(e?.message ?? e)), { code: "WALLCLOCK_DEADLINE", cause: e });
 };
+// HTTP 状态归一（与 hx-client 状态归一/dual-review askRoute 401 早停同口径）。
+const statusOfErr = (e) => Number(e?.statusCode ?? e?.status ?? e?.response?.status ?? e?.cause?.statusCode ?? e?.cause?.response?.status);
 // 仅在 askWithDeadline 紧邻边界把文案契约升级为结构化 code；下游只认 code。
 const askTagged = async (args, at, tag) => {
   try { return await askWithDeadline(args, at, tag); }
@@ -70,11 +72,11 @@ function yieldDeadlineOf(startMs, deadlineMs, usableAfter) {
   return Math.min(deadlineMs, Math.max(startMs + Math.floor(window / 2), deadlineMs - usableAfter * slice));
 }
 // 墙钟预算（2026-10-08「巨卡」专项）：插件工具无 UI 进度通道（2026-09-22 三次证伪），
-// 最坏情形 = 扇出与聚合两阶段各等满一次 ask 预算（timeoutMs=480s）→ 单次 moa 卡 ~16min
+// 最坏情形 = 扇出与聚合两阶段各等满一次 ask 预算（当时 timeoutMs=480s）→ 单次 moa 卡 ~16min
 // 无反馈（遥测实证 timeout_total elapsedMs=480005 / stream_break_rewrap elapsedMs=585647）。
 // 修法：整个工具钉总墙钟 ≈ timeoutMs——扇出阶段共享剩余预算（超时路按普通失败处理，
 // allSettled 语义不变），聚合阶段使用独立硬预留（aggregator_reserve_ms，缺省 120s、
-// 上限 180s）；fallback 另享 AGG_MIN_BUDGET_MS 90s 保底。聚合超时走既有 catch 降级
+// 上限 240s）；fallback 另享 AGG_MIN_BUDGET_MS 90s 保底。聚合超时走既有 catch 降级
 //（返回原始视角清单），扇出全灭走既有「所有参考模型失败」路径。行为不新增依赖。
 
 const MoaImpl = async (_ctx = {}) => {
@@ -161,7 +163,7 @@ const MoaImpl = async (_ctx = {}) => {
           // 聚合路由兜底：按 aggModels 顺序尝试，共享聚合墙钟；快速失败立即续试。
           // 2026-10-27 终审追修（与 dual-review askRoute 同口径）：首选聚合耗尽预留后，
           // fallback 补一段 AGG_MIN_BUDGET_MS 90s 保底窗口（只补一次、剩余候选共享）——
-          // 防首选超时把 aggregator_fallbacks 饿死（最坏 480s 扇出+180s 预留+90s 保底=750s）。
+          // 防首选超时把 aggregator_fallbacks 饿死（最坏 = 扇出 timeoutMs + 预留 ≤240s + 90s 保底；现配置 630s）。
           const askAggregator = async (prompt, deadlineMs) => {
             const failed = [];
             let lastErr = null;
@@ -169,6 +171,8 @@ const MoaImpl = async (_ctx = {}) => {
             let floorArmed = false;
             let tailNote = "";
             let lastTimedOut = false;
+            let tried = 0;
+            let authFailed = false;
             const callAgg = (model, at, tag) => askTagged(
               { baseURL: cfg.baseURL, key: cfg.key, model, prompt, timeoutMs: totalMs, idleMs, attempts: undefined, reasoningEffort: aggEffort || undefined },
               at,
@@ -182,6 +186,7 @@ const MoaImpl = async (_ctx = {}) => {
               const remaining = effDeadline - Date.now();
               if (remaining <= 0) { lastTimedOut = false; failed.push(`${model}: 墙钟预算耗尽`); break; }
               const tag = deadlineTagOf("moa 聚合", model);
+              tried += 1;
               try {
                 const text = await callAgg(model, effDeadline, tag);
                 return { model, text, failed };
@@ -190,12 +195,15 @@ const MoaImpl = async (_ctx = {}) => {
                 const msg = String(e?.message ?? e);
                 lastTimedOut = e?.code === "WALLCLOCK_DEADLINE";
                 failed.push(`${model}: ${msg}`);
+                // 2026-12-23 查漏（与 dual-review askRoute 401 早停同口径）：401 = 同一 key 失效，
+                // 续试后续候选与保底窗只会空烧（还会逐次失效凭证缓存）；403 可能是模型级限制，保留后续候选。
+                if (statusOfErr(e) === 401) { authFailed = true; break; }
               }
             }
             // 保底窗补偿（与 dual-review 同口径）：末位候选在途超时后循环结束，不会再有
             // 下一轮在顶部武装保底窗——仅在「末位确实到点超时」时补一次并回试末位。
             const lastModel = aggModels[aggModels.length - 1];
-            if (!floorArmed && lastTimedOut && lastModel && Date.now() >= effDeadline) {
+            if (!authFailed && !floorArmed && lastTimedOut && lastModel && Date.now() >= effDeadline) {
               try {
                 const text = await callAgg(lastModel, Date.now() + AGG_MIN_BUDGET_MS, deadlineTagOf("moa 聚合", `${lastModel} 保底`));
                 return { model: lastModel, text, failed };
@@ -209,7 +217,7 @@ const MoaImpl = async (_ctx = {}) => {
             // 模型可省略只报计数，错误必须醒目）
             const err = Object.assign(
               new Error(lastErr
-                ? `聚合失败（已试 ${aggModels.length} 个模型）：${String(lastErr?.message ?? lastErr)}${tailNote}`
+                ? `聚合失败（已试 ${tried} 个模型）：${String(lastErr?.message ?? lastErr)}${tailNote}`
                 : (failed[failed.length - 1] ?? "无可用候选模型")),
               lastErr && lastErr.statusCode != null ? { statusCode: lastErr.statusCode } : {},
               lastErr ? { cause: lastErr } : {},
@@ -230,6 +238,8 @@ const MoaImpl = async (_ctx = {}) => {
             const startMs = Date.now();
             let lastYieldedModel = "";
             let tailNote = "";
+            let tried = 0;
+            let authFailed = false;
             const callRef = (model, at, tag) => askTagged(
               { baseURL: cfg.baseURL, key: cfg.key, model, prompt, timeoutMs: totalMs, idleMs, attempts: undefined, reasoningEffort: refEffort || undefined },
               at,
@@ -241,6 +251,7 @@ const MoaImpl = async (_ctx = {}) => {
               const candDeadline = yieldDeadlineOf(startMs, deadlineMs, chain.length - 1 - i);
               if (candDeadline - Date.now() <= 0) { failed.push(`${model}: 让位（为后续候选保留预算）`); continue; }
               const tag = deadlineTagOf("moa 扇出", model);
+              tried += 1;
               try {
                 const text = await callRef(model, candDeadline, tag);
                 return { model, text, failed };
@@ -252,11 +263,13 @@ const MoaImpl = async (_ctx = {}) => {
                 const yielded = candDeadline < deadlineMs && timedOut;
                 if (yielded) lastYieldedModel = model;
                 failed.push(`${model}: ${yielded ? "让位（为后续候选保留预算）：" : ""}${msg}`);
+                // 2026-12-23 查漏：401 同 key 失效，停止本席后续 fallback 与让位回试（与 dual-review 同口径）。
+                if (statusOfErr(e) === 401) { authFailed = true; break; }
               }
             }
             // 让位有界回试（与 dual-review 同口径）：尾段全败且扇出墙钟仍有 ≥250ms 余额时，
             // 用剩余预算给最近一个「确认到点被中止」的候选一次机会；再失败即按失败收口。
-            if (lastYieldedModel && deadlineMs - Date.now() >= MIN_RETRY_WINDOW_MS) {
+            if (!authFailed && lastYieldedModel && deadlineMs - Date.now() >= MIN_RETRY_WINDOW_MS) {
               const model = lastYieldedModel;
               try {
                 const text = await callRef(model, deadlineMs, deadlineTagOf("moa 扇出", `${model} 回试`));
@@ -270,7 +283,7 @@ const MoaImpl = async (_ctx = {}) => {
             // 整条链失败：保留网关状态码与原始报错对象（上层按 402/400 签名判型不被聚合壳抹掉）
             throw Object.assign(
               new Error(lastErr
-                ? `参考席 ${chain[0]} 失败（已试 ${chain.length} 个模型）：${String(lastErr?.message ?? lastErr)}${tailNote}`
+                ? `参考席 ${chain[0]} 失败（已试 ${tried} 个模型）：${String(lastErr?.message ?? lastErr)}${tailNote}`
                 : (failed[failed.length - 1] ?? "无可用候选模型")),
               lastErr && lastErr.statusCode != null ? { statusCode: lastErr.statusCode } : {},
               lastErr ? { cause: lastErr } : {},

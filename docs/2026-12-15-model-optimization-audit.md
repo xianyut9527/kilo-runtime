@@ -392,6 +392,8 @@ quality-gate 自动触发 `dual_review`（minimax-m4 正向 × glm-5.4 反向 ×
 
 ### 11.2 方案审查与修复
 
+> 历史记录（2026-12-15）：文中「≥3 代码文件」「写码前/交付前强制 `dual_review`」为当时口径；2026-12-25 起已改为 ≥8 个代码文件或高风险文件才触发层 3 自动审查，常规功能修复不做写码前强制 `dual_review`，现行口径以 `INSTRUCTIONS.md` 与 `kilo.json.tmpl` 为准。
+
 - 写码前 `dual_review`（minimax-m4 × glm-5.4 + qwen3.8-flash → kimi-k3.1-pro）裁决 **不通过**，必须修复项已全部吸收：分类优先级改为编辑优先、plan 缺失不猜；继承限定同任务/弱支撑并处理孤儿环路；failover 不重复摊入类型且类型 stability=null；审查/复核与其他不参与 picks；picks 增 `keepCurrent` 同口径比较并以 >5 为切换门槛；截断时 picks=null；路由优先级/缓存保护与主执行模型声明写入文档。
 - 交付前仍须再跑一次最终 diff `dual_review`，处理残余必须项。
 

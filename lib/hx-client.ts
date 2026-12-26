@@ -38,7 +38,7 @@
 
 import { appendFile, mkdir, readFile, rename, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const CONFIG_DIR = process.env.KILO_CONFIG_DIR ||
   join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "kilo");
@@ -296,6 +296,19 @@ function cbOnProbeNeutral(isProbe, probeGen) {
   }
 }
 
+// half-open probe 被调用方取消/墙钟到期：网关没有给出裁决（既非可达也非故障）。
+// 不得走「可达」中性关断（cbOnProbeNeutral 会置 closed 并清过载计数，等于用未验证请求
+// 给网关背书），也不得按故障重开冷却。这里只释放 probe 锁并推进代次，保持 half-open
+// 让下一个请求继续探测；过载计数保留（已有证据不因取消清零）。
+// 推进 cbGeneration 保证该请求的迟到完成无权再裁决状态；cbEpoch 同步推进供 closed 路径隔离。
+function cbOnProbeAbandon(isProbe, probeGen) {
+  if (cbState === "half-open" && isProbe && probeGen === cbGeneration) {
+    cbProbeInFlight = false;
+    cbGeneration++;
+    cbEpoch++;
+  }
+}
+
 function cbAllowRequest() {
   if (cbState === "closed") return "closed";
   if (cbState === "open") {
@@ -341,7 +354,7 @@ const ASK_LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 
 let logDirReady = null;
 
-const ASK_LOG_ACTIONS = new Set(["ask_fail", "body_shrink_retry", "rate_limit_cooldown"]);
+const ASK_LOG_ACTIONS = new Set(["ask_fail", "ask_deadline_abort", "body_shrink_retry", "rate_limit_cooldown"]);
 const ASK_LOG_FIELDS = new Set([
   "action", "model", "status", "error", "elapsedMs", "beforeChars", "afterChars", "bytesBefore", "bytesAfter",
   // 429 cap 审计（2026-12-10）：原始 Retry-After 与是否被硬上限截断；仍是固定字段，
@@ -466,10 +479,13 @@ async function logAskShrink(model, beforeChars, afterChars, bytesBefore, bytesAf
 // 字面量内的 ",}"（如 commit_message prompt 文本，单测实证），状态机跟踪引号/转义，
 // 只在「逗号后紧跟空白+}或]」且不在字符串内时删除逗号。
 function parseJsonTolerant(text) {
+  // 2026-12-23 查漏：UTF-8 BOM（\uFEFF）会让严格 JSON.parse 抛错、候选被静默跳过；
+  // 解析前统一剥除（与 strictSinglePin/resolveCurrentModel 等读取器同口径）。
+  const src = String(text ?? "").replace(/^\uFEFF+/, "");
   try {
-    return JSON.parse(text);
+    return JSON.parse(src);
   } catch {
-    return JSON.parse(stripTrailingCommas(text));
+    return JSON.parse(stripTrailingCommas(src));
   }
 }
 
@@ -497,19 +513,146 @@ function stripTrailingCommas(text) {
   return out;
 }
 
+// JSONC 解析（2026-12-23 Kilo Desktop 兼容）：kilo.jsonc 允许 // 行注释与 /* */ 块注释。
+// 先走 parseJsonTolerant 快路径（纯 JSON / 仅尾随逗号零额外开销），失败再经字符状态机
+// 剥注释（字符串内的 "https://..." 与 \" 转义受保护，注释字符替换为空格以保留换行位置），
+// 再剥尾随逗号后解析。不引外部依赖。
+function parseJsonc(text) {
+  try {
+    return parseJsonTolerant(text);
+  } catch {
+    return parseJsonTolerant(stripJsonComments(text));
+  }
+}
+
+function stripJsonComments(text) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  let inLine = false;
+  let inBlock = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (inLine) {
+      if (c === "\n" || c === "\r") { inLine = false; out += c; }
+      else out += " ";
+      continue;
+    }
+    if (inBlock) {
+      if (c === "*" && next === "/") { inBlock = false; out += "  "; i++; continue; }
+      out += (c === "\n" || c === "\r") ? c : " ";
+      continue;
+    }
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === "/" && next === "/") { inLine = true; out += "  "; i++; continue; }
+    if (c === "/" && next === "*") { inBlock = true; out += "  "; i++; continue; }
+    out += c;
+  }
+  return out;
+}
+
+// 配置候选（按优先级）：当前 KILO_CONFIG_DIR → 默认 CLI 配置目录（XDG_CONFIG_HOME 或
+// ~/.config/kilo）。Kilo Desktop 运行态下 KILO_CONFIG_DIR 指向插件 runtime 配置目录
+// （只有 343B 的 kilo.jsonc 桩，无 provider.openllamas.options.baseURL、无 kilo.json），
+// 真实完整配置位于默认 CLI 配置目录；两目录 resolve 相同则不去重追加。
+function configCandidates() {
+  const defaultCfgDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "kilo");
+  const list = [join(CONFIG_DIR, "kilo.json"), join(CONFIG_DIR, "kilo.jsonc")];
+  // 跨目录回退（Desktop 桩 → 默认 CLI 配置树）默认保留，但可用 KILO_HX_NO_CFG_FALLBACK=1
+  // 显式禁用：baseURL 会取自回退配置、凭证却固定读 DATA_DIR/auth.json，禁用可把接收方
+  // 钉死在 KILO_CONFIG_DIR 同目录（命中回退时也会输出含来源路径/baseURL/auth 路径的告警）。
+  if (process.env.KILO_HX_NO_CFG_FALLBACK !== "1" && resolve(defaultCfgDir) !== resolve(CONFIG_DIR)) {
+    list.push(join(defaultCfgDir, "kilo.json"), join(defaultCfgDir, "kilo.jsonc"));
+  }
+  return list;
+}
+
+// baseURL 协议白名单（2026-12-26 安全兜底）：只允许 https:，或显式 loopback 的 http:
+//（本地桩/回环网关）。拒绝明文 http 远程（Bearer key 会明文上送）与 file:/data: 等其他 scheme。
+// 返回空串=合法，否则返回拒绝原因短句。保持无类型注解 JS 语法（strip-types 直接加载）。
+export function baseUrlRejectReason(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "baseURL 为空";
+  let u;
+  try { u = new URL(s); } catch { return "baseURL 不是合法 URL"; }
+  if (u.protocol === "https:") return "";
+  if (u.protocol === "http:") {
+    const host = String(u.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1") return "";
+    return "http 仅允许 loopback（127.0.0.1/localhost/[::1]），拒绝明文远程地址";
+  }
+  return `不支持的协议 ${u.protocol || "(空)"}（仅允许 https 或 loopback http）`;
+}
+
 export async function loadCfg() {
   if (cfgCache && Date.now() - cfgCacheAt < CFG_TTL_MS) return cfgCache;
-  const kilo = parseJsonTolerant(await readFile(join(CONFIG_DIR, "kilo.json"), "utf8"));
-  // 2026-10-16 provider 改名 hx → openllamas：优先读新结构，旧结构兜底（迁移窗口内两者并存）
-  const opts = kilo?.provider?.openllamas?.options ?? kilo?.provider?.hx?.options ?? {};
-  const auth = JSON.parse(await readFile(join(DATA_DIR, "auth.json"), "utf8"));
+  // 逐个候选尝试：ENOENT（候选缺失）与无可用 baseURL 的候选跳过，取首个 baseURL
+  // 非空字符串的配置；全部不可用时抛带候选路径列表的诊断错误。
+  // 2026-12-24：非 ENOENT 的读/解析失败留可观测痕迹并进最终诊断（旧版静默 continue 会让
+  // 坏配置静默改走另一份配置，报错只像「缺字段」）。
+  const candidates = configCandidates();
+  const tried = [];
+  const failed = [];
+  let kilo = null;
+  let opts = null;
+  for (const cfgPath of candidates) {
+    tried.push(cfgPath);
+    let parsed;
+    try {
+      parsed = parseJsonc(await readFile(cfgPath, "utf8"));
+    } catch (e) {
+      if (e?.code !== "ENOENT") {
+        const why = `读取/解析失败: ${String(e?.message ?? e).split(/\r?\n/)[0].slice(0, 120)}`;
+        failed.push(`${cfgPath}（${why}）`);
+        console.error(`[hx-client] 配置候选 ${cfgPath} ${why}`);
+      }
+      continue;
+    }
+    // 2026-10-16 provider 改名 hx → openllamas：优先读新结构，旧结构兜底（迁移窗口内两者并存）
+    const candidateOpts = parsed?.provider?.openllamas?.options ?? parsed?.provider?.hx?.options ?? {};
+    if (typeof candidateOpts?.baseURL === "string" && candidateOpts.baseURL.trim().length > 0) {
+      // 2026-12-26：非法协议候选不采用（记录失败原因后继续试下一候选）
+      const bad = baseUrlRejectReason(candidateOpts.baseURL);
+      if (bad) {
+        const why = `baseURL ${bad}：${String(candidateOpts.baseURL).trim().slice(0, 80)}`;
+        failed.push(`${cfgPath}（${why}）`);
+        console.error(`[hx-client] 配置候选 ${cfgPath} ${why}`);
+        continue;
+      }
+      // 跨目录回退可见化（2026-12-26 安全审查）：回退配置决定请求目的地，凭证却固定来自
+      // DATA_DIR/auth.json——命中回退必须告警来源/目的地/凭证路径，供用户审计或直接禁用。
+      const fromFallback = resolve(dirname(cfgPath)) !== resolve(CONFIG_DIR);
+      if (fromFallback) {
+        console.warn(
+          `[hx-client] 使用跨目录回退配置 ${cfgPath}（baseURL=${String(candidateOpts.baseURL).trim().slice(0, 120)}；`
+          + `凭证取自 ${join(DATA_DIR, "auth.json")}）；设置 KILO_HX_NO_CFG_FALLBACK=1 可禁用回退`,
+        );
+      }
+      kilo = parsed;
+      opts = candidateOpts;
+      break;
+    }
+  }
+  if (!opts) {
+    throw new Error(`hx-client: provider.openllamas.options.baseURL 未配置（已尝试：${tried.join("、")}${failed.length ? `；失败候选：${failed.join("、")}` : ""}）`);
+  }
+  // auth.json 可能带 UTF-8 BOM（Windows 编辑器/PowerShell 写入）：走 parseJsonTolerant 剥 BOM，
+  // 避免登录态明明有效却抛 SyntaxError、moa/dual_review 全部不可用。
+  const auth = parseJsonTolerant(await readFile(join(DATA_DIR, "auth.json"), "utf8"));
   const key = auth?.openllamas?.key ?? auth?.hx?.key;
-  if (!opts.baseURL) throw new Error("hx-client: provider.openllamas.options.baseURL 未配置");
   if (!key) throw new Error("hx-client: auth.json 缺少 openllamas.key（请先登录/配置 openllamas provider）");
   singleModelCache = singleModelOf(opts);
   // models 随配置返回：审查/多模态路由需要 modalities/attachment 判定（只读消费，不改变旧字段）。
   const models = kilo?.provider?.openllamas?.models ?? kilo?.provider?.hx?.models ?? {};
-  cfgCache = { baseURL: String(opts.baseURL).replace(/\/+$/, ""), key, options: opts, singleModel: singleModelCache, models };
+  cfgCache = { baseURL: String(opts.baseURL).trim().replace(/\/+$/, ""), key, options: opts, singleModel: singleModelCache, models };
   cfgCacheAt = Date.now();
   return cfgCache;
 }
@@ -517,25 +660,29 @@ export async function loadCfg() {
 // 聚合/裁决阶段墙钟（moa/dual_review 共用口径）：
 // - 主聚合席硬预留：与参考席消耗无关，配置
 //   provider.openllamas.options.<moa|dual_review>.aggregator_reserve_ms（缺省 120s，
-//   上限 180s，且不超过本次 timeoutMs）；聚合 deadline = max(扇出 wallDeadline,
+//   上限 240s，且不超过本次 timeoutMs）；聚合 deadline = max(扇出 wallDeadline,
 //   now + reserve)。两个工具此前各留一份保底常量，改一处漏一处会导致预算口径漂移。
 // - fallback 保底（AGG_MIN_BUDGET_MS 90s）：首选聚合耗尽预留后，备用候选补一次 90s 窗口。
-// - 最坏审查 = 480s 扇出 + 180s 预留 + 90s 保底 = 750s；quality-gate 等待上限 780s。
+// - 最坏审查 = 扇出 timeoutMs + 预留（上限 240s） + 保底 90s；典型配置 300s 扇出 +
+//   240s 预留 + 90s 保底 = 630s，仍低于 quality-gate 等待上限 780s。
 // KILO_AGG_FLOOR_MS 环境变量仅作离线测试注入（缩短保底窗以秒级复现「首选耗尽墙钟」
 // 场景，见 test-dual-review-budget.mjs）；夹取 ≤90s 保证任何注入都不能击穿
 // 保底窗上界（终审追修：防生产误配放大保底窗），生产不设此变量即默认 90s。
 export const DEFAULT_AGG_RESERVE_MS = 120_000;
-export const MAX_AGG_RESERVE_MS = 180_000;
+export const MAX_AGG_RESERVE_MS = 240_000;
 
 // 聚合硬预留解析：非法/缺失回退缺省；clamp 到 [0, min(MAX_AGG_RESERVE_MS, total)]，
 // 返回有限数、绝不抛错。保持无类型注解 JS 语法（test-plugin-contract 用 Node
 // strip-types 直接加载本文件，新增 TS 专有语法会绕过该回归入口）。
-export function aggReserveOf(options, totalMs) {
+export function aggReserveOf(options, totalMs, capMs) {
   const total = Number(totalMs);
   const totalCap = Number.isFinite(total) && total > 0 ? total : FALLBACK_TIMEOUT_MS;
   const raw = Number(options?.aggregator_reserve_ms);
   const reserve = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_AGG_RESERVE_MS;
-  return Math.min(Math.max(reserve, 0), Math.min(MAX_AGG_RESERVE_MS, totalCap));
+  // 可选 capMs（quality-gate 自动审查按共享等待上限传）：仅收紧不放大，两参调用语义不变。
+  const cap = Number(capMs);
+  const hardCap = Number.isFinite(cap) && cap >= 0 ? Math.min(MAX_AGG_RESERVE_MS, cap) : MAX_AGG_RESERVE_MS;
+  return Math.min(Math.max(reserve, 0), Math.min(hardCap, totalCap));
 }
 
 export const AGG_MIN_BUDGET_MS = (() => {
@@ -653,6 +800,8 @@ function parseRetryAfterMs(value) {
 // signal：可选外部取消信号（预留通道，当前调用方暂无来源）；触发即中止底层连接。
 // images/reasoningEffort：可选多模态与推理档位；缺省时请求体形状与旧版完全一致。
 async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, signal, images, reasoningEffort }) {
+  const badBase = baseUrlRejectReason(baseURL);
+  if (badBase) throw new Error(`hx-client: baseURL 被拒绝（${badBase}）：${String(baseURL ?? "").trim().slice(0, 120)}`);
   const totalMs = positiveTimeoutMs(timeoutMs, FALLBACK_TIMEOUT_MS);
   const idleTimeoutMs = positiveTimeoutMs(idleMs, FALLBACK_CHUNK_TIMEOUT_MS);
   const controller = new AbortController();
@@ -929,6 +1078,9 @@ async function waitRateLimit(signal, budgetDeadlineMs, model) {
 //   单次 ask 最坏墙钟从 ~3×timeout 收敛到 ~2×timeout（快速失败类仍有重试保护）。
 export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, attempts, signal, singleModel, images, reasoningEffort }) {
   if (signal?.aborted) throw cancellationReason(signal);
+  // 配置/调用方传入非法 baseURL 属确定性错误：不进断路器、不重试、不落上游失败遥测。
+  const badBase = baseUrlRejectReason(baseURL);
+  if (badBase) throw new Error(`hx-client: baseURL 被拒绝（${badBase}）：${String(baseURL ?? "").trim().slice(0, 120)}`);
   const explicitPin = typeof singleModel === "string" ? singleModel.trim() : "";
   const pin = explicitPin || singleModelCache;
   if (pin) model = pin.startsWith("openllamas/") ? pin.slice("openllamas/".length) : pin;
@@ -940,6 +1092,7 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
   let holdProbe = false; // 本次 ask 是否持有 half-open probe 锁（finally 兜底仅限持锁者）
   let bodyShrinkLevel = 0; // 413 逐级裁剪层数（最多 3 级，原始 + 3 次裁剪 = 4 次请求）
   let probeGeneration = -1; // 本次 probe 的代次（仅 holdProbe 时有效）
+  let abortLogged = false; // 墙钟/外部 abort 遥测是否已记（退避期被 abort 须补记一次）
   try {
     for (let i = 0; i < maxAttempts; i++) {
       if (signal?.aborted) throw cancellationReason(signal);
@@ -960,7 +1113,7 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
         const text = await attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, signal, images, reasoningEffort });
         // 截止/取消与成功同刻到达：不返回迟到结果（调用方已按取消收口）。
         if (signal?.aborted) {
-          cbOnProbeNeutral(holdProbe, probeGeneration);
+          cbOnProbeAbandon(holdProbe, probeGeneration);
           holdProbe = false;
           throw cancellationReason(signal);
         }
@@ -969,10 +1122,15 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
       } catch (e) {
         lastErr = e;
         // 外部取消不是网关故障：立即退出重试循环（原路径会继续 backoff/重试，截止后仍空转）。
+        // 也不计 ask_fail：墙钟到期/外部 abort 不是模型失败，记 ask_deadline_abort 观测事件，
+        // 避免 model-score 把 deadline 误当 network_error 扣分污染审查席评分（不落 e.message 原文）。
         if (signal?.aborted) {
-          cbOnProbeNeutral(holdProbe, probeGeneration);
+          cbOnProbeAbandon(holdProbe, probeGeneration);
           holdProbe = false;
-          await logAskFailure(e, model, Date.now() - t0);
+          const definitive = (statusOf(e) != null && !e?.rateLimitWait) || e?.streamIncomplete || e?.streamTruncated;
+          if (definitive) await logAskFailure(e, model, Date.now() - t0);
+          await logAskEvent({ action: "ask_deadline_abort", model, elapsedMs: Date.now() - t0 });
+          abortLogged = true;
           throw e;
         }
         // 冷却等待因预算不足失败：网关可达但本次时间窗不够，中性释放 probe，不重开熔断。
@@ -1109,6 +1267,15 @@ export async function ask({ baseURL, key, model, prompt, timeoutMs, idleMs, atte
     cbOnProbeFail(holdProbe, probeGeneration); // 重试耗尽的最终失败：probe 态同样回退
     await logAskFailure(lastErr, model, Date.now() - t0);
     throw lastErr;
+  } catch (e) {
+    // 退避 sleepWithSignal 被墙钟/外部 abort 拒绝时绕过内层 catch：此处补记一次
+    // ask_deadline_abort（不写 ask_fail），并释放 probe 锁防 half-open 卡死。
+    if (signal?.aborted && !abortLogged) {
+      cbOnProbeAbandon(holdProbe, probeGeneration);
+      holdProbe = false;
+      await logAskEvent({ action: "ask_deadline_abort", model, elapsedMs: Date.now() - t0 });
+    }
+    throw e;
   } finally {
     // probe 锁兜底（仅本次 ask 持锁时）：正常路径已由 cbOnSuccess/cbOnProbeFail/
     // cbOnProbeNeutral/cbOnOverloadFail 释放；异常/取消/未分类错误路径可能跳过结局处理器——finally 确保
@@ -1154,8 +1321,14 @@ export async function askWithDeadline(args, deadlineMs, tag) {
   } catch (e) {
     if (deadlineHit) {
       // 墙钟到期：附上原始错误，避免底层真实错误被墙钟文案掩盖（可诊断性）。
+      // 保留 statusCode/status/response 与 cause：401/429/413 判型在调用方（moa/dual-review
+      // 早停、限流退避）依赖错误对象字段，包装后丢失会让 401 退化成通用失败继续盲试其他模型。
       const cause = e?.message ? `；原始错误：${e.message}` : "";
-      throw new Error(`${reason.message}${cause}`);
+      const wrapped = new Error(`${reason.message}${cause}`, { cause: e });
+      for (const k of ["statusCode", "status", "response"]) {
+        if (e?.[k] !== undefined) wrapped[k] = e[k];
+      }
+      throw wrapped;
     }
     if (outer?.aborted) throw cancellationReason(outer);
     throw e;
@@ -1178,6 +1351,16 @@ export const _test = {
   releaseProbeIfStuck(gen) {
     cbReleaseProbeIfStuck(gen);
   },
+  // 注入 half-open 且 probe 锁空闲（代次 gen）：验证外部 abort/墙钟到期不误关断断路器，
+  // 且释放锁后下一个请求仍能取得 probe（scripts/test-hx-client-resilience.mjs 消费）。
+  forceHalfOpenReady(gen) {
+    cbState = "half-open";
+    cbProbeInFlight = false;
+    cbGeneration = gen;
+    cbProbeGeneration = gen;
+    cbEpoch = gen;
+    cbConsecutiveOverloads = 0;
+  },
   // 多模态内容组装 / 429 共享窗口的离线断言入口（scripts/test-hx-client-multimodal.mjs、
   // scripts/test-rate-limit.mjs 消费；生产代码不得调用）。
   buildUserContent,
@@ -1187,4 +1370,7 @@ export const _test = {
   // 无需真等 120s。生产代码不得调用。
   setRateLimitUntil(ts) { rateLimitUntil = Number.isFinite(ts) ? ts : 0; },
   resetRateLimit() { rateLimitUntil = 0; },
+  // 配置缓存隔离（scripts/test-hx-client-resilience.mjs 消费）：生产代码不得调用。
+  resetCfgCache() { cfgCache = null; cfgCacheAt = 0; singleModelCache = ""; },
+  singleModel() { return singleModelCache; },
 };

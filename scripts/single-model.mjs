@@ -5,9 +5,43 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const CONFIG_DIR = process.env.KILO_CONFIG_DIR ||
-  path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "kilo");
-const CONFIG_PATH = path.join(CONFIG_DIR, "kilo.json");
+// 配置候选与 lib/hx-client.ts loadCfg 同口径：KILO_CONFIG_DIR → 默认 CLI 配置目录，
+// 各试 kilo.json / kilo.jsonc（Desktop 运行态 KILO_CONFIG_DIR 指向仅含桩 .jsonc 的 runtime 目录）。
+// 选首个可解析且 provider.openllamas|hx.options.baseURL 非空的候选，跳过无路由信息的桩，
+// 避免 pin 写到错文件（2026-12-23 查漏）。主候选 kilo.json 也须可解析且含可用 baseURL 才选中，
+// 否则继续尝试后续候选；全部不可用时回退 firstParsed/firstExisting（坏主候选仍由 readJson 明确报错）。
+function configCandidates() {
+  const defaultDir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "kilo");
+  const primary = process.env.KILO_CONFIG_DIR || defaultDir;
+  const list = [path.join(primary, "kilo.json"), path.join(primary, "kilo.jsonc")];
+  if (path.resolve(defaultDir) !== path.resolve(primary)) {
+    list.push(path.join(defaultDir, "kilo.json"), path.join(defaultDir, "kilo.jsonc"));
+  }
+  return list;
+}
+function pickConfigPath() {
+  const candidates = configCandidates();
+  const primaryJson = candidates[0];
+  let firstParsed = "";
+  let firstExisting = "";
+  for (const file of candidates) {
+    let text;
+    try { text = fs.readFileSync(file, "utf8"); } catch { continue; }
+    let parsed;
+    try {
+      parsed = parseJsonc(text);
+    } catch {
+      if (!firstExisting) firstExisting = file;
+      continue;
+    }
+    if (!firstParsed) firstParsed = file;
+    const opts = parsed?.provider?.openllamas?.options ?? parsed?.provider?.hx?.options;
+    if (typeof opts?.baseURL === "string" && opts.baseURL.trim().length > 0) return file;
+  }
+  return firstParsed || firstExisting || primaryJson;
+}
+const CONFIG_PATH = pickConfigPath();
+const CONFIG_DIR = path.dirname(CONFIG_PATH);
 const DATA_DIR = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "kilo");
 const STATE_PATH = path.join(DATA_DIR, "single-model.json");
 const LOCK_PATH = path.join(DATA_DIR, "single-model.lock");
@@ -25,8 +59,10 @@ const BUILT_IN_AGENTS = [
 // 自定义 agent 文件即使未在 kilo.json 配键也会被 Kilo 加载，因此 verify 同样必须显式补写。
 const CUSTOM_HIDDEN_AGENTS = ["verify"];
 const HIDDEN_AGENTS = [...BUILT_IN_AGENTS, ...CUSTOM_HIDDEN_AGENTS];
-// 严格档仍保留质量闭环：todo/goal/dual_review 不再禁用（层 1/2/3 门禁与同模型自动审查
-// 依赖 todowrite；dual_review 在 singleModel 钉扎下三席同模型，不会混入其他模型）。
+// 严格档仍保留质量闭环：permission 层不对 todo/goal/dual_review 写 deny（层 1/2/3 门禁与
+// 同模型自动审查依赖 todowrite；dual_review 在 singleModel 钉扎下三席同模型，不会混入其他模型）。
+// 注意：本脚本只清理 permission deny，不会改写顶层 tools 开关——模板若设 tools.goal=false，
+// goal 工具仍不装载；quality-gate 闭环本身只依赖 todowrite，不依赖 goal。
 // 仍禁用会引入其他模型或增强注入的入口：task/agent_manager（子代理模型不保证同模型）、
 // moa（多模型聚合）、skill/记忆工具（保持严格隔离口径）。
 const SINGLE_DENY_TOOLS = [
@@ -57,10 +93,77 @@ function readText(file) {
   return fs.readFileSync(file, "utf8");
 }
 
+// 配置文本容错解析（与 lib/hx-client.ts parseJsonc 同口径）：容忍 BOM、// 与 /* */ 注释、
+// 尾逗号。状态机跟踪字符串/转义，保护 "https://..." 与 \" 形态；注释替换为空格保留换行。
+function stripTrailingCommas(text) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (j < text.length && (text[j] === "}" || text[j] === "]")) continue;
+    }
+    out += c;
+  }
+  return out;
+}
+function stripJsonComments(text) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  let inLine = false;
+  let inBlock = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (inLine) {
+      if (c === "\n" || c === "\r") { inLine = false; out += c; }
+      else out += " ";
+      continue;
+    }
+    if (inBlock) {
+      if (c === "*" && next === "/") { inBlock = false; out += "  "; i++; continue; }
+      out += (c === "\n" || c === "\r") ? c : " ";
+      continue;
+    }
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === "/" && next === "/") { inLine = true; out += "  "; i++; continue; }
+    if (c === "/" && next === "*") { inBlock = true; out += "  "; i++; continue; }
+    out += c;
+  }
+  return out;
+}
+function parseJsonc(text) {
+  const src = String(text ?? "").replace(/^\uFEFF+/, "");
+  try {
+    return JSON.parse(stripTrailingCommas(src));
+  } catch {
+    return JSON.parse(stripTrailingCommas(stripJsonComments(src)));
+  }
+}
+
 function readJson(file) {
   const text = readText(file);
   try {
-    return { text, value: JSON.parse(text) };
+    return { text, value: parseJsonc(text) };
   } catch (e) {
     throw new Error(`配置不是合法 JSON：${file}：${e?.message ?? e}`);
   }
@@ -474,7 +577,7 @@ function describeDiff(before, after, { model, variant }) {
     `failover.chain.models: ${JSON.stringify(before.provider?.[PROVIDER_ID]?.options?.failover?.chain?.models ?? [])} -> []`,
     `singleModel: ${singleModelOfOptions(before.provider?.[PROVIDER_ID]?.options) || "(none)"} -> ${bare}`,
     `agents: 其余 primary agent -> hidden subagent，仅保留 ${AGENT_NAME}`,
-    `permission: task/moa/agent_manager/skill/记忆工具 deny；todo/goal/dual_review 保持可用（质量闭环）`,
+    `permission: task/moa/agent_manager/skill/记忆工具 deny；permission 层不封 todo/dual_review（顶层 tools 关闭的 goal 等工具不会因此恢复）`,
     `compaction.auto: true`,
     `experimental.task_model_selection: false`,
   ];
@@ -720,7 +823,7 @@ function usage() {
 
 说明：
   - enter 会备份当前部署配置，并把主模型、small/subagent/memory、全部 agent、failover、moa、dual_review 全部钉到同一模型。
-  - enter 把其余 agent（含未写入配置的内置 agent）降为 hidden subagent，清空 instructions/skills；保留 todo/goal/dual_review 与自动压缩以维持质量闭环，禁止 task/moa/agent_manager/skill/记忆工具，并关闭 task_model_selection。
+  - enter 把其余 agent（含未写入配置的内置 agent）降为 hidden subagent，清空 instructions/skills；permission 层不封 todo/dual_review 并保留自动压缩以维持质量闭环（顶层 tools 已关的 goal 工具不会因此恢复），禁止 task/moa/agent_manager/skill/记忆工具，并关闭 task_model_selection。
   - 进入后必须重载 Kilo 窗口；使用结束执行 restore 并再次重载。
   - install 在单模型模式活动期间会拒绝覆盖配置。`);
 }

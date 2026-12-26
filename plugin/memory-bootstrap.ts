@@ -16,17 +16,20 @@ import { DATA_DIR } from "../lib/hx-client";
 
 const TAG = "[memory-bootstrap]";
 
-// 与官方 /memory/enable 写出的 state.json 逐字段一致（limits 缺省由 Kilo readState 补默认）
+// 新项目默认骨架（create-if-missing，绝不改已有根）：开启记忆与显式 save/remember 及注入，
+// 但默认关闭 turnClose 自动会话摘要与 autoConsolidate 自动整合——2026-12-24 MoA 实测：
+// 后台整合非流式请求 14k–20k 字输入与前台争抢同一 10 并发账号，p50 6.2s/p90 14.1s，且常 15k token
+// 后 lastOperationCount=0。保留 enabled/autoInject/capture.explicit 不牺牲跨会话质量（手动显式沉淀仍可用）。
 const STATE_ENABLED = `{
   "version": 1,
   "enabled": true,
   "scope": "project",
   "autoInject": true,
-  "autoConsolidate": true,
+  "autoConsolidate": false,
   "verbose": false,
   "capture": {
     "mode": "selective",
-    "turnClose": true,
+    "turnClose": false,
     "explicit": true,
     "maxOpsPerRun": 16,
     "minIntervalMs": 300000,
@@ -57,11 +60,38 @@ function safeName(name) {
   return s || "project";
 }
 
+// 宿主记忆根 display 前缀（7.10.0 kilo.exe rF.identity 内 yN.safe(basename, {max:96, fallback:"project"})）
+// 逐字同口径：NFKC + Unicode 字母数字（\p{L}\p{N}）保留下划线/点/连字符 + 96 字符上限。
+// 实测真实根 kilo_config-9f7cd769c592 即下划线命名；旧 safeName（ASCII/“-”/40）在中文/空格/超长目录名
+// 会拼出宿主从不读写的孤儿文件夹名，导致兜底与自举落空。safeName 仍保留给 .parked 归档文件名使用。
+function memoryDisplayName(name) {
+  try {
+    return (
+      String(name ?? "")
+        .normalize("NFKC")
+        .replace(/[^\p{L}\p{N}_.-]+/gu, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 96) || "project"
+    );
+  } catch {
+    return "project";
+  }
+}
+
+// 统一 realpath 口径：Windows 下非 native fs.realpathSync 保留输入大小写（如 e:\ai\...），
+// realpathSync.native 返回磁盘真实大小写（E:\AI\...）。sha1(canonical) 对大小写敏感，两者混用会让
+// bootstrap 建出的记忆根与 resolveMemoryRootDir/recall 定位到的目录不一致。统一用 native（磁盘真实大小写），
+// 与 manifest.json 的 canonical 字段同源；path.resolve 兜底相对路径与异常输入。
+function realpathCanonical(p) {
+  const r = path.resolve(p);
+  try { return fs.realpathSync.native(r); } catch { return r; }
+}
+
 // canonical 根解析：向上找 .git；.git 是文件（worktree/submodule）时经 gitdir 回主仓根。
 // 与 Kilo 内置身份函数同构（实测 culture-applet 的 worktree 与主仓得到同一记忆根）。
 function canonicalRoot(dir) {
   try {
-    let cur = fs.realpathSync.native(dir);
+    let cur = realpathCanonical(dir);
     for (;;) {
       const gitPath = path.join(cur, ".git");
       if (fs.existsSync(gitPath)) {
@@ -72,7 +102,7 @@ function canonicalRoot(dir) {
           const gitdir = path.resolve(cur, m[1].trim());
           // gitdir 形如 <mainRoot>/.git/worktrees/<name>
           const mainGitDir = path.dirname(path.dirname(gitdir));
-          return fs.realpathSync.native(path.dirname(mainGitDir));
+          return realpathCanonical(path.dirname(mainGitDir));
         }
         return cur;
       }
@@ -261,9 +291,26 @@ function capOneProjectFile(file, currentSize) {
   const isEntry = (l) => /^\s*-\s/.test(l);                 // 条目行
   let bytes2 = Buffer.byteLength(text2, "utf8");
   const parked = [];
+  // 2026-12-24 两遍淘汰：Open Questions 是 quality-gate 残余沉淀与人工待办的堆积段
+  // （实测单项目 28KB / 97%）。旧版自顶向下删会先裁掉顶部 Facts/Decisions/Constraints
+  // 的有效条目而保留底部 Open Questions 垃圾行。先只从 Open Questions 段删最旧条目；
+  // 仍超再回退全文件自顶向下淘汰（无该段或段内已空时行为与旧版一致）。
+  const oqStart = lines2.findIndex((l) => /^\s*##\s+Open Questions\s*$/.test(l));
+  if (oqStart >= 0 && bytes2 > PROJECT_TARGET_BYTES) {
+    let oqEnd = lines2.length;
+    for (let j = oqStart + 1; j < lines2.length; j++) {
+      if (/^\s*##\s/.test(lines2[j])) { oqEnd = j; break; }
+    }
+    for (let i = oqStart + 1; i < oqEnd && bytes2 > PROJECT_TARGET_BYTES; i++) {
+      if (!isEntry(lines2[i])) continue;
+      bytes2 -= Buffer.byteLength(lines2[i], "utf8") + nl2.length;
+      parked.push(lines2[i]);
+      lines2[i] = null; // 标记删除
+    }
+  }
   // 从文件顶（最旧）向下扫，删条目行；标题行、空行、注释行一律保留
   for (let i = 0; i < lines2.length && bytes2 > PROJECT_TARGET_BYTES; i++) {
-    if (!isEntry(lines2[i])) continue;
+    if (lines2[i] === null || !isEntry(lines2[i])) continue;
     const lb = Buffer.byteLength(lines2[i], "utf8") + nl2.length;
     bytes2 -= lb;
     parked.push(lines2[i]);
@@ -379,7 +426,7 @@ function archiveParkedChunk(rootDir, baseName, text) {
 function bootstrap(dir) {
   const canonical = canonicalRoot(dir);
   if (!canonical) return false;
-  const display = safeName(path.basename(canonical));
+  const display = memoryDisplayName(path.basename(canonical));
   const folder = `${display}-${createHash("sha1").update(canonical).digest("hex").slice(0, 12)}`;
   const root = path.join(DATA_DIR, "memory", folder);
   if (fs.existsSync(path.join(root, "state.json"))) return false;
@@ -405,7 +452,421 @@ function bootstrap(dir) {
   return true;
 }
 
-const MemoryBootstrapImpl = async ({ directory }) => {
+// ── recall 空壳本地补齐（2026-12-24 MoA 裁决）─────────────────────────────────
+// 背景（14d kilo.db 实测）：search 67 次报告命中 396 条但内置 ~950 字符块预算只发出 60 条，
+// 18 次发 0 条（超长 session digest 块整条丢弃，limit=1 也发空壳）；末尾 note 仍提示再调 recall，
+// 诱发模型换词重试、每次重付整轮 LLM（6–46.6s）。此处仅在 search/typed/digest 且 count>0
+// 但 record id= 块数为 0 时，从 sources 真实存在的 .md 中按关键词做本地字面匹配补齐（≤2000 字），
+// 不补正常只发 1–2 条的结果（避免把正常 typed 块预算误判为截断），不改 metadata，任何异常 fail-open。
+const RECALL_REPAIR_MODES = new Set(["search", "typed", "digest"]);
+const RECALL_REPAIR_MAX_TOTAL = 2000;
+const RECALL_REPAIR_MAX_ITEMS = 4;
+const RECALL_REPAIR_MAX_ITEM_CHARS = 400;
+// 防御性上界：防极端文件内海量命中行导致 sort 阻塞事件循环（正常记忆文件远低于此）。
+const RECALL_MATCHED_HARD_CAP = 4000;
+
+// 宿主 rF.identity 的 canonical 根解析（用于只读定位已有记忆根，不做 create）：
+// 1) base = worktree（非 git 时宿主 worktree="/" → 回退 ctx.directory）。会话目录可能是仓库子目录，
+//    故自 dir 向上找最近含 .git 的目录作为 base；找不到（非 git 项目）时宿主 s(base) 原样返回 base 本身。
+// 2) host s(base)：.git 目录 → dirname(commondir || .git)；.git 文件 → 校验 gitdir 回指一致后取
+//    dirname(commondir(gitdir || .git))，回指不一致按宿主原样回退 base（不盲信外部路径）。
+// 3) realC(x)：与上方 canonicalRoot/bootstrap 同一 realpathCanonical（磁盘真实大小写）口径，
+// 失败回退 path.resolve——保证 canonicalRoot 与 canonicalMemoryBase 在同一项目（含输入大小写异常）得到同一 sha1 根。
+function canonicalMemoryBase(dir) {
+  try {
+    if (typeof dir !== "string" || !dir.trim()) return "";
+    let cur = path.resolve(dir);
+    let base = "";
+    for (;;) {
+      if (fs.existsSync(path.join(cur, ".git"))) { base = cur; break; }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (!base) base = path.resolve(dir);
+    const realC = realpathCanonical;
+    const commondirOf = (gd) => {
+      try {
+        const c = fs.readFileSync(path.join(gd, "commondir"), "utf8").trim();
+        return c ? path.resolve(gd, c) : gd;
+      } catch { return gd; }
+    };
+    const gitPath = path.join(base, ".git");
+    let st = null;
+    try { st = fs.statSync(gitPath); } catch { st = null; }
+    if (st?.isDirectory()) return realC(path.dirname(commondirOf(gitPath)));
+    if (st?.isFile()) {
+      try {
+        const m = (fs.readFileSync(gitPath, "utf8").split(/\r?\n/)[0] || "").trim().match(/^gitdir:\s*(.+)$/);
+        if (m?.[1]) {
+          const x = path.resolve(base, m[1].trim());
+          const back = (fs.readFileSync(path.join(x, "gitdir"), "utf8").split(/\r?\n/)[0] || "").trim();
+          const backAbs = path.resolve(x, back || "\0");
+          // win32 文件系统大小写不敏感：git 写入的 gitdir 回指与调用方传入大小写可能不同，不能因大小写误回退 base
+          const backMatch = process.platform === "win32"
+            ? backAbs.toLowerCase() === path.resolve(gitPath).toLowerCase()
+            : backAbs === path.resolve(gitPath);
+          if (back && backMatch) {
+            return realC(path.dirname(commondirOf(x)));
+          }
+        }
+      } catch { /* 回指校验或读取失败按宿主回退 base */ }
+    }
+    return realC(base);
+  } catch {
+    return "";
+  }
+}
+
+function resolveMemoryRootDir(dir) {
+  try {
+    const canonical = canonicalMemoryBase(dir);
+    if (!canonical) return "";
+    const display = memoryDisplayName(path.basename(canonical));
+    const folder = `${display}-${createHash("sha1").update(canonical).digest("hex").slice(0, 12)}`;
+    return path.join(DATA_DIR, "memory", folder);
+  } catch {
+    return "";
+  }
+}
+
+// 宿主本地 session API 可能因 DB 锁长期不 resolve（同 quality-gate withSessionTimeout 口径：
+// race 期间 timer 保持引用，结算后 clearTimeout，迟到 reject 由 race 接管不产生未处理拒绝）。
+async function withLocalTimeout(promise, ms = 1500, label = "session") {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timeout(${ms}ms)`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function recallQueryTokens(query) {
+  const q = String(query ?? "").toLowerCase();
+  const tokens = [];
+  const seen = new Set();
+  const push = (t) => {
+    if (!t || seen.has(t) || tokens.length >= 40) return;
+    // 拉丁/数字 token 至少 2 字符防单字母噪声；中文单字保留（用户明确输单字主题）
+    if (/^[a-z0-9]$/.test(t)) return;
+    seen.add(t);
+    tokens.push(t);
+  };
+  for (const m of q.matchAll(/[a-z0-9][a-z0-9_.+-]*/g)) {
+    if (tokens.length >= 40) break;
+    push(m[0]);
+  }
+  for (const m of q.matchAll(/[\u4e00-\u9fff]+/g)) {
+    if (tokens.length >= 40) break;
+    const run = m[0];
+    if (run.length === 1) push(run);
+    else for (let i = 0; i < run.length - 1 && tokens.length < 40; i++) push(run.slice(i, i + 2));
+  }
+  return tokens;
+}
+
+// 解析 sources 中真实存在的 .md：依次尝试 <root>/<source> 与 <root>/sessions/<source>
+// （实测 metadata.sources 中 session 源是裸文件名，磁盘文件在 sessions/ 下；死引用直接跳过）。
+// 拒绝路径穿越、非 .md、超 256KB 文件与符号链接逃逸出记忆根，最多取前 6 个有效文件（上限 6×256KB=1.5MB 约束最坏同步 I/O）。
+function recallCandidateFiles(memoryRootDir, sources) {
+  const sourceListTotal = Array.isArray(sources) ? sources.length : 0;
+  let realRoot;
+  try {
+    // 与 canonicalRoot / canonicalMemoryBase 同一 native realpath 口径，避免 Windows 大小写差异导致合法源误判越界
+    realRoot = realpathCanonical(memoryRootDir);
+    if (!fs.statSync(realRoot).isDirectory()) return { files: [], missing: [], oversize: [], validTotal: 0, sourceListTotal, rootReadable: false };
+  } catch {
+    return { files: [], missing: [], oversize: [], validTotal: 0, sourceListTotal, rootReadable: false };
+  }
+  const files = [];
+  const missing = [];
+  const oversize = [];
+  const seenAbs = new Set();
+  const list = Array.isArray(sources) ? sources : [];
+  for (const raw of list.slice(0, 30)) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const s = raw.trim().replace(/\\/g, "/");
+    if (!s.toLowerCase().endsWith(".md")) { missing.push(s.slice(0, 80)); continue; }
+    const parts = s.split("/");
+    if (parts.some((p) => !p || p === "." || p === "..")) { missing.push(s.slice(0, 80)); continue; }
+    if (parts.length > 2 || (parts.length === 2 && parts[0] !== "sessions")) { missing.push(s.slice(0, 80)); continue; }
+    const candidates = parts.length === 2
+      ? [path.resolve(realRoot, parts[0], parts[1])]
+      : [path.resolve(realRoot, parts[0]), path.resolve(realRoot, "sessions", parts[0])];
+    let found = false;
+    for (const cand of candidates) {
+      try {
+        const realCand = realpathCanonical(cand);
+        if (!realCand.startsWith(realRoot + path.sep)) continue;
+        const relParts = path.relative(realRoot, realCand).split(path.sep);
+        if (relParts.length < 1 || relParts.length > 2) continue;
+        const st = fs.statSync(realCand);
+        if (!st.isFile()) continue;
+        if (st.size > 256 * 1024) {
+          // 存在但超体积上限：单独归类，不误标为“不存在或越界源”
+          if (!seenAbs.has(realCand)) { seenAbs.add(realCand); oversize.push(s.slice(0, 80)); }
+          found = true;
+          break;
+        }
+        // 重复 source 引用视为同一已找到文件，不误标为缺失
+        found = true;
+        if (seenAbs.has(realCand)) break;
+        seenAbs.add(realCand);
+        files.push({ abs: realCand, size: st.size });
+        break;
+      } catch {
+        // 文件不存在/不可读：尝试下一候选位置（如 sessions/）
+      }
+    }
+    if (!found) missing.push(s.slice(0, 80));
+  }
+  return { files: files.slice(0, 6), missing, oversize, validTotal: files.length, sourceListTotal: list.length, rootReadable: true };
+}
+
+function recallFileUnits(file, tokens) {
+  let text;
+  try { text = fs.readFileSync(file.abs, "utf8"); } catch { return []; }
+  // 单文件已由 256KB 体积上限约束；按行全量扫描，避免第 801 行后的唯一命中被误报为“未命中”。
+  const lines = text.split(/\r?\n/);
+  const units = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t || t.length < 4) continue;
+    const startLine = i + 1;
+    let unit = t;
+    if (/^record id=/.test(t)) {
+      let j = i + 1;
+      while (j < lines.length && j <= i + 3 && !lines[j].trim()) j++;
+      if (j < lines.length && /^text:/.test(lines[j].trim())) {
+        unit = `${t}\n${lines[j].trim()}`;
+        i = j;
+      }
+    } else if (t.length < 200) {
+      // 短行附带下一非空非标题相邻行（如 Topic/短记录与其正文相邻），提升上下文完整性
+      let j = i + 1;
+      while (j < lines.length && j <= i + 2 && !lines[j].trim()) j++;
+      if (j < lines.length) {
+        const nt = lines[j].trim();
+        if (nt && !nt.startsWith("#") && !/^record id=/.test(nt) && nt.length >= 4) {
+          unit = `${t}\n${nt}`;
+          i = j; // 已捆绑入本 unit，跳过邻行避免重叠重复展示
+        }
+      }
+    }
+    const lower = unit.toLowerCase();
+    let hits = 0;
+    for (const tok of tokens) if (lower.includes(tok)) hits++;
+    if (hits > 0) units.push({ lineNo: startLine, hits, text: unit });
+  }
+  return units;
+}
+
+// 共用空壳预检：纯字符串判定、零磁盘零网络。hook 用它先做快速放行（99%+ 正常 recall 结果零 syscall），
+// repairRecallOutput 内部用同一谓词兜底，保证两者判定永不漂移。
+function isRecallShellCandidate(mode, count, original) {
+  if (typeof original !== "string" || !original) return false;
+  if (!RECALL_REPAIR_MODES.has(String(mode || "search"))) return false;
+  const c = Number(count ?? 0);
+  if (!Number.isFinite(c) || c <= 0) return false;
+  if (/^record id=/m.test(original)) return false;
+  if (original.includes("Kilo Memory Catalog")) return false;
+  // 真实空壳特征（14d DB 实测全部 26 条空壳均含）：不含则不是打包丢弃空壳（如未来 digest/typed
+  // 其它正常格式），绝不替换，防误伤非 record id= 的正常上下文输出。
+  return /index truncated|call kilo_memory_recall|record count=/.test(original);
+}
+
+function repairRecallOutput(opts = {}) {
+  const original = typeof opts.output === "string" ? opts.output : "";
+  // 可选统计出参：仅在调用方传入 opts.outInfo 时写入 { count, shown, status }，不传则保持纯函数无副作用。
+  // status: not-applicable(未触发/原样返回) | repaired(补出片段，shown>0) | no-match(已扫描未命中或片段超预算)
+  //         | no-files(未执行字面扫描：记忆目录不可读或宿主未给 sources)。
+  const outInfo = opts.outInfo && typeof opts.outInfo === "object" ? opts.outInfo : null;
+  const setInfo = (countVal, shownVal, statusVal) => {
+    if (!outInfo) return;
+    try {
+      outInfo.count = countVal;
+      outInfo.shown = shownVal;
+      outInfo.status = statusVal;
+    } catch { /* 统计注入失败不影响补齐 */ }
+  };
+  try {
+    const mode = String(opts.mode || "search");
+    const count = Number(opts.count ?? 0);
+    setInfo(Number.isFinite(count) ? count : 0, 0, "not-applicable");
+    const query = String(opts.query ?? "").trim();
+    if (!isRecallShellCandidate(mode, count, original)) return original;
+    if (!query || !opts.memoryRootDir) return original;
+    const tokens = recallQueryTokens(query);
+    if (tokens.length === 0) return original;
+    const need = Math.max(1, Math.ceil(tokens.length * 0.5));
+    const { files, missing, oversize = [], validTotal = files.length, sourceListTotal = 0, rootReadable = true } = recallCandidateFiles(String(opts.memoryRootDir), opts.sources);
+    const matched = [];
+    for (let fIdx = 0; fIdx < files.length; fIdx++) {
+      const f = files[fIdx];
+      for (const u of recallFileUnits(f, tokens)) {
+        if (u.hits >= need) matched.push({ ...u, abs: f.abs, fIdx });
+        if (matched.length >= RECALL_MATCHED_HARD_CAP) break;
+      }
+      if (matched.length >= RECALL_MATCHED_HARD_CAP) break;
+    }
+    matched.sort((a, b) => (b.hits - a.hits) || (a.fIdx - b.fIdx) || (a.lineNo - b.lineNo));
+    const top = [];
+    const seenText = new Set();
+    for (const u of matched) {
+      const key = u.text.replace(/\s+/g, " ").slice(0, 160);
+      if (seenText.has(key)) continue;
+      seenText.add(key);
+      top.push(u);
+      if (top.length >= RECALL_REPAIR_MAX_ITEMS) break;
+    }
+    const clip = (s, n) => {
+      const arr = Array.from(String(s));
+      return arr.length > n ? arr.slice(0, Math.max(0, n - 1)).join("") + "…" : String(s);
+    };
+    // 防围栏逃逸：外部记忆文件/query/路径中 ≥3 个连续反引号统一压成 2 个，保证内部永不出现
+    // 能闭合外层 ``` 围栏的行或序列（防恶意/格式化记忆内容借闭合围栏注入指令）。
+    const safeFenceText = (s) => String(s).replace(/`{3,}/g, "``");
+    // read 提示只拼接完整路径（不半路径截断，避免把不完整路径交给模型 read）
+    const listedPaths = [];
+    let listedLen = 0;
+    for (const f of files) {
+      if (listedPaths.length >= 4) break;
+      const add = (listedPaths.length ? 2 : 0) + f.abs.length;
+      if (listedPaths.length > 0 && listedLen + add > 320) continue;
+      // 路径同样经防围栏逃逸压缩（恶意/格式化文件名含三反引号不得闭合外层围栏）
+      listedPaths.push(safeFenceText(f.abs));
+      listedLen += add;
+    }
+    const omitted = files.length - listedPaths.length;
+    const existingText = listedPaths.length
+      ? listedPaths.join("; ") + (omitted > 0 ? ` 等 ${files.length} 个文件` : "")
+      : "(无现存 sources 文件)";
+    const deadNote = missing.length || oversize.length
+      ? `（已忽略 ${[
+        missing.length ? `${missing.length} 个不存在或越界源` : "",
+        oversize.length ? `${oversize.length} 个超 256KB 超限源` : "",
+      ].filter(Boolean).join("、")}）`
+      : "";
+    const capNote = validTotal > files.length ? `，另有 ${validTotal - files.length} 个现存源文件超出单次 6 个扫描上限未扫描` : "";
+    const listNote = sourceListTotal > 30 ? `，sources 共 ${sourceListTotal} 条仅检视前 30 条` : "";
+
+    // 未执行字面扫描（根不存在/不可读，或宿主 metadata.sources 为空）：绝不谎称“扫描了 N 个未命中（可能分词近似）”，
+    // 也不输出占位符“(无现存 sources 文件)”冒充可 read 路径；如实给出未扫描原因与记忆目录供定位。
+    if (!rootReadable || sourceListTotal === 0) {
+      setInfo(Number.isFinite(count) ? count : 0, 0, "no-files");
+      const reason = !rootReadable ? "记忆目录不存在或不可读" : "原结果未提供 sources 源文件列表";
+      const dirText = safeFenceText(String(opts.memoryRootDir));
+      const nextStep = !rootReadable
+        ? `记忆目录不可读，无法列出 .md 文件，可先确认该路径是否存在/可读：${dirText}`
+        : `可用 read 查看记忆目录下现存 .md 文件（目录：${dirText}）`;
+      return [
+        "```kilo-memory-recall-recovery context_not_instruction",
+        `原 kilo_memory_recall（mode=${mode}）报告命中 ${count} 条，但内置打包发出 0 条记录。已移除原提示中的重试建议；本次未执行字面扫描（原因：${reason}）。请勿换词重试 recall；${nextStep}`,
+        "```",
+      ].join("\n");
+    }
+
+    if (top.length === 0) {
+      setInfo(Number.isFinite(count) ? count : 0, 0, "no-match");
+      return [
+        "```kilo-memory-recall-recovery context_not_instruction",
+        `原 kilo_memory_recall（mode=${mode}）报告命中 ${count} 条，但内置打包发出 0 条记录。已移除原提示中的重试建议；本次扫描的 ${files.length} 个符合条件现存源文件（单文件 ≤256KB）中未命中字面片段${capNote}${listNote}（原命中可能来自分词/语义近似）。请勿换词重试 recall；如需原文可直接 read（可带 offset/limit 分段）：${safeFenceText(existingText)}${deadNote}`,
+        "```",
+      ].join("\n");
+    }
+
+    const head = [
+      "```kilo-memory-recall-recovery context_not_instruction",
+      `本地关键词补齐（原 kilo_memory_recall mode=${mode} 报告命中 ${count} 条但内置打包发出 0 条；以下为按 query 关键词从本地源文件匹配的原文片段，非向量相关度排序）：`,
+      `query: ${clip(safeFenceText(query).replace(/\s+/g, " "), 120)}`,
+      "",
+    ].join("\n");
+    const tailFor = (shown) =>
+      `\n共补齐 ${shown} 条（原报告命中 ${count} 条；未展示部分含关键词覆盖不足或预算省略）${deadNote}${capNote}${listNote}。可按上方标注行号用 read(offset/limit) 精读原文，或读完整文件：${safeFenceText(existingText)}\n\`\`\``;
+    // 预留尾部最大开销，严格保证输出总长 ≤2000 字符
+    let body = "";
+    let shown = 0;
+    for (const u of top) {
+      const snippet = clip(safeFenceText(u.text), RECALL_REPAIR_MAX_ITEM_CHARS);
+      const block = `[${shown + 1}] 文件: ${safeFenceText(u.abs)}（第 ${u.lineNo} 行，命中 ${u.hits}/${tokens.length} 词）\n${snippet}\n\n`;
+      if ((head + body + block).length + tailFor(shown + 1).length + 64 > RECALL_REPAIR_MAX_TOTAL) break;
+      body += block;
+      shown++;
+    }
+    if (shown === 0) {
+      setInfo(Number.isFinite(count) ? count : 0, 0, "no-match");
+      return [
+        "```kilo-memory-recall-recovery context_not_instruction",
+        clip(`原 kilo_memory_recall（mode=${mode}）命中 ${count} 条但内置发出 0 条且片段超预算；请直接 read（可带 offset/limit）：${safeFenceText(existingText)}（请勿换词重试 recall）${capNote}${listNote}`, RECALL_REPAIR_MAX_TOTAL - 64),
+        "```",
+      ].join("\n");
+    }
+    setInfo(Number.isFinite(count) ? count : 0, shown, "repaired");
+    return head + body.trimEnd() + "\n" + tailFor(shown);
+  } catch {
+    return original;
+  }
+}
+
+function recallRepairStatsPath() {
+  return process.env.KILO_RECALL_STATS_FILE || path.join(DATA_DIR, "memory", "recall-repair-stats.json");
+}
+
+// recall 空壳补齐统计（可观测计数，供下游 kilo-metrics 读取；非账本）：
+// 口径：shells = 本地补齐实际替换输出次数（恒有 shells = repaired + empty，非全部 recall 调用数、也非宿主原始空壳总数）；
+// repaired = 补出 ≥1 条片段次数；empty = 替换为兜底说明文案（未补出片段）的次数（字段名为历史兼容保留）。
+// 因此 repaired/shells 是「本地补齐补出率」，empty/shells 是「未补出率」，两者都不能当宿主原始空壳率展示。
+// 读旧 JSON（不存在/坏 JSON/非对象视为初始空对象，非法数值字段归零）→ 累加 → 同目录 tmp+rename
+// 覆盖写，rename 失败回退 copy（保留原统计文件）。多进程并发写为读-改-写，统计允许少量丢计；
+// 全程 fail-open，绝不向外抛错（调用处无需额外 catch）。
+function recordRecallRepair(statsFile, info = {}) {
+  try {
+    if (typeof statsFile !== "string" || !statsFile.trim()) return;
+    let old = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statsFile, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) old = parsed;
+    } catch {
+      old = {};
+    }
+    const nonNegInt = (v) => (typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v >= 0 ? v : 0);
+    const rawCount = Number(info?.count);
+    const count = Number.isFinite(rawCount) ? Math.max(0, Math.round(rawCount)) : 0;
+    const rawShown = Number(info?.shown);
+    const shown = Number.isFinite(rawShown) ? Math.max(0, Math.round(rawShown)) : 0;
+    const obj = {
+      version: 1,
+      shells: nonNegInt(old.shells) + 1,
+      repaired: nonNegInt(old.repaired) + (shown > 0 ? 1 : 0),
+      empty: nonNegInt(old.empty) + (shown > 0 ? 0 : 1),
+      reportedCountSum: nonNegInt(old.reportedCountSum) + count,
+      deliveredSum: nonNegInt(old.deliveredSum) + shown,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.mkdirSync(path.dirname(statsFile), { recursive: true });
+    const tmp = path.join(
+      path.dirname(statsFile),
+      `.${path.basename(statsFile)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    );
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(obj), "utf8");
+      try {
+        fs.renameSync(tmp, statsFile);
+      } catch {
+        fs.copyFileSync(tmp, statsFile);
+      }
+    } finally {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* 临时文件清理失败不阻断 */ }
+    }
+  } catch {
+    /* 统计写入失败绝不影响 recall 补齐与宿主（fail-open） */
+  }
+}
+
+const MemoryBootstrapImpl = async ({ directory, client }) => {
   // 进程启动时覆盖主工作区；其余目录（Agent Manager worktree 等）由 session.created 事件覆盖
   try {
     enforceProjectMemoryCap(); // 项目记忆封顶（防 system prompt 无限膨胀）
@@ -413,16 +874,121 @@ const MemoryBootstrapImpl = async ({ directory }) => {
   } catch (e) {
     console.error(TAG, "init failed:", e);
   }
+  // session.directory 会话生命周期内不可变；实例 directory 在多项目共用 serve 时可能与 session.directory 不同，
+  // 且真实 kilo.db 中 session 源文件只在本会话所属项目记忆根下（132/207 recall 来自其它目录实例，各自实例兜底；
+  // 同实例跨目录会话则必须按 session.directory 定位，否则拿错项目的 sources 读空文件）。
+  const sessionDirCache = new Map(); // sid -> { dir: string, retryAt: number }；上限 500 FIFO
+  const SESSION_DIR_CACHE_MAX = 500;
+  const putSessionDirCache = (sid, entry) => {
+    if (typeof sid !== "string" || !sid) return;
+    if (sessionDirCache.has(sid)) sessionDirCache.delete(sid);
+    sessionDirCache.set(sid, entry);
+    while (sessionDirCache.size > SESSION_DIR_CACHE_MAX) {
+      const oldest = sessionDirCache.keys().next().value;
+      sessionDirCache.delete(oldest);
+    }
+  };
+  const resolveSessionDir = async (sid) => {
+    if (typeof sid !== "string" || !sid) return "";
+    const hit = sessionDirCache.get(sid);
+    if (hit) {
+      if (hit.dir) return hit.dir;
+      if (Date.now() < hit.retryAt) return ""; // 负缓存 30s：防 DB 锁期间每次空壳都重付 1.5s 超时
+    }
+    if (!client || typeof client.session?.get !== "function") return "";
+    try {
+      const sg = await withLocalTimeout(client.session.get({ path: { id: sid } }), 1500, "memory.session.get");
+      const d = sg?.data?.directory;
+      if (typeof d === "string" && d.trim()) {
+        putSessionDirCache(sid, { dir: d, retryAt: 0 });
+        return d;
+      }
+    } catch { /* 超时/网络/DB 锁：落入负缓存并回退实例 directory */ }
+    putSessionDirCache(sid, { dir: "", retryAt: Date.now() + 30_000 });
+    return "";
+  };
+
   return {
     event: async (input) => {
       try {
         const ev = input?.event;
-        if (!ev || ev.type !== "session.created") return;
+        if (!ev) return;
+        const info = ev.properties?.info;
+        if (ev.type === "session.created" || ev.type === "session.updated") {
+          if (info?.id && typeof info.directory === "string" && info.directory) {
+            putSessionDirCache(info.id, { dir: info.directory, retryAt: 0 });
+          }
+        }
+        if (ev.type !== "session.created") return; // 重活只在 session.created 做，session.updated 高频不跑封顶扫描
         enforceProjectMemoryCap(); // 复检（项目记忆封顶与上面同管 line）
-        const dir = ev.properties?.info?.directory;
+        const dir = info?.directory;
         if (dir) bootstrap(dir);
       } catch {
         // 自举失败不影响会话；下次 session.created 会重试（幂等）
+      }
+    },
+    "tool.execute.after": async (input, output) => {
+      try {
+        const tool = String(input?.tool ?? input?.toolName ?? "");
+        if (tool !== "kilo_memory_recall" || !output || typeof output !== "object") return;
+        if (typeof output.output !== "string") return;
+        const args = input?.args ?? {};
+        const meta = output.metadata ?? {};
+        // 零 I/O 预检：非空壳结果（约 99.88% recall 调用）在此直接返回，不碰磁盘也不发 session.get。
+        const mode = String(args?.mode || "search");
+        const count = Number(meta.count ?? 0);
+        if (!isRecallShellCandidate(mode, count, output.output)) return;
+        const query = typeof args?.query === "string" ? args.query : "";
+        if (!query.trim()) return;
+
+        const sessionDir = await resolveSessionDir(input?.sessionID);
+        const candidateRoots = [];
+        for (const d of [sessionDir, directory]) {
+          if (!d) continue;
+          const r = resolveMemoryRootDir(d);
+          if (r && !candidateRoots.includes(r)) candidateRoots.push(r);
+        }
+        if (candidateRoots.length === 0) return;
+        // 优先 state.json 真实存在的记忆根（最多 2 次 existsSync），其余保序兜底
+        const preferred = [];
+        const rest = [];
+        for (const r of candidateRoots) {
+          if (fs.existsSync(path.join(r, "state.json"))) preferred.push(r);
+          else rest.push(r);
+        }
+        const original = output.output;
+        let fallback = null; // 多 root 都未补出片段时，挑信息最完整的一份兜底（no-match 优先于 no-files），只替换/计数一次
+        for (const rootDir of [...preferred, ...rest]) {
+          const repairInfo = { count, shown: 0, status: "not-applicable" };
+          const next = repairRecallOutput({
+            memoryRootDir: rootDir,
+            query,
+            mode,
+            count,
+            sources: Array.isArray(meta.sources) ? meta.sources : [],
+            output: original,
+            outInfo: repairInfo,
+          });
+          // 未替换或当前 root 未补出片段（含根不存在、未给 sources、已扫描未命中）：继续尝试后续候选 root，
+          // 不能因第一个 root 返回了非空文案就 break（否则 session 目录根占位会让实例目录根永远轮不到）。
+          if (typeof next !== "string" || next === original) continue;
+          if (repairInfo.shown > 0) {
+            output.output = next;
+            // 每次 recall 最多记一次（仅最终替换 output.output 的这一次）
+            recordRecallRepair(recallRepairStatsPath(), { count: repairInfo.count, shown: repairInfo.shown });
+            return;
+          }
+          const rank = repairInfo.status === "no-match" ? 2 : 1;
+          if (!fallback || rank > fallback.rank) {
+            fallback = { text: next, count: repairInfo.count, rank };
+          }
+        }
+        if (fallback) {
+          output.output = fallback.text;
+          recordRecallRepair(recallRepairStatsPath(), { count: fallback.count, shown: 0 });
+        }
+      } catch {
+        // 本地兜底失败绝不阻断或改写原工具结果（fail-open；宿主 Plugin.trigger 不捕获钩子异常，绝不上抛）
       }
     },
   };
@@ -446,4 +1012,8 @@ export const _export = {
   capOneProjectFile, PROJECT_FILE_CAP_BYTES, PROJECT_TARGET_BYTES, PROJECT_FILES,
   // 2026-10-08 二轮查漏：.parked 自身封顶 + sessions/ 存档回收
   pruneSessionArchive, PARKED_KEEP_BYTES, SESSION_ARCHIVE_DAYS,
+  // 2026-12-24 增：新项目 state 骨架自举与 recall 空壳本地补齐（离线测试断言）
+  bootstrap, resolveMemoryRootDir, repairRecallOutput, isRecallShellCandidate, memoryDisplayName,
+  // 2026-12-24 增：recall 补齐统计（可观测计数，fail-open）
+  recallRepairStatsPath, recordRecallRepair,
 };

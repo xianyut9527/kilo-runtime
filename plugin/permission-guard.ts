@@ -1,6 +1,7 @@
 // W3.3 动态权限守护（静态 permission 之外的兜底）
 // 契约（7.6.2 实测）：tool.execute.before 内 throw 会否决并中止该工具调用。
 // 定位：即使静态规则漏配或配置被改坏，这几类不可逆命令仍然拦得住。
+// 一键禁用：KILO_PERMISSION_GUARD_DISABLE=1（精确值 1）临时停用本插件全部钩子；宿主删除变量并重启后恢复；禁用态每工厂实例 stderr 告警一次。
 
 // 危险命令词（否定前瞻用）：wrapper 的参数值若恰是这些词，不得被当作参数值吞掉，
 // 否则 `env -i format` / `sudo -n format` / `env -i shutdown` 会漏拦（r3 反向必修）。
@@ -169,7 +170,7 @@ function pathsInCommand(cmd) {
   if (!cmd) return [];
   const out = [];
   const seen = new Set();
-  const push = (t) => {
+  const accept = (t) => {
     if (!t) return;
     // 裸密钥文件名（无目录分隔符的 .env / auth.json / id_rsa…）也算候选：
     // `readFileSync('.env')` 类形态无分隔符，靠「路径样子」过滤会整个漏掉
@@ -178,6 +179,14 @@ function pathsInCommand(cmd) {
     if (bareSecret || /[\\/]/.test(t) || /^[\w.-]+\.[A-Za-z0-9]{1,6}$/.test(t)) {
       if (!seen.has(t)) { seen.add(t); out.push(t); }
     }
+  };
+  const push = (t) => {
+    if (!t) return;
+    accept(t);
+    // --flag=value / VAR=value 形态：整 token 既不是裸名也常无路径样子（`--env-file=.env`
+    // 被「路径样子」过滤丢弃 → 绕开 .env 守护，2026-12-23 查漏）。按首个 = 拆出值再判。
+    const eq = t.indexOf("=");
+    if (eq >= 0 && eq < t.length - 1) accept(t.slice(eq + 1));
   };
   const re = /"([^"]+)"|'([^']+)'|([^\s"'|;&<>()]+)/g;
   let m;
@@ -201,8 +210,17 @@ function pathsInCommand(cmd) {
 // 不得 export：Kilo vE2 加载器会把模块里每个导出的函数都当插件工厂调用一遍
 // （与包装函数不同引用 → 钩子被重复注册两份）。实现保持模块私有，只导出包装后的工厂。
 const PermissionGuardImpl = async () => {
+  // 禁用态每工厂实例 stderr 告警一次：静默放行必须可观测（防变量被环境继承后长期失效）。
+  let disabledWarned = false;
   return {
     "tool.execute.before": async (input, output) => {
+      if (process.env.KILO_PERMISSION_GUARD_DISABLE === "1") {
+        if (!disabledWarned) {
+          disabledWarned = true;
+          console.warn("[permission-guard] ⚠️ 已被 KILO_PERMISSION_GUARD_DISABLE=1 一键禁用：危险命令与凭证路径不再拦截（仅限临时排障；删除该变量并重启宿主后恢复）");
+        }
+        return;
+      }
       const tool = input?.tool;
       const args = output?.args;
       // 长时 task 子代理硬约束（2026-10-01 反向审查必修项）：父会话 180s 内未见工具回执

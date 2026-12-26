@@ -28,8 +28,11 @@ mkdirSync(TMP, { recursive: true });
 mkdirSync(path.join(TMP, "kilo"), { recursive: true }); // DATA_DIR = XDG_DATA_HOME/kilo
 process.env.KILO_CONFIG_DIR = TMP;
 process.env.XDG_DATA_HOME = TMP;
+// loadCfg 多候选回退（2026-12-23）会追加默认 CLI 配置目录（XDG_CONFIG_HOME/kilo）：
+// 隔离到临时空目录，否则场景 e（空配置报错）会回退读到真实 ~/.config/kilo/kilo.json 而假失败。
+process.env.XDG_CONFIG_HOME = path.join(TMP, "xdg-config");
 writeFileSync(path.join(TMP, "kilo.json"), JSON.stringify({
-  provider: { hx: { options: { baseURL: "http://stub.local/v1", timeout: 5000, chunkTimeout: 2000 } } },
+  provider: { hx: { options: { baseURL: "https://stub.local/v1", timeout: 5000, chunkTimeout: 2000 } } },
 }));
 writeFileSync(path.join(TMP, "kilo", "auth.json"), JSON.stringify({ hx: { key: "test-key" } }));
 
@@ -97,7 +100,7 @@ const tripCircuit = async (ask) => {
   fetchMode = "overload";
   // 3 次单尝试过载（等价一次默认重试链的 trip 语义，且无 2s/6s 真实退避等待）
   for (let i = 0; i < 3; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
 };
 
@@ -118,7 +121,7 @@ const tripCircuit = async (ask) => {
   // open 态 + cooldown 未过 → fail fast（不会 fetch、不会走 cbOnSuccess）
   fetchCalls = 0;
   let err = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "late", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "late", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
   catch (e) { err = e; }
   assert("open 态 fail fast（0 fetch）", fetchCalls === 0 && err && /断路器/.test(err.message));
   assert("open 态未被迟到成功关断", circuitState() === "open");
@@ -130,12 +133,12 @@ const tripCircuit = async (ask) => {
   await tripCircuit(ask);
   fakeTime += 31_000; // 进 half-open
   fetchMode = "neterr";
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 3000, idleMs: 1000, attempts: 1 }); } catch {}
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 3000, idleMs: 1000, attempts: 1 }); } catch {}
   assert("probe 失败回退 open", circuitState() === "open");
   // 后续 fail fast（证明 probe 锁已释放）
   fetchCalls = 0;
   let err = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "next", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "next", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
   catch (e) { err = e; }
   assert("probe 释放后不卡死（fail fast）", err && /断路器/.test(err.message) && fetchCalls === 0);
 }
@@ -146,7 +149,7 @@ const tripCircuit = async (ask) => {
   await tripCircuit(ask);
   fakeTime += 31_000;
   fetchMode = "ok";
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000 });
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000 });
   assert("probe 成功 → closed", r === "hello" && circuitState() === "closed");
 }
 
@@ -156,7 +159,7 @@ const tripCircuit = async (ask) => {
   await tripCircuit(ask);
   fakeTime += 31_000;
   fetchMode = "overload";
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); } catch {}
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); } catch {}
   assert("probe 过载失败回退 open", circuitState() === "open");
 }
 
@@ -164,13 +167,13 @@ const tripCircuit = async (ask) => {
 {
   const { ask, circuitState } = await freshLoad(6);
   globalThis.fetch = async () => ({ ok: false, status: 401, text: async () => "unauthorized" });
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
   catch (e) { assert("401 直接抛", e.statusCode === 401); }
   assert("401 不触发断路器", circuitState() === "closed");
 
   const mod2 = await freshLoad(7);
   globalThis.fetch = async () => { throw new Error("ECONNRESET"); };
-  try { await mod2.ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 1000, idleMs: 500, attempts: 1 }); } catch {}
+  try { await mod2.ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 1000, idleMs: 500, attempts: 1 }); } catch {}
   assert("closed 态网络错不触发", mod2.circuitState() === "closed");
 }
 
@@ -181,7 +184,7 @@ const tripCircuit = async (ask) => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; return { ok: false, status: 410, text: async () => "model retired" }; };
   let err = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "retired", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "retired", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
   catch (e) { err = e; }
   assert("410 直接抛（statusCode 透传）", err && err.statusCode === 410);
   assert("410 不重试（仅 1 次 fetch，无 400/1200ms 空转）", calls === 1);
@@ -202,11 +205,11 @@ const tripCircuit = async (ask) => {
     let sent = false;
     return { ok: true, status: 200, body: { getReader: () => ({ read: async () => { if (sent) return { done: true }; sent = true; return { done: false, value: chunk }; } }) } };
   };
-  const p1 = ask({ baseURL: "http://x/v1", key: "k", model: "p1", prompt: "x", timeoutMs: 5000, idleMs: 2000 }).catch((e) => e);
+  const p1 = ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "p1", prompt: "x", timeoutMs: 5000, idleMs: 2000 }).catch((e) => e);
   await new Promise((r) => setTimeout(r, 20)); // 等 p1 拿到 probe 锁并进入冻结 fetch
   fetchCalls = 0;
   let err2 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "p2", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "p2", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
   catch (e) { err2 = e; }
   assert("并发 fanout 被 probe 锁拦（0 fetch）", err2 && /断路器/.test(err2.message) && fetchCalls === 0);
   unfreeze?.(); // 解冻 p1
@@ -228,13 +231,13 @@ const tripCircuit = async (ask) => {
     let sent = false;
     return { ok: true, status: 200, body: { getReader: () => ({ read: async () => { if (sent) return { done: true }; sent = true; return { done: false, value: chunk }; } }) } };
   };
-  const p1 = ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000 }).catch((e) => e);
+  const p1 = ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000 }).catch((e) => e);
   await new Promise((r) => setTimeout(r, 20)); // p1 拿到 probe 锁
   // half-open 态下非 probe 路径不应关断/不应释放 probe 锁：
   // p2 在 probe 锁占用时被 fail fast（若旧请求成功能释放锁，p2 会 fetch 并关断）
   fetchCalls = 0;
   let err2 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "old-late", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "old-late", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); }
   catch (e) { err2 = e; }
   assert("half-open 态非 probe 请求仍被 probe 锁拦", err2 && /断路器/.test(err2.message) && fetchCalls === 0);
   assert("half-open 态未被关断（等待 probe）", circuitState() === "half-open");
@@ -265,18 +268,18 @@ const tripCircuit = async (ask) => {
     }
     return { ok: false, status: 503, text: async () => "system cpu overloaded" };
   };
-  const pOld = ask({ baseURL: "http://x/v1", key: "k", model: "old", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => e);
+  const pOld = ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "old", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => e);
   await new Promise((r) => setTimeout(r, 20)); // 旧请求已进入冻结 fetch（非 probe）
   await tripCircuit(ask); // 旧请求在途时 3 连过载 trip
   fakeTime += 31_000;
-  const pProbe = ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => e);
+  const pProbe = ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => e);
   await new Promise((r) => setTimeout(r, 20)); // 新代 probe 已持锁
   releaseOld?.();
   await pOld;
   assert("旧请求迟到 400 不关断 half-open", circuitState() === "half-open");
   fetchCalls = 0;
   let blocked = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "blocked", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { blocked = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "blocked", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { blocked = e; }
   assert("旧请求 400 后 probe 锁仍有效", blocked && /断路器/.test(blocked.message) && fetchCalls === 0);
   releaseProbe?.();
   await pProbe;
@@ -303,20 +306,20 @@ const tripCircuit = async (ask) => {
     }
     return { ok: false, status: 503, text: async () => "system cpu overloaded" };
   };
-  const pStale = ask({ baseURL: "http://x/v1", key: "k", model: "stale", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => e);
+  const pStale = ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "stale", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => e);
   await new Promise((r) => setTimeout(r, 20)); // 旧 503 已冻结
   await tripCircuit(ask); // calls 2-4 → open
   fakeTime += 31_000;
-  const rProbe = await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
+  const rProbe = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
   assert("8c 探针成功关断", rProbe === "hello" && circuitState() === "closed");
   releaseStale?.();
   await pStale;
   assert("8c 旧 503 不污染计数（仍 closed）", circuitState() === "closed");
   for (let i = 0; i < 2; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: `fresh-${i}`, prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: `fresh-${i}`, prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
   assert("8c 两次新 503 未提前开断", circuitState() === "closed");
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "fresh-3", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "fresh-3", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   assert("8c 第三次新 503 才开断", circuitState() === "open");
 }
 
@@ -341,18 +344,18 @@ const tripCircuit = async (ask) => {
     if (call === 5) return sse();
     return { ok: false, status: 503, text: async () => "system cpu overloaded" };
   };
-  const pStale = ask({ baseURL: "http://x/v1", key: "k", model: "stale-ok", prompt: "x", timeoutMs: 120000, idleMs: 2000, attempts: 1 });
+  const pStale = ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "stale-ok", prompt: "x", timeoutMs: 120000, idleMs: 2000, attempts: 1 });
   await new Promise((r) => setTimeout(r, 20));
   await tripCircuit(ask); // calls 2-4 → open
   fakeTime += 31_000;
-  assert("8d 探针成功关断", (await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 })) === "hello" && circuitState() === "closed");
+  assert("8d 探针成功关断", (await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 })) === "hello" && circuitState() === "closed");
   for (let i = 0; i < 2; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: `fresh-${i}`, prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: `fresh-${i}`, prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
   assert("8d 两次新 503 计数中", circuitState() === "closed");
   releaseStale?.();
   assert("8d 旧成功返回", (await pStale) === "hello");
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "fresh-3", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "fresh-3", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   assert("8d 旧成功未清零计数（第三次新 503 开断）", circuitState() === "open");
 }
 
@@ -367,7 +370,7 @@ const tripCircuit = async (ask) => {
   assert("8e 陈旧 probe 兜底不回退", circuitState() === "half-open");
   fetchCalls = 0;
   let blocked = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "blocked", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "blocked", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); }
   catch (e) { blocked = e; }
   assert("8e 陈旧 finally 不清当前锁", blocked && /断路器/.test(blocked.message) && fetchCalls === 0);
 }
@@ -391,14 +394,14 @@ const tripCircuit = async (ask) => {
   // 但若回调路径有 leak（如 open 态迟到过载刷新 openedAt），冷却会顺延
   fetchMode = "overload";
   fetchCalls = 0;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "late-overload", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); } catch {}
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "late-overload", prompt: "x", timeoutMs: 5000, idleMs: 2000 }); } catch {}
   // open 态应 fail fast（0 fetch），且冷却起点不变
   assert("open 态迟到过载被 fail fast（0 fetch）", fetchCalls === 0);
   // 推进到原冷却结束时间 → 应能进 half-open（若 openedAt 被刷新则此时还 open）
   fakeTime = tripTime + 31_000;
   fetchMode = "ok";
   fetchCalls = 0;
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
   assert("冷却自 trip 时刻起算（31s 后 probe 成功关断）", r === "hello" && circuitState() === "closed" && fetchCalls === 1);
 }
 
@@ -419,13 +422,13 @@ const tripCircuit = async (ask) => {
   };
   fetchCalls = 0;
   let err10 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "q1", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "q1", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); }
   catch (e) { err10 = e; }
   assert("排队回执转 503 语义错误", err10 && /排队回执/.test(err10.message) && err10.statusCode === 503 && /overloaded/.test(err10.message) && fetchCalls === 1);
 
   // 10b：连续 3 次排队回执 → 断路器 open（证明被 isOverloadErr 分类计数，而非通用错误）
   for (let i = 0; i < 2; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: `q2-${i}`, prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: `q2-${i}`, prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
   assert("排队回执计入断路器（3 连 → open）", circuitState() === "open");
 
@@ -438,7 +441,7 @@ const tripCircuit = async (ask) => {
     text: async () => oddJson,
   });
   let err10c = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "q3", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "q3", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); }
   catch (e) { err10c = e; }
   assert("非排队 JSON 显式报错", err10c && /非 SSE 响应/.test(err10c.message) && err10c.statusCode === undefined);
 
@@ -451,7 +454,7 @@ const tripCircuit = async (ask) => {
     let sent = false;
     return { ok: true, status: 200, body: { getReader: () => ({ read: async () => { if (sent) return { done: true }; sent = true; return { done: false, value: chunk }; } }) } };
   };
-  const r10 = await ask({ baseURL: "http://x/v1", key: "k", model: "q4", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => `ERR:${e.message}`);
+  const r10 = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "q4", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => `ERR:${e.message}`);
   assert("SSE 正常路径不受拦截影响", r10 === "hello");
 }
 
@@ -473,7 +476,7 @@ const tripCircuit = async (ask) => {
   // 预检放行后真正 ask：cbAllowRequest 迁移 half-open 放 probe，网关已恢复 → 关断
   fetchMode = "ok";
   fetchCalls = 0;
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
   assert("预检放行后 probe 成功关断", r === "hello" && circuitState() === "closed" && fetchCalls === 1);
 }
 
@@ -490,7 +493,7 @@ const tripCircuit = async (ask) => {
   // ask() 的 cbAllowRequest 同口径：回拨后也必须能进 half-open 放 probe（而非 fail fast 死锁）
   fetchMode = "ok";
   fetchCalls = 0;
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "skew-probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => `ERR:${e.message}`);
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "skew-probe", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }).catch((e) => `ERR:${e.message}`);
   assert("时钟回拨下 probe 成功关断（迁移不死锁）", r === "hello" && circuitState() === "closed" && fetchCalls === 1);
 }
 
@@ -503,7 +506,7 @@ const tripCircuit = async (ask) => {
   fetchCalls = 0;
   const t0 = Date.now();
   let err13 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "glm-5.2", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err13 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "glm-5.2", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err13 = e; }
   assert("渠道不可用单次失败即抛（不 3 连空转）", err13?.statusCode === 503 && fetchCalls === 1);
   assert("渠道不可用不 trip 断路器（保持 closed）", circuitState() === "closed");
   assert("渠道不可用错误不进退避（快速失败）", (Date.now() - t0) < 1000);
@@ -523,7 +526,7 @@ const tripCircuit = async (ask) => {
   fetchCalls = 0;
   const t0 = realNow();
   let err14 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "glm-5.3-flash", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err14 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "glm-5.3-flash", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err14 = e; }
   assert("404 渠道不可用单次失败即抛（不重试）", err14?.statusCode === 404 && fetchCalls === 1);
   assert("404 渠道不可用不 trip 断路器（保持 closed）", circuitState() === "closed");
   assert("404 渠道不可用快速失败（真实墙钟 <1s）", (realNow() - t0) < 1000);
@@ -539,7 +542,7 @@ const tripCircuit = async (ask) => {
   fetchCalls = 0;
   const t0 = realNow();
   let err15 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "glm-5.3-flash", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err15 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "glm-5.3-flash", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err15 = e; }
   assert("503 渠道变体单次失败即抛（不 3 连空转）", err15?.statusCode === 503 && fetchCalls === 1);
   assert("503 渠道变体不 trip 断路器（保持 closed）", circuitState() === "closed");
   assert("503 渠道变体不进退避（真实墙钟 <1s）", (realNow() - t0) < 1000);
@@ -555,7 +558,7 @@ const tripCircuit = async (ask) => {
   fetchCalls = 0;
   const t0 = realNow();
   let err16 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "glm-5.3-flash", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err16 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "glm-5.3-flash", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err16 = e; }
   assert("404 notexist 单次失败即抛（不重试）", err16?.statusCode === 404 && fetchCalls === 1);
   assert("404 notexist 不 trip 断路器（保持 closed）", circuitState() === "closed");
   assert("404 notexist 快速失败（真实墙钟 <1s）", (realNow() - t0) < 1000);
@@ -571,38 +574,38 @@ const tripCircuit = async (ask) => {
   const writeCfg = (kilo, auth) => { writeFileSync(cfgPath, JSON.stringify(kilo)); writeFileSync(authPath, JSON.stringify(auth)); };
 
   // a. 仅旧结构（迁移兜底不回归）
-  writeCfg({ provider: { hx: { options: { baseURL: "http://legacy.local/v1", timeout: 1111 } } } }, { hx: { key: "legacy-key" } });
+  writeCfg({ provider: { hx: { options: { baseURL: "https://legacy.local/v1", timeout: 1111 } } } }, { hx: { key: "legacy-key" } });
   {
     const { loadCfg } = await freshLoad(18);
     const cfg = await loadCfg();
-    assert("loadCfg 旧结构兜底（options+key）", cfg?.baseURL === "http://legacy.local/v1" && cfg?.key === "legacy-key" && cfg?.options?.timeout === 1111);
+    assert("loadCfg 旧结构兜底（options+key）", cfg?.baseURL === "https://legacy.local/v1" && cfg?.key === "legacy-key" && cfg?.options?.timeout === 1111);
   }
 
   // b. 仅新结构（改名后主路径）
-  writeCfg({ provider: { openllamas: { options: { baseURL: "http://new.local/v1", timeout: 2222 } } } }, { openllamas: { key: "new-key" } });
+  writeCfg({ provider: { openllamas: { options: { baseURL: "https://new.local/v1", timeout: 2222 } } } }, { openllamas: { key: "new-key" } });
   {
     const { loadCfg } = await freshLoad(19);
     const cfg = await loadCfg();
-    assert("loadCfg 新结构直读（options+key）", cfg?.baseURL === "http://new.local/v1" && cfg?.key === "new-key" && cfg?.options?.timeout === 2222);
+    assert("loadCfg 新结构直读（options+key）", cfg?.baseURL === "https://new.local/v1" && cfg?.key === "new-key" && cfg?.options?.timeout === 2222);
   }
 
   // c. 新旧并存 → openllamas 优先
   writeCfg(
-    { provider: { openllamas: { options: { baseURL: "http://new.local/v1" } }, hx: { options: { baseURL: "http://legacy.local/v1" } } } },
+    { provider: { openllamas: { options: { baseURL: "https://new.local/v1" } }, hx: { options: { baseURL: "https://legacy.local/v1" } } } },
     { openllamas: { key: "new-key" }, hx: { key: "legacy-key" } }
   );
   {
     const { loadCfg } = await freshLoad(20);
     const cfg = await loadCfg();
-    assert("loadCfg 并存时 openllamas 优先（options+key）", cfg?.baseURL === "http://new.local/v1" && cfg?.key === "new-key");
+    assert("loadCfg 并存时 openllamas 优先（options+key）", cfg?.baseURL === "https://new.local/v1" && cfg?.key === "new-key");
   }
 
   // d. 混合形态：新结构 options + 旧 auth key → 两侧独立兜底
-  writeCfg({ provider: { openllamas: { options: { baseURL: "http://new.local/v1" } } } }, { hx: { key: "legacy-key" } });
+  writeCfg({ provider: { openllamas: { options: { baseURL: "https://new.local/v1" } } } }, { hx: { key: "legacy-key" } });
   {
     const { loadCfg } = await freshLoad(21);
     const cfg = await loadCfg();
-    assert("loadCfg 混合形态（openllamas options + hx key 兜底）", cfg?.baseURL === "http://new.local/v1" && cfg?.key === "legacy-key");
+    assert("loadCfg 混合形态（openllamas options + hx key 兜底）", cfg?.baseURL === "https://new.local/v1" && cfg?.key === "legacy-key");
   }
 
   // e. 空配置 → 报错点名 openllamas 路径（提示语与 SSOT 配置键一致）
@@ -623,7 +626,7 @@ const tripCircuit = async (ask) => {
   fetchCalls = 0;
   const t0 = realNow();
   let err18 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "deepseek-v4.1-flash-1017", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err18 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "deepseek-v4.1-flash-1017", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err18 = e; }
   assert("400 区域策略单次失败即抛（不重试）", err18?.statusCode === 400 && fetchCalls === 1);
   assert("400 区域策略不 trip 断路器（保持 closed）", circuitState() === "closed");
   assert("400 区域策略快速失败（真实墙钟 <1s）", (realNow() - t0) < 1000);
@@ -636,13 +639,13 @@ const tripCircuit = async (ask) => {
   fetchMode = "quota402";
   fetchCalls = 0;
   let err19 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "kimi-k3.1-pro", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err19 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "kimi-k3.1-pro", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err19 = e; }
   assert("402 余额签名单次失败即抛（不重试）", err19?.statusCode === 402 && fetchCalls === 1);
   assert("402 余额签名不 trip 断路器（保持 closed）", circuitState() === "closed");
   fetchMode = "payment402";
   fetchCalls = 0;
   let err20 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err20 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err20 = e; }
   assert("普通 402 同样快速失败（不重试）", err20?.statusCode === 402 && fetchCalls === 1);
 }
 
@@ -652,7 +655,7 @@ const tripCircuit = async (ask) => {
   fetchMode = "body413";
   fetchCalls = 0; body413Calls = 0;
   const original = "x".repeat(4000);
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: original, timeoutMs: 5000, idleMs: 2000, attempts: 3 });
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: original, timeoutMs: 5000, idleMs: 2000, attempts: 3 });
   const sentPrompt = JSON.parse(lastRequestBody).messages[0].content;
   assert("413 裁剪后原地重试成功（2 次 fetch）", r === "hello" && fetchCalls === 2);
   assert("413 重试 prompt 已裁剪且带截断标注", sentPrompt.length < original.length && sentPrompt.includes("截断"));
@@ -662,7 +665,7 @@ const tripCircuit = async (ask) => {
   fetchMode = "body413always";
   fetchCalls = 0; body413Calls = 0;
   let err21 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "y".repeat(4000), timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err21 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "y".repeat(4000), timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err21 = e; }
   assert("413 持续超限裁剪 3 级后 fatal（4 次 fetch）", err21?.statusCode === 413 && fetchCalls === 4);
 }
 
@@ -675,11 +678,11 @@ const tripCircuit = async (ask) => {
   fetchMode = "policy400";
   fetchCalls = 0;
   let err22 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { err22 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { err22 = e; }
   assert("half-open 400 策略中性释放并关断", err22?.statusCode === 400 && circuitState() === "closed" && fetchCalls === 1);
   fetchMode = "ok";
   fetchCalls = 0;
-  const ok22 = await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
+  const ok22 = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 });
   assert("400 中性释放后健康请求立即通过", ok22 === "hello" && fetchCalls === 1 && circuitState() === "closed");
 }
 {
@@ -689,7 +692,7 @@ const tripCircuit = async (ask) => {
   fetchMode = "quota402";
   fetchCalls = 0;
   let err23 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { err23 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { err23 = e; }
   assert("half-open 402 余额签名中性释放并关断", err23?.statusCode === 402 && circuitState() === "closed" && fetchCalls === 1);
 }
 // 21b. plain 4xx（非区域策略/余额签名）同样确定性中性释放：400/402/404/422 不重开熔断。
@@ -700,7 +703,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   fetchMode = mode;
   fetchCalls = 0;
   let err = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { err = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch (e) { err = e; }
   assert(`half-open plain ${status} 中性释放并关断`, err?.statusCode === status && circuitState() === "closed" && fetchCalls === 1);
 }
 
@@ -710,7 +713,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   const { ask, circuitState } = await freshLoad("21c-400");
   fetchMode = "overloaded400";
   for (let i = 0; i < 3; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
   assert("400+overloaded 不 trip 断路器", circuitState() === "closed" && fetchCalls === 3);
 }
@@ -718,7 +721,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   const { ask, circuitState } = await freshLoad("21c-net");
   fetchMode = "overloadedNet";
   for (let i = 0; i < 3; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
   assert("网络错+overloaded 不 trip 断路器", circuitState() === "closed" && fetchCalls === 3);
 }
@@ -728,7 +731,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   const { ask, circuitState } = await freshLoad("21d-502");
   fetchMode = "overloaded502";
   for (let i = 0; i < 3; i++) {
-    try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
+    try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "x", timeoutMs: 5000, idleMs: 2000, attempts: 1 }); } catch {}
   }
   assert("502+overloaded 仍按过载 trip", circuitState() === "open" && fetchCalls === 3);
 }
@@ -741,7 +744,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   fetchMode = "body413";
   fetchCalls = 0; body413Calls = 0;
   const original = "x".repeat(4000);
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: original, timeoutMs: 5000, idleMs: 2000, attempts: 3 });
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: original, timeoutMs: 5000, idleMs: 2000, attempts: 3 });
   const sentPrompt = JSON.parse(lastRequestBody).messages[0].content;
   assert("half-open 413 中性释放并裁剪自愈", r === "hello" && fetchCalls === 2 && circuitState() === "closed");
   assert("half-open 413 裁剪带截断标注", sentPrompt.length < original.length && sentPrompt.includes("截断"));
@@ -758,7 +761,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   fetchMode = "body413always";
   fetchCalls = 0; body413Calls = 0;
   let err24 = null;
-  try { await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: "y".repeat(4000), timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err24 = e; }
+  try { await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: "y".repeat(4000), timeoutMs: 5000, idleMs: 2000, attempts: 3 }); } catch (e) { err24 = e; }
   assert("half-open 413 持续超限裁剪 3 级后 fatal（4 次 fetch）", err24?.statusCode === 413 && fetchCalls === 4);
   assert("half-open 413 持续超限不重开熔断", circuitState() === "closed");
 }
@@ -769,7 +772,7 @@ for (const [mode, status] of [["plain400", 400], ["plain404", 404], ["plain422",
   fetchMode = "bodyLimit";
   fetchCalls = 0;
   const original = "z".repeat(12 * 1024 * 1024);
-  const r = await ask({ baseURL: "http://x/v1", key: "k", model: "m", prompt: original, timeoutMs: 5000, idleMs: 2000, attempts: 3 });
+  const r = await ask({ baseURL: "http://127.0.0.1/v1", key: "k", model: "m", prompt: original, timeoutMs: 5000, idleMs: 2000, attempts: 3 });
   const sentPrompt = JSON.parse(lastRequestBody).messages[0].content;
   assert("12MB 413 逐级裁剪 3 级后成功（4 次 fetch）", r === "hello" && fetchCalls === 4);
   assert("12MB 裁剪后字节低于模拟网关阈值", Buffer.byteLength(sentPrompt, "utf8") < 2_000_000);

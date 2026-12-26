@@ -117,7 +117,7 @@ Key 只存在运行时数据目录，不进入 git。修改 Key 不需要重新 
    ▼
 交付检查
    │  ├─ 普通代码改动：要求末次编辑后有真实通过的验证
-   │  └─ 高风险文件或 ≥3 个代码文件：自动 dual_review
+   │  └─ 高风险文件或 ≥8 个代码文件：自动 dual_review
    │      （正向查遗漏 + 反向找错 + 裁决终审）
    ▼
 返回改动、验证结果，以及审查/降级/显式跳过记录
@@ -192,7 +192,7 @@ Key 只存在运行时数据目录，不进入 git。修改 Key 不需要重新 
 
 该路径的隔离边界与残余影响：
 
-- `single` 模式的权限仍禁用 task 委派、moa 多模型聚合、Agent Manager、技能与记忆工具；todo/goal/dual_review 保持可用，quality-gate 三层门禁与回合出口兜底照常生效；
+- `single` 模式的权限仍禁用 task 委派、moa 多模型聚合、Agent Manager、技能与记忆工具；permission 层不封 todo/dual_review（若顶层 `tools` 已关闭 `goal` 工具则 goal 仍不装载，质量门禁只依赖 todowrite），quality-gate 三层门禁与回合出口兜底照常生效；
 - 复杂/高风险交付由 quality-gate 自动调用 dual_review：正/反/裁决三席全部钉扎当前选定模型，输出标注「同源复核」，不计为异源独立票；手动调用 dual_review 同样自动钉扎，不接受混用其他模型；选定模型不属于 openllamas 网关时，自动审查不会静默跳过，而是按未审交付阻断，需人工复核 diff 或显式执行 `echo "review-accepted: <原因>"`，手动 dual_review 则直接拒绝；
 - 模型与档位跟随模型选择器的当前选择，换模型即换执行对象；
 - 任务链路（含审查裁决）只用选定模型；后台会话标题/摘要/自动压缩仍使用配置中的轻量模型，不属于任务执行。需要连这些后台调用也钉死时，用 5.2 严格档；
@@ -204,7 +204,7 @@ Key 只存在运行时数据目录，不进入 git。修改 Key 不需要重新 
 
 - 主模型、轻任务、子代理、项目记忆、全部 agent、failover、moa 和 dual_review 都固定到同一模型；
 - 其他 primary agent 变为 hidden subagent，包括未写入 `kilo.json` 的内置 `ask/debug/summary/title` 等，主界面只保留 `single`；
-- 清空附加 `instructions` 与 `skills`，仍禁止 task 委派、moa、Agent Manager、技能和记忆工具；todo/goal/dual_review 与 quality-gate 三层门禁保留；
+- 清空附加 `instructions` 与 `skills`，仍禁止 task 委派、moa、Agent Manager、技能和记忆工具；permission 层保留 todo/dual_review 与 quality-gate 三层门禁（顶层 `tools` 关闭的 `goal` 工具不因此恢复）；
 - 保持自动压缩开启，关闭 `task_model_selection` 与 reasoningGate。
 
 以下命令在两平台都可执行（PowerShell 与 bash 都支持 `$HOME` 和正斜杠路径）：
@@ -298,6 +298,7 @@ node provider/hx-failover/test-reasoning-gate.mjs
 | 单模型锁定模式无法 install | 先运行 single-model `status`，再 `restore` |
 | `./install.sh` 提示 Permission denied（macOS/Linux） | 克隆或解压丢了可执行位：`chmod +x install.sh`，或直接用 `bash install.sh` |
 | 安装报 provider dist 指纹不匹配 | 产物与源码未同步：`cd provider/hx-failover && npm install && npm run build` 后重试；确认产物可用时加 `--force` |
+| 门禁或权限守护疑似误拦，需要临时停用排障 | 仅排障时在宿主进程环境设置 `KILO_QG_DISABLE=1`（quality-gate 全部提醒/审查/诊断钩子；编辑版本仍轻量记账）或 `KILO_PERMISSION_GUARD_DISABLE=1`（permission-guard）；仅精确值 `1` 生效，删除变量并重启宿主即恢复，勿常态开启 |
 
 ### 数据与隐私
 

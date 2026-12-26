@@ -670,6 +670,19 @@ t("session.idle 兜底：无 todowrite 的会话经 promptAsync 收到首条告�
       && sent[0].body.parts[0].text.includes("[maintenance-heartbeat]");
   } finally { endHook(h); }
 })());
+t("session.idle 维护告警带 noReply:true（只落库不触发模型回合），messageID 前缀与文案保持不变", await (async () => {
+  const h = hookSandbox();
+  try {
+    const sent = [];
+    const ctx = { client: { session: { promptAsync: async (a) => { sent.push(a); } } } };
+    const hooks = await mod.maintenanceHeartbeat(ctx);
+    await hooks.event({ event: { type: "session.created", properties: { sessionID: "s-noreply" } } });
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s-noreply" } } });
+    return sent.length === 1 && sent[0].body.noReply === true
+      && sent[0].body.messageID.startsWith("msg_maintenance_heartbeat_")
+      && sent[0].body.parts[0].text.includes("[maintenance-heartbeat]");
+  } finally { endHook(h); }
+})());
 t("session.idle：task 子会话不注入维护告警（避免额外模型回合污染）", await (async () => {
   const h = hookSandbox();
   try {
@@ -682,6 +695,28 @@ t("session.idle：task 子会话不注入维护告警（避免额外模型回合
     await hooks.event({ event: { type: "session.created", properties: { sessionID: "child-1" } } });
     await hooks.event({ event: { type: "session.idle", properties: { sessionID: "child-1" } } });
     return sent.length === 0;
+  } finally { endHook(h); }
+})());
+t("session.idle noReply 钉扎会话 agent/model/variant（防宿主 prepare 覆盖会话模型选择）", await (async () => {
+  const h = hookSandbox();
+  try {
+    const sent = [];
+    const rows = {
+      "s-pin-1": { data: { parentID: null, agent: "plan", model: { id: "kimi-k3.1-pro", providerID: "openllamas", variant: "low" } } },
+      "s-pin-2": { parentID: null, agent: "code", model: { id: "deepseek-v4.1-flash-1214", providerID: "openllamas", variant: "default" } },
+    };
+    const ctx = { client: { session: {
+      get: async (a) => rows[a.path.id],
+      promptAsync: async (a) => { sent.push(a); },
+    } } };
+    const hooks = await mod.maintenanceHeartbeat(ctx);
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s-pin-1" } } });
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s-pin-2" } } });
+    const b1 = sent.find((x) => x.path.id === "s-pin-1")?.body;
+    const b2 = sent.find((x) => x.path.id === "s-pin-2")?.body;
+    return sent.length === 2
+      && b1?.agent === "plan" && b1?.model?.providerID === "openllamas" && b1?.model?.modelID === "kimi-k3.1-pro" && b1?.variant === "low"
+      && b2?.agent === "code" && b2?.model?.modelID === "deepseek-v4.1-flash-1214" && b2?.variant === "default";
   } finally { endHook(h); }
 })());
 t("idle：旧告警已投递后出现新故障（文案变化）→ 30min TTL 内仍注入新告警", await (async () => {
@@ -698,6 +733,35 @@ t("idle：旧告警已投递后出现新故障（文案变化）→ 30min TTL �
     Date.now = () => realDateNow() + WARN_RECHECK_MS + 1000; // 越过重估窗口，仍在 A 的 30min TTL 内
     await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s-newfault" } } });
     return sent.length === 2 && sent[1].body.parts[0].text.includes("error.log");
+  } finally { endHook(h); }
+})());
+t("G4：多会话 session.created 共享进程级重估（同窗口只扫盘一次，各会话仍可各自收警）", await (async () => {
+  const h = hookSandbox(); // 无 state.json → 有告警
+  try {
+    const hooks = await mod.maintenanceHeartbeat({});
+    const realFs = { existsSync: fs.existsSync, readFileSync: fs.readFileSync, readdirSync: fs.readdirSync, statSync: fs.statSync, lstatSync: fs.lstatSync };
+    let probes = 0;
+    const dirPrefix = h.dir;
+    const wrap = (name) => {
+      const orig = realFs[name];
+      fs[name] = function (p, ...rest) {
+        try { if (String(p).startsWith(dirPrefix)) probes++; } catch { /* 计数失败不影响调用 */ }
+        return orig.call(this, p, ...rest);
+      };
+    };
+    for (const name of Object.keys(realFs)) wrap(name);
+    try {
+      await hooks.event({ event: { type: "session.created", properties: { sessionID: "g4-1" } } });
+      const afterFirst = probes;
+      await hooks.event({ event: { type: "session.created", properties: { sessionID: "g4-2" } } });
+      await hooks.event({ event: { type: "session.created", properties: { sessionID: "g4-3" } } });
+      const afterThree = probes;
+      const out = await afterTodo(hooks, "g4-2");
+      return afterFirst > 0 && afterThree === afterFirst && probes === afterFirst
+        && out.includes("[maintenance-heartbeat]") && out.includes("尚未跑过");
+    } finally {
+      for (const name of Object.keys(realFs)) fs[name] = realFs[name];
+    }
   } finally { endHook(h); }
 })());
 t("无 client 时 idle 兜底 fail-open（不抛错、不影响 todowrite 通道）", await (async () => {

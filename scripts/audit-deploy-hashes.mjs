@@ -11,7 +11,17 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEP = process.env.KILO_CONFIG_DIR || path.join(os.homedir(), ".config", "kilo");
+// 部署目录与 install.ps1 目标保持一致（默认 ~/.config/kilo）；KILO_CONFIG_DIR 仅在含
+// kilo.json 时采用，否则回退默认目录（Desktop 运行态该变量指向仅含桩 .jsonc 的 runtime 目录）。
+function pickDeployDir() {
+  const defaultDir = path.join(os.homedir(), ".config", "kilo");
+  const primary = process.env.KILO_CONFIG_DIR || defaultDir;
+  if (path.resolve(primary) === path.resolve(defaultDir)) return primary;
+  if (fs.existsSync(path.join(primary, "kilo.json"))) return primary;
+  if (fs.existsSync(path.join(defaultDir, "kilo.json"))) return defaultDir;
+  return primary;
+}
+const DEP = pickDeployDir();
 const strict = process.argv.includes("--strict");
 const manifestPath = path.join(ROOT, "install.manifest");
 if (!fs.existsSync(manifestPath)) { console.error(`缺少 ${manifestPath}`); process.exit(2); }

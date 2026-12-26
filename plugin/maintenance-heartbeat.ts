@@ -47,10 +47,11 @@
 //   注意：明确不按 DB 文件尺寸告警（回归钉死：大库 + 维护健康 = 不告）。
 //
 // 契约（repo 硬约束）：单导出工厂函数 + _export 命名空间（对象无 server 属性被加载器跳过）；
-// 全路径 never-throw（心跳自身故障绝不打扰会话）；仅用 node: 内建模块。
+// 全路径 never-throw（心跳自身故障绝不打扰会话）；仅用 node: 内建模块与仓内无副作用纯函数。
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promptPinOf } from "../lib/session-model";
 
 const STALE_DAYS = 7;
 const STALE_ERROR_HOURS = 48;
@@ -555,6 +556,16 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
     maybeWriteReclaimIntent(now);
     return currentWarning(now);
   };
+  // 2026-12-24 进程级共享重估：磁盘状态是机器级的，旧版每会话各自扫盘（后台子代理/批量
+  // 会话创建时重复读日志、readdir、递归 stat）。同进程共享 WARN_RECHECK_MS 窗口内的重估
+  // 结果；各会话条目只保留文案变化判定与投递/节流状态。
+  let sharedEval: { recheckAt: number; text: string | null } = { recheckAt: 0, text: null };
+  const evaluateShared = (now: number): string | null => {
+    if (now < sharedEval.recheckAt) return sharedEval.text;
+    const text = evaluate(now);
+    sharedEval = { recheckAt: now + WARN_RECHECK_MS, text };
+    return text;
+  };
 
   // 事件形态（2026-11-05 v3 修的 P0 死链）：Kilo 分发的是 `{ event: { id, type, properties } }`，
   // properties.sessionID / properties.info.id 携带会话 id（memory-bootstrap、memory-store、
@@ -577,12 +588,14 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
         const ev = parseEvent(input);
         if (!ev) return;
         if (ev.type === "session.created") {
-          refreshWarning(cache, ev.sid, Date.now(), () => evaluate(Date.now()));
+          refreshWarning(cache, ev.sid, Date.now(), () => evaluateShared(Date.now()));
           return;
         }
         if (ev.type === "session.idle") {
           // 维护告警只进主会话；task 子会话收到合成 user 消息会额外起模型回合并污染结果。
+          // 同一次 session.get 顺带取会话行作为 noReply 钉扎源（agent/model/variant）。
           const getSession = client?.session?.get;
+          let sgRow: Record<string, unknown> | null = null;
           if (typeof getSession === "function") {
             let timer: ReturnType<typeof setTimeout> | null = null;
             try {
@@ -593,6 +606,8 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
                 (getSession as (a: unknown) => Promise<unknown>).call(client.session, { path: { id: ev.sid } }),
                 timeout,
               ]);
+              const raw = (sg as { data?: Record<string, unknown> } | null)?.data ?? sg;
+              sgRow = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
               const parentID = String((sg as { data?: { parentID?: string }; parentID?: string })?.data?.parentID
                 ?? (sg as { parentID?: string })?.parentID ?? "");
               if (parentID) return;
@@ -605,15 +620,22 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
           const promptAsync = client?.session?.promptAsync;
           // 无注入通道就直接返回，绝不 consume——否则告警被标记成已投递却没人看到（吞告警）。
           if (typeof promptAsync !== "function") return;
-          refreshWarning(cache, ev.sid, Date.now(), () => evaluate(Date.now()));
+          refreshWarning(cache, ev.sid, Date.now(), () => evaluateShared(Date.now()));
           const entry = cache.get(ev.sid);
           if (!entry?.text || entry.delivered) return;
           const text = consumeWarning(cache, ev.sid, Date.now());
           if (!text) return;
           try {
+            // 会话钉扎：noReply 仍会走 SessionPrompt.prepare 的 setAgentModel——不传 agent/model
+            // 会把非默认模型的会话覆盖成 agent.code 默认模型；不传 variant（会话模型==agent
+            // 默认模型时）会把 default 档翻成 agent 默认档。两者均已用 7.10.0 探针实测复现。
+            const pin = promptPinOf(sgRow);
             await (promptAsync as (a: unknown) => Promise<unknown>).call(client.session, {
               path: { id: ev.sid },
               body: {
+                // noReply：告警仅落库供下一轮模型阅读，不在 idle 白跑一次模型回合
+                noReply: true,
+                ...pin,
                 parts: [{ type: "text", text: `${text}\n（为维护链路自动巡检结果，无需回复；如已知晓可忽略）` }],
                 messageID: `msg_maintenance_heartbeat_${ev.sid}_${Date.now().toString(36)}`,
               },
@@ -638,7 +660,7 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
         const sid = String(input.sessionID);
         // 每次工具调用都刷新（负缓存保证 5 分钟内零 IO）：创建之后才出现的故障也能被发现，
         // 且缓存文案永远新鲜。注意 refresh 不消费——只有真正注入时才 consume。
-        refreshWarning(cache, sid, Date.now(), () => evaluate(Date.now()));
+        refreshWarning(cache, sid, Date.now(), () => evaluateShared(Date.now()));
         if (input.tool !== "todowrite") return;
         const carrier = (output && typeof output === "object" && typeof output.output === "string")
           ? output

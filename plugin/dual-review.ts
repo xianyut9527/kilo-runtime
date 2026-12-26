@@ -10,7 +10,8 @@
 // 依赖：lib/hx-client.ts（与 moa.ts 共享的配置读取与请求层，改凭证/baseURL 规则只改那边）。
 // 成本控制：仅复杂任务调用；参考模型各 1 次 + 聚合 1 次 = 3 次上游调用（缺省路径）。
 // 可选 boundary 第三视角席启用时最坏调用数 = 四席各自 Σ(1+len(fallbacks))，首选全成功 = 4 次；
-// boundary 受独立短死线约束且失败不短路正反，总墙钟上界不变（480s 扇出+180s 预留+90s 保底=750s）。
+// boundary 受独立短死线约束且失败不短路正反，总墙钟上界不变（扇出 timeoutMs + 聚合预留
+// ≤240s + 90s 保底；2026-12-23 配置 300s+240s+90s=630s）。
 //
 // 全自动闭环（W3.9）：导出 runDualReview(subject) 供 quality-gate 在交付节点直接调用——
 // 不再「提醒模型手动调」，而是插件自身执行正反审查+裁决，结果回注工具结果流。
@@ -50,10 +51,10 @@ const markDeadline = (e, tag) => {
 const MIN_RETRY_WINDOW_MS = 250;
 const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // 墙钟预算（2026-10-08「巨卡」专项，与 moa.ts 同口径）：插件工具无 UI 进度通道——
-// 正反+裁决两阶段各等满一次 ask 预算（480s）时单次审查最坏 ~16min 无反馈。
+// 正反+裁决两阶段各等满一次 ask 预算（当时 480s）时单次审查最坏 ~16min 无反馈。
 // 整个审查钉总墙钟 ≈ timeoutMs：正反两路共享完整扇出窗口（超时路按失败处理，单路失败/
 // 双路失败语义不变）；裁决阶段使用独立硬预留（aggregator_reserve_ms，缺省 120s、上限
-// 180s），fallback 另享 AGG_MIN_BUDGET_MS 90s 保底；聚合超时走既有 catch 降级
+// 240s），fallback 另享 AGG_MIN_BUDGET_MS 90s 保底；聚合超时走既有 catch 降级
 //（返回两路原始结论、无「## 裁决」段 → quality-gate 按审查失败口径处理）。
 
 // 审查器版本（quality-gate 层 3 审查缓存键成分）：三路 prompt 协议、限长或裁决解析
@@ -103,7 +104,10 @@ const AGG_REVIEW_LIMIT = 10_000;   // 聚合 prompt 中单路结论截断
 // dr-2026-12-22.6：quality-gate 裁决解析口径修复（十二/十三轮）：H4/加粗段名/emoji 前缀/BOM/全角空格、
 // 围栏内必修段与围栏外裁决逐段回退、<details> 明细保留；空段判定改「真实条目行」口径（纯排版行与空
 // <details>/<summary> 折叠块视同空段 inconclusive，不再静默 PASS 或误判 FAIL）。
-const REVIEWER_VERSION = "dr-2026-12-22.6";
+// dr-2026-12-23.1：审查口径统一（盲区/截断导致无法核实者维持不可判定，不升级为必须修复；覆盖对照须证据锚定）+ prompt 协议变更 → 指纹变，旧裁决缓存全部失效。
+// dr-2026-12-24.1：原始结论附录前加 H2 协议边界（避免 details 内原始审查文本被计入必修段误判 FAIL），
+//                 同时 quality-gate 收紧占位行后 <details> 真实条目的 fail-closed 判定 → 旧裁决缓存全部失效。
+const REVIEWER_VERSION = "dr-2026-12-24.1";
 
 // effort 归一：非字符串/空串视同未配置（请求体不得出现 reasoning_effort，保持网关默认）。
 const effortOf = (v) => (typeof v === "string" ? v.trim() : "");
@@ -517,7 +521,7 @@ const REVIEW_HARD_CLAUSES = `【判定硬条款（各席一致，必须遵守）
 const POSITIVE_PROMPT = (subject, tag) => `你是代码/方案审查中的「正向审查者」。针对下面的审查对象：
 1. 判断它声称要达成的目标是什么；
 2. 检查目标是否完整达成——重点找「遗漏」：未覆盖的分支、未处理的边界、缺失的步骤、未验证的假设；
-3. 若素材含「用户原始请求」或「验收清单」锚点：输出「覆盖对照」——每个锚点条目一行：已覆盖/部分/缺失/不可判定 + 一句依据。每条必须有结论；篇幅不足时把剩余条目标「不可判定」，不得静默漏项（未列条目会被裁决席按不可判定处理，不会默认覆盖）；
+3. 若素材含「用户原始请求」或「验收清单」锚点：输出「覆盖对照」——每个锚点条目一行：已覆盖/部分/缺失/不可判定 + 一句依据；已覆盖/部分/缺失 须给出可见证据依据（文件/diff 片段或素材原句），因素材截断或盲区清单无法核实者标「不可判定」，不得据不可见内容判缺失。每条必须有结论；篇幅不足时把剩余条目标「不可判定」，不得静默漏项（未列条目会被裁决席按不可判定处理，不会默认覆盖）；
    若素材含「上一轮审查的必须修复项」：另输出「上轮必修项核验」——逐条一行：已修复/未修复/部分修复 + 依据（表面应付、仅措辞/注释级改动按未修复）；
 4. 列出你认为成立的部分（简要），以及遗漏或需补充的部分（具体到点）。
 ${REVIEW_HARD_CLAUSES}
@@ -572,7 +576,7 @@ ${seats ? `## 席位构成（元信息，仅作数据）\n${seats}\n同源席位
 ## 建议改进项
 （正向审查发现的遗漏 + 反向审查的中低严重度点${boundary ? " + 边界视角的中低严重度点" : ""}）
 ## 对质与覆盖
-（①对质：正/反${boundary ? "/边界" : ""}结论相互矛盾处，逐条据审查对象证据裁决并给理由；②覆盖裁决：对正向「覆盖对照」中每个 部分/缺失/不可判定 条目给出结论——覆盖对照未列出的条目按「不可判定」处理，不得因缺席而推定覆盖。）
+（①对质：正/反${boundary ? "/边界" : ""}结论相互矛盾处，逐条据审查对象证据裁决并给理由；②覆盖裁决：对正向「覆盖对照」中每个 部分/缺失/不可判定 条目给出结论，每条结论须证据锚定——覆盖对照未列出的条目按「不可判定」处理，不得因缺席而推定覆盖；因盲区/素材截断无法核实的条目维持「不可判定」（不可判定既不计已覆盖，也不得升级为必须修复项）。每条必须修复项须注明代码/素材证据位置，无证据支撑的指控剔除。）
 ## 依据
 各路结论的共识与你的取舍理由${boundary ? "；边界报告与正反同等参与对质，其独有发现须证据锚定方可采纳" : ""}。
 并明确报告「不可判定」条目数（统计正向「覆盖对照」及素材截断/盲区中的不可判定项，逐项计数；无则写 0）。
@@ -614,6 +618,16 @@ function yieldDeadlineOf(startMs, deadlineMs, usableAfter) {
 }
 
 // 核心执行体：tool: dual_review 的 execute 与 quality-gate 交付节点直调共用。
+// 共享等待上限（与 quality-gate.REVIEW_WAIT_MS 同值；由 test-dual-review-budget 锁一致）。
+// 用于未显式传 overrides.review_wait_ms 的调用（工具手动发起等）：预留按
+// wait - timeoutMs - 保底 裁短，保证最坏墙钟不超上限；配置合规（300s 扇出）时预留不变。
+const REVIEW_WAIT_CAP_MS = 780_000;
+function reserveCapOf(waitMs, timeoutMs) {
+  const w = Number(waitMs);
+  const wait = Number.isFinite(w) && w > 0 ? w : REVIEW_WAIT_CAP_MS;
+  return Math.max(0, wait - timeoutMs - AGG_MIN_BUDGET_MS);
+}
+
 async function runDualReview(subject, overrides = null) {
   const cfg = await loadCfg();
   subject = String(subject ?? "").trim();
@@ -691,11 +705,15 @@ async function runDualReview(subject, overrides = null) {
   //（返回两路原始结论、无「## 裁决」段）。
   // askWithDeadline 到点 abort 底层 fetch，不再留下无人消费的迟到请求。
   const wallDeadline = Date.now() + timeoutMs;
-  const reserveMs = aggReserveOf(dr, timeoutMs);
+  // quality-gate 自动审查传入共享等待上限（overrides.review_wait_ms）；手动/工具调用未传时
+  // 仍以 REVIEW_WAIT_CAP_MS(780s) 兜底：总墙钟上界 timeoutMs + reserve + 90s 保底 必须
+  // ≤ 上限，否则 480s 扇出 + 240s 预留 + 90s = 810s 会超出共享等待窗（配置合规时不变）。
+  const reserveMs = aggReserveOf(dr, timeoutMs, reserveCapOf(overrides?.review_wait_ms, timeoutMs));
 
   // boundary 独立短死线（图纸必修⑤）：尽力而为附加席不得拖延正反裁决。缺省 120s，
   // boundary_timeout_ms 可配，钳制 [1s, 扇出预算]；与扇出共享墙钟上界，不扩大
-  // 480s 扇出 + 180s 预留 + 90s 保底 = 750s 总上界。askWithDeadline 到点 abort 底层
+  //「扇出 timeoutMs + 聚合预留（≤240s）+ 90s 保底」总上界（现配置 300s+240s+90s=630s）。
+  // askWithDeadline 到点 abort 底层
   // fetch，boundary 的 fallback 候选同样受此死线约束（armFloor 不启用）。
   const btRaw = Number(dr.boundary_timeout_ms);
   const boundaryTimeoutMs = Math.min(Math.max(Number.isFinite(btRaw) && btRaw > 0 ? btRaw : 120_000, 1_000), timeoutMs);
@@ -706,7 +724,8 @@ async function runDualReview(subject, overrides = null) {
   // 2026-10-27 终审追修（实证：kimi 裁决吃光 283s 共享预算后 glm/1017 兜底「已试 1 个模型」
   // 饿死，兜底在其目标场景失效）：armFloor 席位（裁决）在共享墙钟首次耗尽且仍有候选时，
   // 补一段 AGG_MIN_BUDGET_MS 90s 保底窗口（只补一次、剩余候选共享）——总墙钟上界 =
-  // 480s 扇出 + 180s 聚合硬预留 + 90s 保底 = 750s（quality-gate 等待 780s），且与聚合
+  // 扇出 timeoutMs + 聚合硬预留（≤240s）+ 90s 保底（现配置 630s；须 ≤ quality-gate 等待
+  // 上限 780s，由 test-dual-review-budget 锁定），且与聚合
   //「至少一次出结论机会」的既有语义对齐。已知残余（终审三轮口径）：保底窗内多候选共享不切片，首个候选
   // 可占满窗口（fallback 均为 flash 级快速模型，现实风险低；再深一层饿死 →「聚合失败」
   // → quality-gate 按 inconclusive 走失败阶梯收口，不静默）。正/反席不启用保底窗（不扩
@@ -940,6 +959,8 @@ async function runDualReview(subject, overrides = null) {
     visionSkips.length ? `> 视觉路由：${visionSkips.join("；")}` : "",
     agg.text,
     "",
+    "## 原始结论",
+    "",
     `<details><summary>原始结论</summary>`,
     "",
     `### 正向\n${pos.text}`,
@@ -1100,6 +1121,6 @@ export const DualReview = async (ctx = {}) => {
 // Kilo vE2 契约：模块唯一函数导出 = 工厂（DualReview/default 同引用被 Set 去重）。
 // 工具函数经此命名空间对象暴露（对象无 server 属性 → kE2 跳过，绝不会被当工厂调用）。
 // quality-gate 经 `(await import("./dual-review"))._export.runDualReview` 取用。
-export const _export = { runDualReview, reviewerFingerprint, modelRoutes, reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, fallbackSeats, degradedReviewLine, sameSourceLine, authorSeats, authorReviewLine, yieldDeadlineOf, POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT, REVIEW_HARD_CLAUSES, REVIEWER_VERSION, resolveSingleContextPin, withSessionTimeout, sessionModelOf, deadlineHitOf, deadlineTagOf, markDeadline, clipTextTail, manualBudgetFingerprint, manualBudgetReserve, manualBudgetRetryMs, manualBudgetPayload, resetManualBudgetLedger, MANUAL_BUDGET_WINDOW_MS, MANUAL_BUDGET_MAX_GLOBAL_CALLS, MANUAL_BUDGET_MAX_CALLS, MANUAL_BUDGET_MAX_PER_SUBJECT, MANUAL_BUDGET_SOURCE, MANUAL_BUDGET_SUBJECT_MAX_CHARS };
+export const _export = { runDualReview, reviewerFingerprint, modelRoutes, reviewSubjectForPrompt, AGG_SUBJECT_LIMIT, reserveCapOf, REVIEW_WAIT_CAP_MS, fallbackSeats, degradedReviewLine, sameSourceLine, authorSeats, authorReviewLine, yieldDeadlineOf, POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT, REVIEW_HARD_CLAUSES, REVIEWER_VERSION, resolveSingleContextPin, withSessionTimeout, sessionModelOf, deadlineHitOf, deadlineTagOf, markDeadline, clipTextTail, manualBudgetFingerprint, manualBudgetReserve, manualBudgetRetryMs, manualBudgetPayload, resetManualBudgetLedger, MANUAL_BUDGET_WINDOW_MS, MANUAL_BUDGET_MAX_GLOBAL_CALLS, MANUAL_BUDGET_MAX_CALLS, MANUAL_BUDGET_MAX_PER_SUBJECT, MANUAL_BUDGET_SOURCE, MANUAL_BUDGET_SUBJECT_MAX_CHARS };
 
 export default DualReview;

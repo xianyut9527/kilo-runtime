@@ -117,7 +117,7 @@ The main agent analyzes and executes (reads, edits, runs commands, delegates as 
    v
 Delivery checks
    |  ├─ Normal code changes: require a real passing verification after the last edit
-   |  └─ High-risk files or 3+ code files: automatic dual_review
+   |  └─ High-risk files or 8+ code files: automatic dual_review
    |      (omission check + red team + final verdict)
    v
 Changes, verification results and review/degradation/explicit-skip records
@@ -192,7 +192,7 @@ Use this mode to let **one chosen model complete a task end to end under the ful
 
 Isolation boundaries and residual effects of this path:
 
-- `single` still denies task delegation, MoA aggregation, Agent Manager, skill and memory tools; todo/goal/dual_review remain available, and quality-gate's three layers plus exit nudge stay active;
+- `single` still denies task delegation, MoA aggregation, Agent Manager, skill and memory tools; permissions leave todo/dual_review unblocked (if top-level `tools` disables `goal`, the goal tool stays unloaded and quality-gate relies on todowrite only), and quality-gate's three layers plus exit nudge stay active;
 - for complex/high-risk delivery, quality-gate automatically runs dual_review with positive, negative, and adjudication seats all pinned to the chosen model; the output is labeled same-source review and does not count as independent cross-family validation. Manual dual_review calls are pinned the same way and never mix other models; if the chosen model is not a routable OpenLlamas model, automatic review is not silently skipped: the delivery is blocked as unreviewed until a human reviews the diff or explicitly accepts the risk with `echo "review-accepted: <reason>"`, while manual dual_review refuses outright;
 - model and effort follow the model picker, so switching models switches the execution subject;
 - the task path (including review/adjudication) uses only the chosen model; background session title/summary/auto-compaction still use the configured light models and are not part of task execution. Use strict mode in 5.2 to pin those too;
@@ -204,7 +204,7 @@ Use strict mode when you need to empty the failover chain, collapse the model re
 
 - pins the main model, light tasks, subagents, project memory, every agent, failover, MoA and dual_review to the same model;
 - turns other primary agents into hidden subagents, including built-ins such as `ask/debug/summary/title` that are absent from `kilo.json`, leaving only `single` in the main picker;
-- clears additional `instructions` and `skills`, and still denies task delegation, MoA, Agent Manager, skill and memory tools; todo/goal/dual_review and quality-gate's three layers remain enabled;
+- clears additional `instructions` and `skills`, and still denies task delegation, MoA, Agent Manager, skill and memory tools; permissions keep todo/dual_review unblocked and quality-gate's three layers enabled (a `goal` tool turned off by top-level `tools` stays off);
 - keeps automatic compaction on and disables `task_model_selection` and reasoningGate.
 
 These commands work in both PowerShell and bash:
@@ -298,6 +298,7 @@ See [HISTORY](HISTORY.md) for full asset responsibilities, historical decisions 
 | Install refused during single-model lockdown | Run single-model `status`, then `restore` |
 | `./install.sh` reports Permission denied (macOS/Linux) | The clone or archive lost the executable bit: run `chmod +x install.sh`, or run `bash install.sh` directly |
 | Install reports a provider dist fingerprint mismatch | Artifacts are out of sync with source: run `cd provider/hx-failover && npm install && npm run build`, then retry; add `--force` when the artifacts are known good |
+| Quality gate or permission guard seems to block wrongly and must be switched off for troubleshooting | Only for troubleshooting, set `KILO_QG_DISABLE=1` (all quality-gate reminder/review/diagnostic hooks; edit versions are still recorded lightly) or `KILO_PERMISSION_GUARD_DISABLE=1` (permission-guard) in the host process environment; only the exact value `1` counts, remove the variable and restart the host to restore, do not keep it on |
 
 ### Data and privacy
 

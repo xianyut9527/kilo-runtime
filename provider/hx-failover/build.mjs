@@ -5,6 +5,7 @@
 // 用相对路径会在非包目录下报 "Could not resolve src/index.js"（踩过）。
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,8 +91,33 @@ if (!onlyIndex) {
   );
 }
 
-const banner = `// kilo-build: src-sha256=${srcHash}\n`;
+// r4 查漏（2026-12-24）：上述 `src/` 前缀断言只看本包 src 目录——`src/index.js` 若以相对
+// 导入吞入 `../shared.js`、根 package.json 等本包 src 之外的本地文件，这些输入既不触发
+// src 断言也不进单文件指纹（dist 过期仍判 fresh）。metafile 是 bundle 实际依赖图，
+// 口径收严为：全部输入只允许 `src/index.js` 与内联的 node_modules 依赖，其余一律 fail-fast。
+const outsideInputs = Object.keys(buildResult.metafile.inputs)
+  .map((k) => k.replaceAll("\\", "/"))
+  .filter((k) => !/^(\.\/)?src\//.test(k) && !/(^|\/)node_modules\//.test(k));
+if (outsideInputs.length > 0) {
+  throw new Error(
+    `kilo-build: bundle 吞入了本包 src/ 与 node_modules 之外的本地输入（单文件指纹未覆盖）: ${outsideInputs.join(", ")}——` +
+      "请将共享代码改为 package 依赖，或升级 build.mjs 指纹为哈希全部本地输入。",
+  );
+}
+
+// 第 2 行构建器版本（2026-12-24）：src 指纹只证明「源没变」，不证明「用的同一构建器」——
+// esbuild 升级后不重跑 build，dist 仍会被判 fresh。createRequire 按模块解析（兼容 hoist 到
+// 仓库根 node_modules），与 quality-gate 层 2 的 builder 版本读取同口径；读不到写 unknown（不阻断构建）。
+// 兼容性：install.ps1 / install.sh / 层 2 都只严格匹配首行，追加第 2 行不影响既有解析。
+let esbuildVersion = "unknown";
+try {
+  const req = createRequire(import.meta.url);
+  esbuildVersion = JSON.parse(await readFile(req.resolve("esbuild/package.json"), "utf8")).version || "unknown";
+} catch {
+  // 探测失败降级 unknown，下游遇 unknown 按原指纹口径判定（fail-open）
+}
+const banner = `// kilo-build: src-sha256=${srcHash}\n// kilo-build: esbuild=${esbuildVersion}\n`;
 const distPath = join(here, "dist/index.js");
 const distSrc = await readFile(distPath, "utf8");
 await writeFile(distPath, banner + distSrc, "utf8");
-console.log(`dist 嵌入 src 指纹: ${srcHash.slice(0, 16)}…`);
+console.log(`dist 嵌入 src 指纹: ${srcHash.slice(0, 16)}… (esbuild ${esbuildVersion})`);

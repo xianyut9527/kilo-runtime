@@ -18,7 +18,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
@@ -33,6 +33,92 @@ const t = (name, cond, extra = "") => {
   else { fail++; failed.push(name); console.log(`  FAIL: ${name}${extra ? ` — ${extra}` : ""}`); }
 };
 const skip = (name, why) => console.log(`  skip: ${name}（${why}）`);
+
+// ── 0) kilo-metrics 运维计数（纯文件口径，跨平台；先于 Windows-only 分支）─────────
+{
+  const { collectOpsMetrics, formatOpsLines } = await import(pathToFileURL(path.join(ROOT, "scripts", "kilo-metrics.mjs")).href);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "km-data-"));
+  const mem = path.join(dataDir, "memory");
+  fs.mkdirSync(path.join(mem, "proj-a"), { recursive: true });
+  fs.mkdirSync(path.join(mem, "proj-b"), { recursive: true });
+  fs.writeFileSync(path.join(mem, "recall-repair-stats.json"), JSON.stringify({ shells: 4, repaired: 3, empty: 1 }));
+  fs.writeFileSync(path.join(mem, "gate-stats.json"), JSON.stringify({ degradations: 2, verifySkips: 1, reviewAccepts: 1, reviewRoundsTotal: 2, reviewRoundMax: 2 }));
+  fs.writeFileSync(path.join(mem, "proj-a", "project.md"), "- review_residual_a :: 待人工补审\n- review_unreviewed_b :: 未审交付\n普通行不算\n");
+  fs.writeFileSync(path.join(mem, "proj-a", "corrections.md"), "- review_residual_c :: 修正 2026-12-24\n");
+  fs.writeFileSync(path.join(mem, "proj-b", "project.md"), "无标记内容\n");
+  const ops = collectOpsMetrics({ dataDir });
+  t("kilo-metrics：recall 统计读出（shells/repaired/empty）",
+    () => ops.recallRepair && ops.recallRepair.shells === 4 && ops.recallRepair.empty === 1);
+  t("kilo-metrics：门禁计数读出（degradations/verifySkips/reviewAccepts/reviewRounds）",
+    () => ops.gateStats && ops.gateStats.degradations === 2 && ops.gateStats.verifySkips === 1
+      && ops.gateStats.reviewAccepts === 1 && ops.gateStats.reviewRoundsTotal === 2 && ops.gateStats.reviewRoundMax === 2);
+  t("kilo-metrics：残余/未审沉淀条目按行统计（project.md + corrections.md）",
+    () => ops.residual.residualCount === 2 && ops.residual.unreviewedCount === 1 && ops.residual.filesScanned === 3);
+
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "km-empty-"));
+  const opsEmpty = collectOpsMetrics({ dataDir: emptyDir });
+  t("kilo-metrics：无统计文件 → null 字段 + 零计数 + 不抛错",
+    () => opsEmpty.recallRepair === null && opsEmpty.gateStats === null
+      && opsEmpty.residual.residualCount === 0 && opsEmpty.residual.filesScanned === 0);
+
+  fs.writeFileSync(path.join(mem, "gate-stats.json"), "{ broken");
+  t("kilo-metrics：坏 JSON → null（不抛错、不吞掉其它字段）",
+    () => collectOpsMetrics({ dataDir }).gateStats === null && collectOpsMetrics({ dataDir }).recallRepair !== null);
+
+  // 符号链接逃逸防护：memory 下的链接不得把数据目录外的文件读进来
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "km-outside-"));
+  fs.writeFileSync(path.join(outside, "project.md"), "- review_residual_outside :: 越界\n");
+  let linked = true;
+  try {
+    fs.symlinkSync(outside, path.join(mem, "linked-dir"), "junction");
+  } catch {
+    linked = false;
+  }
+  if (linked) {
+    t("kilo-metrics：符号链接目录不被扫描（防越界读取）",
+      () => collectOpsMetrics({ dataDir }).residual.residualCount === 2);
+  } else {
+    skip("kilo-metrics：符号链接目录不被扫描", "当前环境无创建链接权限");
+  }
+  fs.rmSync(dataDir, { recursive: true, force: true });
+  fs.rmSync(emptyDir, { recursive: true, force: true });
+  fs.rmSync(outside, { recursive: true, force: true });
+
+  // 行为兜底：主模块守卫不得把 CLI 变成静默 exit 0 假绿
+  const cli = spawnSync(process.execPath, [path.join(ROOT, "scripts", "kilo-metrics.mjs"), "--help"], { encoding: "utf8" });
+  t("kilo-metrics：CLI 真跑 --help → exit 0 且输出用法（主模块守卫未误关）",
+    () => cli.status === 0 && String(cli.stdout ?? "").includes("用法"));
+
+  // 口径文案：empty/shells 是「未补出率」而非宿主原始空壳率（shells 只统计本地实际替换次数）
+  const fmtLines = formatOpsLines(ops).join("\n");
+  t("kilo-metrics：recall 展示文案标注本地替换与补出率（75.0%），不误标为宿主空壳率",
+    () => fmtLines.includes("本地替换 4 次") && fmtLines.includes("补出片段 3") && fmtLines.includes("补出率 75.0%") &&
+      !/空壳率\s*\d/.test(fmtLines) && formatOpsLines(opsEmpty).some((l) => l.includes("recall 本地补齐") && l.includes("无记录")));
+
+  // --data-dir 带引号 ~ 展开（与 --db 同口径）：真实最小 sqlite 库 + 假 HOME/USERPROFILE 端到端验证
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "km-home-"));
+    const opsRel = path.join("ops-dir", "memory");
+    fs.mkdirSync(path.join(homeDir, opsRel), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, opsRel, "recall-repair-stats.json"), JSON.stringify({ shells: 7, repaired: 5, empty: 2 }));
+    const miniDb = path.join(homeDir, "mini.db");
+    const db = new DatabaseSync(miniDb);
+    db.exec("CREATE TABLE part (time_created INTEGER, message_id TEXT, data TEXT); CREATE TABLE message (id TEXT, data TEXT);");
+    db.close();
+    const kmCli = path.join(ROOT, "scripts", "kilo-metrics.mjs");
+    const rTilde = spawnSync(process.execPath, [kmCli, "--all", "--json", "--days", "1", "--db", miniDb, "--data-dir", "~/ops-dir"], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+    });
+    let parsed = null;
+    try { parsed = JSON.parse(String(rTilde.stdout || "")); } catch { /* 解析失败下面断言报错 */ }
+    t("kilo-metrics：--data-dir '~/ops-dir' 按 HOME 展开并读到对应统计文件（exit 0）",
+      () => rTilde.status === 0 && parsed?.ops?.recallRepair?.shells === 7 && parsed?.ops?.recallRepair?.repaired === 5,
+      `status=${rTilde.status} err=${String(rTilde.stderr || "").slice(0, 200)}`);
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+}
 
 if (process.platform !== "win32") {
   console.log("非 Windows：维护脚本为 PowerShell/计划任务实现，整套跳过");

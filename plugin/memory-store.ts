@@ -21,6 +21,7 @@ import {
   parsePendingOps, applyPendingOps, rotateUsage, rotateLog,
   score, density, tokenize, jaccard, parseLessonLines, extractUnfenced, isLineInFence,
   buildCompiled, recalcLifecycle, ingestSources, importOnce,
+  listQueueClaims, claimQueueFile, settleQueueClaim,
   normalizeText, hashText, makeId, redactSecrets, maskValue,
   BASIC_TAGS, lintEntry, isQuarantineCandidate,
   estTokens, bumpAffinity, projAffinity, effectiveScore,
@@ -30,6 +31,9 @@ import {
 const TAG = "[memory-store]";
 const USAGE_ROTATE_KEEP = 1;          // usage.jsonl.1 只留 1 代
 const LOCK_STALE_MS = 90_000;         // 锁超过 90s 视为陈尸，允许接管
+// 2026-12-24 P1（PID 复用）：机器级维护临界区只做本地 fs 操作（秒级），owner 存活但 ts 超过
+// 硬上限只可能是崩溃残留 + pid 被无关进程复用。无硬上限时该锁永久跳过维护且无人可清。
+const LOCK_HARD_STALE_MS = 30 * 60_000;
 const THROTTLE_MS = 10_000;           // 编译产物 mtime 距今 <10s 跳过 maintain（statSync 廉价无状态）
 
 // 配置根：Bun 有 import.meta.dir；node（契约测试 hook / esbuild bundle）没有——
@@ -120,6 +124,7 @@ function acquireLock(lockFile, now, waits = 3) {
   const held = (l) => {
     if (!l || typeof l.pid !== "number" || typeof l.ts !== "number") return false; // 结构异常按死
     if (l.pid === process.pid) return false;
+    if (now - l.ts > LOCK_HARD_STALE_MS) return false; // 超硬上限：owner pid 存活也按 PID 复用陈尸接管
     if (now - l.ts < LOCK_STALE_MS) return true;
     return pidAlive(l.pid);
   };
@@ -430,16 +435,23 @@ function maintain(now = Date.now()) {
         consumedFile: path.join(dir, "inbox.consumed.md"),
         skipLegacy: imp.skipped === false,
       }, now);
-      // ③ pending 队列消费（限速溢出/锁竞争的兜底通道）：与 mem_add 同管线；消费后截空（截空即确认）
+      // ③ pending 队列消费（限速溢出/锁竞争的兜底通道）：与 mem_add 同管线；
+      //    先原子认领（含上轮崩溃遗留 claim）再消费，store 落盘成功后才清理 claim——
+      //    消费期间并发 mem_add 追加到 live 的新行不会被整文件截空吞掉，认领失败本轮零副作用
       const { entries } = loadStore(storePath);
       const pendingFile = path.join(dir, "pending-ops.jsonl");
-      let pendingRaw = "";
-      let pendingApplied = false;
-      try { pendingRaw = fs.readFileSync(pendingFile, "utf8"); } catch { pendingRaw = ""; }
-      if (pendingRaw.trim()) {
+      const pendingClaimPaths = listQueueClaims(pendingFile);
+      const freshPendingClaim = claimQueueFile(pendingFile);
+      if (freshPendingClaim) pendingClaimPaths.push(freshPendingClaim);
+      const pendingClaims = []; // {claim, bytes} 落盘成功后凭此确认
+      for (const claim of pendingClaimPaths) {
+        let buf;
+        try { buf = fs.readFileSync(claim); } catch { continue; }
+        pendingClaims.push({ claim, bytes: buf.length });
+        const pendingRaw = buf.toString("utf8");
+        if (!pendingRaw.trim()) continue;
         const { ops } = parsePendingOps(pendingRaw);
         applyPendingOps(entries, ops, now);
-        pendingApplied = true;
       }
       // ④ 检索回流：get+cite 计分；usage-cursor.json {lastTs} 保证事件恰好消费一次
       //（裁决 #3 光标先落盘：崩溃窗口两害取其轻——先落光标后施加，崩在施加前只丢当日软指标
@@ -462,10 +474,10 @@ function maintain(now = Date.now()) {
         projectKey: pk, // 契约测试无 lastDir → "global" 中性；write-through 才用 null
       }, now);
       saveStoreAtomic(storePath, entries);
-      // pending 队列在 store 真正落盘后再确认（截空即确认）；落盘/编译失败时队列保留，下轮幂等重放。
-      if (pendingApplied) {
-        try { fs.writeFileSync(pendingFile, "", "utf8"); } catch { /* 截空失败下轮重复消费：管线幂等 */ }
-      }
+      // pending 队列在 store 真正落盘后再确认：清理已认领 claim（消费期间写进旧句柄的尾字节
+      // 回补 live；live 不存在时补建空文件保持「消费后截空且存在」契约）。落盘/编译失败时
+      // claim 保留在盘上，下轮按 stale claim 幂等重放（add/reinforce 有去重锚）。
+      for (const { claim, bytes } of pendingClaims) settleQueueClaim(claim, pendingFile, bytes);
       // 写前快照（跨日 backups/notes-YYYYMMDD.jsonl，滚动 30 代）在替换产物之前做——
       // A（裁决三 #1）：快照拍 store（真源，编译产物可重生成），快照文件名至此名实相符；
       // 失败经 out.error 上报可观测（不允许静默），不阻断主流程
@@ -816,7 +828,7 @@ export const MemoryStore = async (ctx = {}) => {
 export const _export = {
   FENCE_BEGIN, FENCE_END,
   resolveConfigRoot, maintain, writeCompiled,
-  THROTTLE_MS, LOCK_STALE_MS, USAGE_ROTATE_KEEP,
+  THROTTLE_MS, LOCK_STALE_MS, LOCK_HARD_STALE_MS, USAGE_ROTATE_KEEP,
   projectKeyForDir, THROTTLE_WARN, THROTTLE_INBOX,
   pidAlive, acquireLock, releaseLock, // C：统一锁原语（离线测试用）
   mergeEntries, lockedStoreUpdate, // B6：单写者合并策略（离线测试用）

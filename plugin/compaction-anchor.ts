@@ -31,6 +31,23 @@ function textOfParts(parts) {
   return out;
 }
 
+// 合成 user part 噪声判定（2026-12-24）：与 plugin/quality-gate.ts isNoiseTextPart 同规则
+// 本地副本（跨插件 import 会耦合模块加载半径），改规则时两处必须同步。
+// 结构化 metadata 优先（实证：后台子代理 background / 压缩续跑 compaction_continue /
+// 定时唤醒 wakeup）；缺失时窄前缀兜底。真实用户输入也可带 synthetic:true 且 metadata 为空，
+// 绝不按 synthetic 一刀切过滤。
+const COMPACTION_CONTINUE_TEXT = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
+function isNoiseTextPart(p) {
+  const meta = p?.metadata;
+  if (meta && (meta.background === true || meta.compaction_continue === true || meta.wakeup === true)) return true;
+  const raw = String(p?.text ?? "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ").trim();
+  return raw.startsWith("<task id=") || raw.startsWith("[scheduled wakeup]") || raw === COMPACTION_CONTINUE_TEXT;
+}
+function realTextParts(msg) {
+  const parts = Array.isArray(msg?.parts) ? msg.parts : [];
+  return textOfParts(parts.filter((p) => !isNoiseTextPart(p)));
+}
+
 function extractFiles(msg) {
   const hits = [];
   const files = msg?.info?.files;
@@ -40,7 +57,7 @@ function extractFiles(msg) {
       if (typeof p === "string" && p) hits.push(p);
     }
   }
-  const text = textOfParts(msg?.parts).join("\n");
+  const text = realTextParts(msg).join("\n");
   // 文件名正则（层3 审查建议项）：字符集并入 CJK（\u4e00-\u9fff）——中文文件名此前整段不匹配。
   // 含空格路径仍不支持（无法与普通词组分隔，误报向），属已知残余（宁漏勿错方向）。
   const re = /(?:^|[\s"'(`])([\w./\\\-\u4e00-\u9fff]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|java|kt|go|rs|cs|cpp|c|h|json|jsonc|ya?ml|toml|sql|md|ps1|sh|vue|html|css|less))(?=[\s"'`),:;]|$)/gm;
@@ -57,9 +74,11 @@ function extractUserAsks(msg) {
   // 模块加载半径，vE2 爆炸半径纪律禁止）——改规则时两处必须同步改。
   const mid = String(msg?.info?.id ?? msg?.info?.messageID ?? msg?.messageID ?? "");
   if (mid.startsWith("msg_quality_gate_") || mid.startsWith("msg_maintenance_heartbeat_")) return [];
-  const raw = textOfParts(msg?.parts).join(" ");
+  const raw = realTextParts(msg).join(" ");
   const t = String(raw).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ").replace(/\s+/g, " ").trim();
   if (!t || t.startsWith("[quality-gate ") || t.startsWith("[maintenance-heartbeat]")) return [];
+  // 文本级尾部兜底（metadata 缺失的兼容形态；窄前缀，与 quality-gate 同步）
+  if (t.startsWith("<task id=") || t.startsWith("[scheduled wakeup]") || t === COMPACTION_CONTINUE_TEXT) return [];
   // 保留完整文本参与全局去重；只在最终锚点渲染时截断，否则长请求的不同修订会撞键。
   return [t];
 }

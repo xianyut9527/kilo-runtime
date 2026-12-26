@@ -71,13 +71,13 @@ fs.writeFileSync(DB, "SQLite format 3\u0000" + "x".repeat(4096)); // 只要求�
 
 // 桩：按 SQL 签名应答；PRAGMA 数值由 STUB_PC/STUB_FC/STUB_AV 注入（空闲页占比/auto_vacuum 模式）；
 // VACUUM/checkpoint/DELETE/incremental_vacuum 落 STUB_LOG，供断言「到底执行了什么」。
-fs.writeFileSync(STUB, `#!/usr/bin/env bash
+fs.writeFileSync(STUB, `#!/bin/bash
 sql="$2"; log="\${STUB_LOG:-/dev/null}"
 case "$sql" in
   *"PRAGMA page_count"*)       printf 'page_count\\n%s\\n' "\${STUB_PC:-1000}" ;;
   *"PRAGMA freelist_count"*)   printf 'freelist_count\\n%s\\n' "\${STUB_FC:-0}" ;;
   *"PRAGMA page_size"*)        printf 'page_size\\n4096\\n' ;;
-  *"PRAGMA auto_vacuum"*)      if [ "\${STUB_AV_RC:-0}" != "0" ]; then echo "auto_vacuum read failed" >&2; exit "\${STUB_AV_RC}"; fi; if [ -f "\${S3_AV_FILE:-}" ]; then printf 'auto_vacuum\\n%s\\n' "$(cat "\${S3_AV_FILE}")"; else printf 'auto_vacuum\\n%s\\n' "\${STUB_AV:-0}"; fi ;;
+  *"PRAGMA auto_vacuum"*)      if [ "\${STUB_AV_RC:-0}" != "0" ]; then echo "auto_vacuum read failed" >&2; exit "\${STUB_AV_RC}"; fi; if [ -f "\${S3_AV_FILE:-}" ]; then printf 'auto_vacuum\\n%s\\n' "$(<"\${S3_AV_FILE}")"; else printf 'auto_vacuum\\n%s\\n' "\${STUB_AV:-0}"; fi ;;
   *"PRAGMA quick_check"*)
       if [ "\${STUB_QUICK_CHECK_RC:-\${STUB_CHECK_RC:-0}}" != "0" ]; then echo "quick check command failed" >&2; exit "\${STUB_QUICK_CHECK_RC:-\${STUB_CHECK_RC:-0}}"; fi
       printf 'check\\n%s\\n' "\${STUB_QUICK_CHECK:-\${STUB_CHECK:-ok}}" ;;
@@ -88,11 +88,11 @@ case "$sql" in
   *VACUUM*)                    echo vacuum >>"$log"; echo ok ;;
   *incremental_vacuum*)        echo incremental >>"$log"; echo ok ;;
   *sqlite_master*)             printf 'c\\n1\\n' ;;
-  *"COUNT(*) c FROM part WHERE"*)  ofile="\${ORPHAN_FILE:-/tmp/dbmt-orphan.cnt}"; printf 'c\\n%s\\n' "$(cat "$ofile" 2>/dev/null || echo "\${STUB_ORPHAN:-0}")" ;;
+  *"COUNT(*) c FROM part WHERE"*)  ofile="\${ORPHAN_FILE:-/tmp/dbmt-orphan.cnt}"; ov="\${STUB_ORPHAN:-0}"; [ -r "$ofile" ] && ov="$(<"$ofile")"; printf 'c\\n%s\\n' "$ov" ;;
   *"COUNT(*) c FROM event"*)       printf 'c\\n%s\\n' "\${STUB_EVENT:-0}" ;;
-  *"DELETE FROM part WHERE"*)      ofile="\${ORPHAN_FILE:-/tmp/dbmt-orphan.cnt}"; lim="$(printf '%s' "$sql" | sed -n 's/.*LIMIT \\([0-9][0-9]*\\).*/\\1/p')"; cur="$(cat "$ofile" 2>/dev/null || echo "\${STUB_ORPHAN:-0}")"; nxt=$(( cur > lim ? cur - lim : 0 )); printf '%s' "$nxt" >"$ofile"; echo "delete:part" >>"$log"; printf 'ok\\n' ;;
+  *"DELETE FROM part WHERE"*)      ofile="\${ORPHAN_FILE:-/tmp/dbmt-orphan.cnt}"; lim="\${sql##*LIMIT }"; lim="\${lim%%[!0-9]*}"; cur="\${STUB_ORPHAN:-0}"; [ -r "$ofile" ] && cur="$(<"$ofile")"; nxt=$(( cur > lim ? cur - lim : 0 )); printf '%s' "$nxt" >"$ofile"; echo "delete:part" >>"$log"; printf 'ok\\n' ;;
   *"COUNT(*) c FROM"*)         printf 'c\\n0\\n' ;;
-  *"DELETE FROM"*)            tbl="$(printf '%s' "$sql" | awk '{print $3}')"; echo "delete:$tbl" >>"$log"; printf 'ok\\n' ;;
+  *"DELETE FROM"*)            tbl="\${sql#*DELETE FROM }"; tbl="\${tbl%% *}"; echo "delete:$tbl" >>"$log"; printf 'ok\\n' ;;
   *)                           printf 'ok\\n' ;;
 esac
 exit 0
@@ -104,7 +104,7 @@ fs.chmodSync(STUB, 0o755);
 // sqlite3/缺失降级（2b 组用 KSQLITE3 显式注入）。
 const S3STUB = path.join(sand, "sqlite3-stub.sh");
 const S3LOG = path.join(sand, "s3.log");
-fs.writeFileSync(S3STUB, `#!/usr/bin/env bash
+fs.writeFileSync(S3STUB, `#!/bin/bash
 sql="$2"; log="\${S3_LOG:-/dev/null}"
 case "$sql" in
   *"PRAGMA auto_vacuum=2; VACUUM;"*)  echo s3convert >>"$log"; [ -n "\${S3_AV_FILE:-}" ] && printf '2\\n' >"\${S3_AV_FILE}"; printf '2\\n' ;;
@@ -129,8 +129,10 @@ function run(args, env = {}) {
     // HOME/USERPROFILE 沙箱：db-maintain 把 db-stats.txt / vacuum-needed.flag 写进
     // $HOME/.local/state/kilo/maintenance，绝不能碰真实维护目录（红线同 XDG_DATA_HOME）。
     // KILO_MAINT_STATS=1：stats 写入对非 live 库（KILO_DB 覆盖）也开启，供下方闭环断言。
+    // G5a：默认 KILO_WRITERS=0（无写者）——测试不再为每个用例派生 tasklist/PowerShell 进程
+    // （Windows 单次进程创建 ~170ms）；写者门禁用例显式传 KILO_WRITERS:"1"。
     env: { ...process.env, KILO_DB: DB, KILO_EXE: STUB, KSQLITE3: S3STUB, STUB_LOG: LOG, S3_LOG: S3LOG, ORPHAN_FILE: ORPHAN, XDG_DATA_HOME: DATA,
-      HOME: path.join(sand, "home"), USERPROFILE: path.join(sand, "home"), KILO_MAINT_STATS: "1", ...env },
+      HOME: path.join(sand, "home"), USERPROFILE: path.join(sand, "home"), KILO_MAINT_STATS: "1", KILO_WRITERS: "0", ...env },
   });
   return { status: r.status, out: (r.stdout || "") + (r.stderr || "") };
 }
@@ -140,7 +142,7 @@ function run(args, env = {}) {
 // WAL checkpoint 自 2026-09-27 起从未执行。本组断言的就是「清理必须照跑」。
 {
   console.log("== 1) 写者门禁降级（不中止）==");
-  const r = run(["--days", "30"]);
+  const r = run(["--days", "30"], { KILO_WRITERS: "1" });
   t("退出码 0（旧行为 exit 1）", r.status === 0, `status=${r.status}`);
   t("明示跳过 VACUUM", /跳过 VACUUM|VACUUM 跳过/.test(r.out), firstLine(/VACUUM[^\n]*/, r.out));
   t("仍执行清理阶段", /== 清理（保留最近 30 天） ==/.test(r.out));
@@ -247,7 +249,7 @@ function run(args, env = {}) {
 
   // 转换失败（假 sqlite3 退出非零）→ 降级 kilo-CLI VACUUM，不中断
   const badS3STUB = path.join(sand, "sqlite3-bad.sh");
-  fs.writeFileSync(badS3STUB, '#!/usr/bin/env bash\necho "boom" >&2\nexit 1\n', "utf8");
+  fs.writeFileSync(badS3STUB, '#!/bin/bash\necho "boom" >&2\nexit 1\n', "utf8");
   fs.chmodSync(badS3STUB, 0o755);
   const badS3 = run(["--days", "30", "--force"], { STUB_PC: "1000", STUB_FC: "400", VACUUM_MIN_PCT: "25", STUB_AV: "0", KSQLITE3: badS3STUB });
   t("转换失败降级旧 VACUUM（不致命）", log().includes("vacuum") && badS3.status === 0, `status=${badS3.status} log=${log().join(",")}`);
@@ -314,7 +316,7 @@ try {
   db.close();
 }
 `, "utf8");
-fs.writeFileSync(REAL_WRAPPER, `#!/usr/bin/env bash
+fs.writeFileSync(REAL_WRAPPER, `#!/bin/bash
 exec "${process.execPath.replace(/\\/g, "/")}" --no-warnings "${REAL_CLI.replace(/\\/g, "/")}" "$@"
 `, "utf8");
 fs.chmodSync(REAL_WRAPPER, 0o755);
@@ -599,6 +601,66 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   // usage() 的 sed 区间锚点若改错，--help 会截断/为空（2026-10-08 五查修复过该锚点）
   const help = run(["--help"]);
   t("--help 列出 --ivac（usage 锚点回归）", help.status === 0 && /--ivac/.test(help.out), firstLine(/ivac[^\n]*/, help.out));
+
+  // 三种入口 --help 字节一致：文件调用 / 相对路径调用 / bash -s stdin 调用（stdin 下 $0=BASH_SOURCE=bash，
+  // 旧实现读 "$0" 得到 0 行且 exit 0；cwd 放同名 decoy 文件 `bash` 也不能误读 decoy）。
+  const srcLines = fs.readFileSync(DBMT, "utf8").split(/\r?\n/);
+  const uStart = srcLines.findIndex((l) => l.startsWith("# 用法："));
+  const uEnd = srcLines.findIndex((l) => l.startsWith("#   ./db-maintain.sh --ivac-rounds"));
+  const expectedUsage = srcLines.slice(uStart, uEnd + 1).map((l) => l.replace(/^# ?/, "")).join("\n") + "\n";
+  const decoyCwd = path.join(sand, "help-decoy-cwd");
+  fs.mkdirSync(decoyCwd, { recursive: true });
+  fs.writeFileSync(path.join(decoyCwd, "bash"), "not the script\n");
+  const helpFile = spawnSync(BASH, [DBMT, "--help"], { encoding: "utf8", cwd: sand });
+  const helpRel = spawnSync(BASH, ["./db-maintain.sh", "--help"], { encoding: "utf8", cwd: path.dirname(DBMT) });
+  const helpStdin = spawnSync(BASH, ["-s", "--", "--help"], { encoding: "utf8", cwd: decoyCwd, input: fs.readFileSync(DBMT, "utf8") });
+  t("--help 三入口（文件 / ./相对 / bash -s stdin 含 decoy bash）exit 0 且输出与头注释逐字节一致",
+    helpFile.status === 0 && helpFile.stdout === expectedUsage &&
+    helpRel.status === 0 && helpRel.stdout === expectedUsage &&
+    helpStdin.status === 0 && helpStdin.stdout === expectedUsage,
+    `file=${helpFile.status}/${helpFile.stdout?.length} rel=${helpRel.status}/${helpRel.stdout?.length} stdin=${helpStdin.status}/${helpStdin.stdout?.length} expected=${expectedUsage.length}`);
+
+  // gb() round-half-even 精确半分位（旧半进位把 128MiB=0.125 打成 0.13，awk printf %.2f 为 0.12）；truncate 造稀疏大文件零 IO 成本。
+  const mkSparse = (name, bytes) => { const p = path.join(sand, name); fs.closeSync(fs.openSync(p, "w")); fs.truncateSync(p, bytes); return p; };
+  const f128 = mkSparse("gb-128m.db", 128 * 1024 * 1024);
+  mkSparse("gb-128m.db-wal", 384 * 1024 * 1024); // 0.375 → 0.38（奇进偶）
+  const gbRunA = run(["--status"], { KILO_DB: f128, KILO_WRITERS: "0" });
+  const f640 = mkSparse("gb-640m.db", 640 * 1024 * 1024); // 0.625 → 0.62（偶舍）
+  mkSparse("gb-640m.db-wal", 48 * 1024 * 1024); // 0.046875 非半分位 → 0.05
+  const gbRunB = run(["--status"], { KILO_DB: f640, KILO_WRITERS: "0" });
+  t("gb() 与 awk %.2f 半分位舍入一致（0.125→0.12 / 0.375→0.38 / 0.625→0.62 / 0.046875→0.05）",
+    gbRunA.status === 0 && gbRunA.out.includes("(0.12 GB, WAL 0.38 GB)") &&
+    gbRunB.status === 0 && gbRunB.out.includes("(0.62 GB, WAL 0.05 GB)"),
+    `${firstLine(/文件:[^\n]*/, gbRunA.out)} | ${firstLine(/文件:[^\n]*/, gbRunB.out)}`);
+
+  // writers() 去死缓存 + 调用点复用：--status 有写者建议段只起一次 tasklist（旧实现 elif 双 $(writers) 起 2 次，合计 3 次）
+  const liveData = path.join(sand, "live-data");
+  const liveDbDir = path.join(liveData, "kilo");
+  fs.mkdirSync(liveDbDir, { recursive: true });
+  fs.copyFileSync(DB, path.join(liveDbDir, "kilo.db"));
+  const fakeBin = path.join(sand, "fake-bin");
+  fs.mkdirSync(fakeBin, { recursive: true });
+  const pgrepStub = path.join(fakeBin, "pgrep");
+  fs.writeFileSync(pgrepStub, "#!/bin/bash\nexit 1\n", "utf8");
+  fs.chmodSync(pgrepStub, 0o755);
+  const tlLog = path.join(sand, "tasklist.log");
+  const tlStub = path.join(fakeBin, "tasklist");
+  fs.writeFileSync(tlStub, `#!/bin/bash\nprintf 'call\\n' >>"\${TL_LOG}"\nprintf 'kilo.exe  123 Console  1  10,000 K\\nkilo.exe  456 Console  1  11,000 K\\n'\n`, "utf8");
+  fs.chmodSync(tlStub, 0o755);
+  const liveEnv = { ...process.env, KILO_EXE: STUB, KSQLITE3: S3STUB, STUB_LOG: LOG, S3_LOG: S3LOG, ORPHAN_FILE: ORPHAN,
+    XDG_DATA_HOME: liveData, HOME: path.join(sand, "live-home"), USERPROFILE: path.join(sand, "live-home"),
+    PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`, TL_LOG: tlLog };
+  delete liveEnv.KILO_DB;
+  delete liveEnv.KILO_WRITERS;
+  fs.rmSync(tlLog, { force: true });
+  const stW = spawnSync(BASH, [DBMT, "--status"], {
+    encoding: "utf8", cwd: sand,
+    env: { ...liveEnv, STUB_PC: "1000", STUB_FC: "800", STUB_AV: "0" }, // 空闲 80% ≥ 25%，AV_MODE≠2，命中 2 个写者建议分支
+  });
+  const tlCalls = fs.existsSync(tlLog) ? fs.readFileSync(tlLog, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  t("--status 有写者建议段复用单次 writers 结果（tasklist 仅体检行+建议段共 2 次，非 3 次）且文案正确",
+    stW.status === 0 && tlCalls === 2 && stW.stdout.includes("kilo 写者:  2 个进程") && stW.stdout.includes("维护建议:   Kilo 有写者"),
+    `status=${stW.status} tasklistCalls=${tlCalls}`);
 }
 
 // ── 5) storage-maintain 的 MSYS 路径转换 ──
@@ -630,7 +692,7 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const wrapperDir = path.join(sand, "node-fail-storage");
   fs.mkdirSync(wrapperDir, { recursive: true });
   const nodeWrapper = path.join(wrapperDir, "node");
-  fs.writeFileSync(nodeWrapper, "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  *storage-maintain.mjs) echo 'simulated storage failure' >&2; exit 42 ;;\nesac\nexec \"$REAL_NODE\" \"$@\"\n", "utf8");
+  fs.writeFileSync(nodeWrapper, "#!/bin/bash\ncase \"${1:-}\" in\n  *storage-maintain.mjs) echo 'simulated storage failure' >&2; exit 42 ;;\nesac\nexec \"$REAL_NODE\" \"$@\"\n", "utf8");
   fs.chmodSync(nodeWrapper, 0o755);
   const r = run(["--days", "30"], {
     REAL_NODE: process.execPath,
@@ -651,7 +713,7 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const partialDir = path.join(sand, "node-partial-storage");
   fs.mkdirSync(partialDir, { recursive: true });
   const partialWrapper = path.join(partialDir, "node");
-  fs.writeFileSync(partialWrapper, "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  *storage-maintain.mjs) echo 'simulated partial storage deletion' >&2; exit 2 ;;\nesac\nexec \"$REAL_NODE\" \"$@\"\n", "utf8");
+  fs.writeFileSync(partialWrapper, "#!/bin/bash\ncase \"${1:-}\" in\n  *storage-maintain.mjs) echo 'simulated partial storage deletion' >&2; exit 2 ;;\nesac\nexec \"$REAL_NODE\" \"$@\"\n", "utf8");
   fs.chmodSync(partialWrapper, 0o755);
   const rp = run(["--days", "30"], {
     REAL_NODE: process.execPath,
@@ -884,6 +946,32 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   resetIntent({ issuedAt: new Date().toISOString(), rounds: 40 });
   r = run(["--status"], RUNENV);
   t("--status 不消费意图（只读红线）", fs.existsSync(intentFile), `status=${r.status}`);
+}
+
+{
+  console.log("== 8) 提速加固回归（临时文件回退 / 退出清理 / 库大小探测不依赖 $0）==");
+  const statusEnv = { STUB_PC: "2000", STUB_FC: "1000", STUB_AV: "0", KILO_WRITERS: "3" };
+
+  const r1 = run(["--status"], { ...statusEnv, TMPDIR: path.join(sand, "no-such-tmpdir") });
+  t("TMPDIR 不可写时回退命令替换（--status 仍 exit 0 且无 FAIL）",
+    r1.status === 0 && /体检/.test(r1.out) && !/FAIL: /.test(r1.out),
+    `status=${r1.status} ${firstLine(/FAIL[^\n]*/, r1.out)}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(sand, "tmpdir-"));
+  const r2 = run(["--status"], { ...statusEnv, TMPDIR: tmpDir });
+  const residue = fs.readdirSync(tmpDir).filter((f) => /^kilo-db-maintain\..*qout/.test(f));
+  t("退出后临时输出文件被清理（无 kilo-db-maintain.*qout* 残留）",
+    r2.status === 0 && residue.length === 0, `status=${r2.status} residue=${residue.join(",")}`);
+
+  const bigDb = path.join(sand, "big-copy.db");
+  fs.writeFileSync(bigDb, Buffer.alloc(12 * 1024 * 1024, 1));
+  const stdinEnv = { ...process.env, KILO_DB: bigDb, KILO_EXE: STUB, KSQLITE3: S3STUB, STUB_LOG: LOG, S3_LOG: S3LOG,
+    ORPHAN_FILE: ORPHAN, XDG_DATA_HOME: DATA, HOME: path.join(sand, "stdin-home"), USERPROFILE: path.join(sand, "stdin-home"),
+    ...statusEnv };
+  const r3 = spawnSync(BASH, ["-s", "--", "--status"], { encoding: "utf8", cwd: sand, input: fs.readFileSync(DBMT, "utf8"), env: stdinEnv });
+  const out3 = (r3.stdout || "") + (r3.stderr || "");
+  t("标准输入调用（$0 不可 stat）仍读出库大小 0.01 GB",
+    r3.status === 0 && /文件: .*\(0\.01 GB/.test(out3), `status=${r3.status} ${firstLine(/文件:[^\n]*/, out3)}`);
 }
 
 fs.rmSync(sand, { recursive: true, force: true });

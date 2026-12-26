@@ -995,6 +995,13 @@ function section(md, name) {
   t("自身 pid 陈尸 → held 排除自身 → 按设计可接管 true（同进程单线程无真并发，残留即陈尸）",
     X.acquireLock(lockFile, NOW) === true);
   X.releaseLock(lockFile);
+  // D1（2026-12-24 PID 复用 P1）：硬上限 30min——owner 存活但超硬上限按陈尸接管
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, ts: NOW - 100_000 }), "utf8");
+  t("D1：90s<龄≤30min 且 owner pid 存活 → 仍拒绝接管（不误抢活锁）", X.acquireLock(lockFile, NOW, 0) === false);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, ts: NOW - X.LOCK_HARD_STALE_MS - 60_000 }), "utf8");
+  t("D1：超 30min 硬上限且 owner pid 存活 → 按 PID 复用陈尸接管 true",
+    X.acquireLock(lockFile, NOW, 0) === true && ownerOf(lockFile)?.pid === process.pid);
+  X.releaseLock(lockFile);
   // 目录锁交错回归：旧陈尸 owner 仍在时另一个新持有者写入 fresh owner → 不得清退新锁
   fs.mkdirSync(lockFile);
   fs.writeFileSync(path.join(lockFile, ".owner-1-stale"),
@@ -1550,6 +1557,360 @@ function section(md, name) {
     t(`损坏锁可回收（${JSON.stringify(badLock.slice(0, 8))}）`, got === true, `content=${badLock}`);
     X.releaseLock(lockFile34);
     if (fs.existsSync(lockFile34)) fs.rmSync(lockFile34, { recursive: true, force: true });
+  }
+}
+
+// ── ㉟ 二轮查漏（2026-12-23）：队列原子认领防并发追加被截空丢失、乱序/回流下幂等 ──
+{
+  console.log("== 35) 队列认领与幂等回流查漏 ==");
+
+  // a) pending reinforce 乱序 ts 按时间序施加，两个不同 op 都计数
+  {
+    const e = ent("m35-oo", "pending out of order reinforce entry body", { created: NOW - DAY, lastUsed: NOW - 10_000 });
+    X.applyPendingOps([e], [
+      { op: "reinforce", id: "m35-oo", ts: NOW - 1000 },
+      { op: "reinforce", id: "m35-oo", ts: NOW - 3000 },
+    ], NOW);
+    t("乱序 ts 的两个不同 reinforce op 都生效且 lastUsed 取最新", e.hits === 2 && e.lastUsed === NOW - 1000, `hits=${e.hits} lastUsed=${e.lastUsed}`);
+  }
+
+  // b) applyUsage 旧事件不得把 lastUsed 回退到 pending reinforce 之前（否则重放幂等锚失效）
+  {
+    const e = ent("m35-us", "usage monotonic lastUsed guard entry", { created: NOW - DAY, lastUsed: NOW - 10_000 });
+    const op = { op: "reinforce", id: "m35-us", ts: NOW - 2000 };
+    X.applyPendingOps([e], [op], NOW);
+    X.applyUsage([e], [{ t: "get", id: "m35-us", ts: NOW - 5000 }], NOW);
+    const hitsAfterUsage = e.hits;
+    const lastUsedAfterUsage = e.lastUsed;
+    X.applyPendingOps([e], [op], NOW + 20_000); // 模拟 store 已落盘、队列未确认后的重放
+    t("applyUsage 不回退 lastUsed 且随后 reinforce 重放不双计",
+      lastUsedAfterUsage === NOW - 2000 && e.lastUsed === NOW - 2000 && e.hits === hitsAfterUsage,
+      `lastUsedAfterUsage=${lastUsedAfterUsage} lastUsed=${e.lastUsed} hits=${e.hits} expectedHits=${hitsAfterUsage}`);
+  }
+
+  // c) inbox 持续无法截空/认领（文件被占用）时不重复施加 hits、不重复写 consumed
+  {
+    const dir = mk("inbox-busy35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const base = "inbox busy guard alpha beta gamma delta epsilon zeta eta";
+    const entries = [];
+    X.addWithPipeline(entries, { text: base }, NOW - DAY);
+    entries[0].hits = 0;
+    X.saveStoreAtomic(storePath, entries);
+    fs.writeFileSync(inboxFile, `- ${base} extra\n`, "utf8");
+    const origWrite = fs.writeFileSync;
+    const origRename = fs.renameSync;
+    fs.writeFileSync = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(inboxFile)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return origWrite.call(this, p, ...rest);
+    };
+    fs.renameSync = function (from, to, ...rest) {
+      if (path.resolve(String(from)) === path.resolve(inboxFile)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return origRename.call(this, from, to, ...rest);
+    };
+    let c1, c2;
+    try {
+      c1 = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW);
+      c2 = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW + 20_000);
+    } finally { fs.writeFileSync = origWrite; fs.renameSync = origRename; }
+    const after = X.loadStore(storePath).entries[0];
+    const consumed = fs.existsSync(consumedFile) ? fs.readFileSync(consumedFile, "utf8") : "";
+    t("inbox 被占用无法消费时两轮均零副作用（hits/consumed 不膨胀）",
+      after.hits === 0 && !consumed.includes("<!-- consumed") && c1.consumed === 0 && c2.consumed === 0
+      && fs.readFileSync(inboxFile, "utf8").includes("extra"),
+      `hits=${after.hits} c1=${JSON.stringify(c1)} c2=${JSON.stringify(c2)}`);
+  }
+
+  // d) inbox rename 认领后并发写入的新 inbox 不被触碰，下一轮正常摄入；残留 claim 可恢复
+  {
+    const dir = mk("inbox-claim35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const textA = "inbox claim concurrent lesson alpha unique marker q35alpha";
+    const textB = "inbox claim concurrent lesson beta unique marker q35beta";
+    fs.writeFileSync(inboxFile, `- ${textA}\n`, "utf8");
+    const origRename = fs.renameSync;
+    let injected = false;
+    fs.renameSync = function (from, to, ...rest) {
+      const r = origRename.call(this, from, to, ...rest);
+      if (!injected && path.resolve(String(from)) === path.resolve(inboxFile) && String(to).includes(".claim-")) {
+        injected = true;
+        fs.appendFileSync(inboxFile, `- ${textB}\n`, "utf8");
+      }
+      return r;
+    };
+    try { X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW); }
+    finally { fs.renameSync = origRename; }
+    const liveAfterFirst = fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, "utf8") : "";
+    X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW + 20_000);
+    // 模拟上一轮崩溃遗留的 stale claim：下一轮自动恢复消费并清理
+    const staleClaim = `${inboxFile}.claim-0000000000000-stale`;
+    const textC = "inbox stale claim recovery lesson gamma unique q35gamma";
+    fs.writeFileSync(staleClaim, `- ${textC}\n`, "utf8");
+    X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW + 40_000);
+    const allTexts = X.loadStore(storePath).entries.map((e) => e.text);
+    t("inbox 认领期间并发追加到新 inbox 的行不丢失且可后续消费",
+      injected && liveAfterFirst.includes(textB) && allTexts.includes(textA) && allTexts.includes(textB),
+      `injected=${injected} liveAfterFirst=${JSON.stringify(liveAfterFirst)} hasA=${allTexts.includes(textA)} hasB=${allTexts.includes(textB)} files=${JSON.stringify(fs.readdirSync(dir))} consumed=${JSON.stringify(fs.existsSync(consumedFile) ? fs.readFileSync(consumedFile, "utf8") : "")}`);
+    t("inbox 崩溃遗留 stale claim 被恢复消费并清理，且不留 .claim- 残片",
+      allTexts.includes(textC) && !fs.existsSync(staleClaim) && fs.readdirSync(dir).every((n) => !n.includes(".claim-")));
+  }
+
+  // j) 在途认领重放保护：claim 属主 pid 存活且未超宽限期时不得重放
+  // （两进程并发 ingestSources 时，B 不能把 A 正在消费的 claim 再消费一遍，否则 consumed 审计翻倍）
+  {
+    const dir = mk("inbox-claim-live35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const liveText = "inbox in-flight claim live owner lesson unique marker q35live";
+    const liveClaim = `${inboxFile}.claim-${String(Date.now()).padStart(13, "0")}-${process.pid}-live`;
+    fs.writeFileSync(liveClaim, `- ${liveText}\n`, "utf8");
+    const counts = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW);
+    const texts = X.loadStore(storePath).entries.map((e) => e.text);
+    const consumed = fs.existsSync(consumedFile) ? fs.readFileSync(consumedFile, "utf8") : "";
+    t("存活 pid 的新鲜 claim 不被重放（并发时不重复消费/consumed 不翻倍）",
+      counts.consumed === 0 && !texts.includes(liveText) && fs.existsSync(liveClaim) && !consumed.includes(liveText),
+      `counts=${JSON.stringify(counts)} has=${texts.includes(liveText)} claimExists=${fs.existsSync(liveClaim)} consumed=${JSON.stringify(consumed)}`);
+    fs.rmSync(liveClaim, { force: true });
+
+    // kill(pid,0) 抛 EPERM 视为存活（进程在但无权限）
+    const epermPid = 424242;
+    const epermText = "inbox eperm owner claim lesson unique marker q35eperm";
+    const epermClaim = `${inboxFile}.claim-${String(Date.now()).padStart(13, "0")}-${epermPid}-eperm`;
+    fs.writeFileSync(epermClaim, `- ${epermText}\n`, "utf8");
+    const origKill = process.kill;
+    process.kill = function (pid, signal) {
+      if (Number(pid) === epermPid) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      return origKill.call(process, pid, signal);
+    };
+    let epermCounts;
+    try { epermCounts = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW); }
+    finally { process.kill = origKill; }
+    const epermTexts = X.loadStore(storePath).entries.map((e) => e.text);
+    t("kill(pid,0) 抛 EPERM 视为存活：新鲜 claim 不被重放",
+      epermCounts.consumed === 0 && !epermTexts.includes(epermText) && fs.existsSync(epermClaim),
+      `counts=${JSON.stringify(epermCounts)} has=${epermTexts.includes(epermText)} claimExists=${fs.existsSync(epermClaim)}`);
+    fs.rmSync(epermClaim, { force: true });
+  }
+
+  // 死 pid 即使时间戳新鲜也立即视为 stale 重放；存活 pid 超出宽限期也视为 stale；无 pid/解析失败按宽限期保守处理
+  {
+    const dir = mk("inbox-claim-stale35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+
+    const deadText = "inbox dead owner claim lesson unique marker q35dead";
+    const deadClaim = `${inboxFile}.claim-${String(Date.now()).padStart(13, "0")}-999999-dead`;
+    fs.writeFileSync(deadClaim, `- ${deadText}\n`, "utf8");
+    const deadCounts = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW);
+    const afterDead = X.loadStore(storePath).entries.map((e) => e.text);
+    const consumedAfterDead = fs.existsSync(consumedFile) ? fs.readFileSync(consumedFile, "utf8") : "";
+    t("死 pid claim（时间戳新鲜）视为 stale 重放并清理",
+      deadCounts.consumed === 1 && afterDead.includes(deadText) && !fs.existsSync(deadClaim) && consumedAfterDead.includes(deadText),
+      `counts=${JSON.stringify(deadCounts)} has=${afterDead.includes(deadText)} claimExists=${fs.existsSync(deadClaim)}`);
+
+    // 无 pid 的旧命名 + 新鲜 mtime：宽限期内保守跳过
+    const noPidRecentText = "inbox no pid recent claim lesson unique marker q35nopidrecent";
+    const noPidRecentClaim = `${inboxFile}.claim-garbage-nopid`;
+    fs.writeFileSync(noPidRecentClaim, `- ${noPidRecentText}\n`, "utf8");
+    const recentCounts = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW + 20_000);
+    const afterRecent = X.loadStore(storePath).entries.map((e) => e.text);
+    t("无 pid/解析失败的新鲜 claim 宽限期内保守跳过不重放",
+      recentCounts.consumed === 0 && !afterRecent.includes(noPidRecentText) && fs.existsSync(noPidRecentClaim),
+      `counts=${JSON.stringify(recentCounts)} has=${afterRecent.includes(noPidRecentText)} claimExists=${fs.existsSync(noPidRecentClaim)}`);
+
+    // 无 pid 的旧命名 + 超宽限期 mtime：按宽限期视为 stale 重放，避免崩溃后永久锁死
+    const noPidOldText = "inbox no pid old claim lesson unique marker q35nopidold";
+    const noPidOldClaim = `${inboxFile}.claim-legacy-nopid`;
+    fs.writeFileSync(noPidOldClaim, `- ${noPidOldText}\n`, "utf8");
+    const past = new Date(Date.now() - 120_000);
+    fs.utimesSync(noPidOldClaim, past, past);
+    const oldCounts = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW + 40_000);
+    const afterOld = X.loadStore(storePath).entries.map((e) => e.text);
+    t("无 pid 旧 claim 超宽限期后重放消费并清理",
+      oldCounts.consumed === 1 && afterOld.includes(noPidOldText) && !fs.existsSync(noPidOldClaim),
+      `counts=${JSON.stringify(oldCounts)} has=${afterOld.includes(noPidOldText)} claimExists=${fs.existsSync(noPidOldClaim)}`);
+
+    // 存活 pid 但 claim 超出宽限期：按宽限期视为 stale 重放（防存活假死进程永久占住认领）
+    const liveOldText = "inbox live pid old claim lesson unique marker q35liveold";
+    const liveOldClaim = `${inboxFile}.claim-${String(Date.now() - 120_000).padStart(13, "0")}-${process.pid}-liveold`;
+    fs.writeFileSync(liveOldClaim, `- ${liveOldText}\n`, "utf8");
+    const liveOldCounts = X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW + 60_000);
+    const afterLiveOld = X.loadStore(storePath).entries.map((e) => e.text);
+    t("存活 pid 但超宽限期的 claim 视为 stale 重放并清理",
+      liveOldCounts.consumed === 1 && afterLiveOld.includes(liveOldText) && !fs.existsSync(liveOldClaim),
+      `counts=${JSON.stringify(liveOldCounts)} has=${afterLiveOld.includes(liveOldText)} claimExists=${fs.existsSync(liveOldClaim)}`);
+  }
+
+  // e) maintain 消费 pending 期间并发 mem_add 追加的 op 不被整文件截空抹掉
+  {
+    const storeDir35 = path.join(XDG_TMP, "kilo", "memory-store");
+    const pendingFile = path.join(storeDir35, "pending-ops.jsonl");
+    const textA = "maintain concurrent pending lesson alpha unique marker q35pendA";
+    const textB = "maintain concurrent pending lesson beta unique marker q35pendB";
+    fs.writeFileSync(pendingFile, JSON.stringify({ op: "add", text: textA, tags: [] }) + "\n", "utf8");
+    const origRead = fs.readFileSync;
+    let injected = false;
+    fs.readFileSync = function (p, ...rest) {
+      const out = origRead.call(this, p, ...rest);
+      const bn = path.basename(String(p));
+      if (!injected && (bn.startsWith("pending-ops.claim-") || bn.includes(".claim-"))) {
+        injected = true;
+        fs.appendFileSync(pendingFile, JSON.stringify({ op: "add", text: textB, tags: [] }) + "\n", "utf8");
+      }
+      return out;
+    };
+    // 真实时钟基准 + 60s：避开假时钟与真实时钟混用造成的负差值 THROTTLE/lock 误判
+    const T35A = Date.now() + 60_000;
+    const T35B = T35A + 60_000;
+    try { X.maintain(T35A); } finally { fs.readFileSync = origRead; }
+    X.maintain(T35B);
+    const allTexts = X.loadStore(path.join(storeDir35, "notes.jsonl")).entries.map((e) => e.text);
+    let diag35 = "";
+    try {
+      const repFile = path.join(storeDir35, "maintenance-report.jsonl");
+      diag35 = ` reportTail=${JSON.stringify(fs.existsSync(repFile) ? fs.readFileSync(repFile, "utf8").split("\n").filter(Boolean).slice(-5) : "absent")} pending=${JSON.stringify(fs.readFileSync(pendingFile, "utf8"))} notes=${fs.existsSync(path.join(storeDir35, "notes.jsonl"))}`;
+    } catch (e) { diag35 = ` diagErr=${e?.message ?? e}`; }
+    t("maintain 消费 pending 期间并发追加的 op B 不丢且后续轮入库",
+      injected && allTexts.includes(textA) && allTexts.includes(textB),
+      `injected=${injected} hasA=${allTexts.includes(textA)} hasB=${allTexts.includes(textB)}${diag35}`);
+    t("maintain pending 消费后队列可空读且无 claim 残片",
+      fs.readFileSync(pendingFile, "utf8") === "" && fs.readdirSync(storeDir35).every((n) => !n.includes(".claim-")));
+  }
+
+  // f) 施加/落盘失败恢复：并发写者新追加到 live 的行不被旧快照覆盖（只追加，不做非原子读改写）
+  {
+    const dir = mk("inbox-restore-concurrent35");
+    const blocker = path.join(dir, "blocker");
+    fs.writeFileSync(blocker, "x", "utf8");
+    const badStorePath = path.join(blocker, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const oldText = "restore old lesson unique marker q35rold";
+    const newText = "restore concurrent writer lesson unique marker q35rnew";
+    fs.writeFileSync(inboxFile, `- ${oldText}\n`, "utf8");
+    const origMkdir = fs.mkdirSync;
+    const origAppend = fs.appendFileSync;
+    let injected = false;
+    fs.mkdirSync = function (p, ...rest) {
+      if (!injected && path.resolve(String(p)) === path.resolve(blocker)) {
+        injected = true;
+        // 模拟并发写者：在落库失败、尚未恢复期间追加到新建的 live inbox
+        origAppend.call(fs, inboxFile, `- ${newText}\n`, "utf8");
+      }
+      return origMkdir.call(this, p, ...rest);
+    };
+    let threw = false;
+    try { X.ingestSources({ notesFile: null, inboxFile, storePath: badStorePath, consumedFile, skipLegacy: true }, NOW); }
+    catch { threw = true; }
+    finally { fs.mkdirSync = origMkdir; }
+    const live = fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, "utf8") : "";
+    t("inbox 落库失败恢复不覆盖并发追加的新行（只追加不读改写）",
+      threw && injected && live.includes(oldText) && live.includes(newText),
+      `threw=${threw} injected=${injected} live=${JSON.stringify(live)}`);
+  }
+
+  // g) settle 尾字节追赶：消费后旧句柄向 claim 追加的行（含复制期间到达的）不随 claim 删除丢失
+  {
+    const dir = mk("inbox-settle-tail35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const baseText = "settle base lesson unique marker q35base";
+    const late1 = "settle late append one unique marker q35late1";
+    const late2 = "settle late append two unique marker q35late2";
+    fs.writeFileSync(inboxFile, `- ${baseText}\n`, "utf8");
+    const origRead = fs.readFileSync;
+    const origAppend = fs.appendFileSync;
+    let injectedRead = false, injectedCopy = false;
+    fs.readFileSync = function (p, ...rest) {
+      const out = origRead.call(this, p, ...rest);
+      if (!injectedRead && path.basename(String(p)).includes(".claim-")) {
+        injectedRead = true;
+        origAppend.call(fs, p, `- ${late1}\n`, "utf8");
+      }
+      return out;
+    };
+    fs.appendFileSync = function (p, data, ...rest) {
+      const r = origAppend.call(this, p, data, ...rest);
+      if (!injectedCopy && path.resolve(String(p)) === path.resolve(inboxFile) && String(data).includes(late1)) {
+        injectedCopy = true;
+        const claimName = fs.readdirSync(dir).find((n) => n.includes(".claim-"));
+        if (claimName) origAppend.call(fs, path.join(dir, claimName), `- ${late2}\n`, "utf8");
+      }
+      return r;
+    };
+    try { X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW); }
+    finally { fs.readFileSync = origRead; fs.appendFileSync = origAppend; }
+    const liveAfter = fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, "utf8") : "";
+    t("settle 尾字节追赶：读取后与复制期间追加到 claim 的行都回补 live 且 claim 清理",
+      injectedRead && injectedCopy && liveAfter.includes(late1) && liveAfter.includes(late2)
+      && fs.readdirSync(dir).every((n) => !n.includes(".claim-")),
+      `injectedRead=${injectedRead} injectedCopy=${injectedCopy} live=${JSON.stringify(liveAfter)} files=${JSON.stringify(fs.readdirSync(dir))}`);
+  }
+
+  // h) settle 补建空 live 不得截空并发写者刚写入的内容（existsSync→writeFileSync TOCTOU）
+  {
+    const dir = mk("inbox-live-toctou35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const baseText = "toctou base lesson unique marker q35tbase";
+    const concurrentText = "toctou concurrent writer lesson unique marker q35tconc";
+    fs.writeFileSync(inboxFile, `- ${baseText}\n`, "utf8");
+    const origAppend = fs.appendFileSync;
+    let injected = false;
+    fs.appendFileSync = function (p, data, ...rest) {
+      const isEmptyLive = !injected && path.resolve(String(p)) === path.resolve(inboxFile)
+        && (Buffer.isBuffer(data) ? data.length === 0 : String(data) === "");
+      if (isEmptyLive) {
+        injected = true;
+        origAppend.call(fs, inboxFile, `- ${concurrentText}\n`, "utf8");
+      }
+      return origAppend.call(this, p, data, ...rest);
+    };
+    try { X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW); }
+    finally { fs.appendFileSync = origAppend; }
+    const live = fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, "utf8") : "";
+    t("settle 补建空 live 用 appendFileSync 不截空并发写者刚写入的行",
+      injected && live.includes(concurrentText),
+      `injected=${injected} live=${JSON.stringify(live)}`);
+  }
+
+  // i) settle 尾字节追赶遇 live 残尾（末字节非换行）→ 先补换行，防残尾与新行粘连成损坏记录
+  {
+    const dir = mk("inbox-settle-newline35");
+    const storePath = path.join(dir, "notes.jsonl");
+    const inboxFile = path.join(dir, "inbox.md");
+    const consumedFile = path.join(dir, "consumed.md");
+    const baseText = "newline base lesson unique marker q35nbase";
+    const lateText = "newline late append lesson unique marker q35nlate";
+    fs.writeFileSync(inboxFile, `- ${baseText}\n`, "utf8");
+    const origRead = fs.readFileSync;
+    const origAppend = fs.appendFileSync;
+    let injected = false;
+    fs.readFileSync = function (p, ...rest) {
+      const out = origRead.call(this, p, ...rest);
+      if (!injected && path.basename(String(p)).includes(".claim-")) {
+        injected = true;
+        // 并发写者重建 live 且末字节非换行（半行），同时向 claim 追加尾行
+        origAppend.call(fs, inboxFile, "partial-no-newline", "utf8");
+        origAppend.call(fs, p, `- ${lateText}\n`, "utf8");
+      }
+      return out;
+    };
+    try { X.ingestSources({ notesFile: null, inboxFile, storePath, consumedFile, skipLegacy: true }, NOW); }
+    finally { fs.readFileSync = origRead; fs.appendFileSync = origAppend; }
+    const liveAfter = fs.existsSync(inboxFile) ? fs.readFileSync(inboxFile, "utf8") : "";
+    const expected = `partial-no-newline\n- ${lateText}\n`;
+    t("settle 尾字节追赶前 live 末字节非换行先补换行，不粘连损坏",
+      injected && liveAfter === expected,
+      `injected=${injected} live=${JSON.stringify(liveAfter)} expected=${JSON.stringify(expected)}`);
   }
 }
 

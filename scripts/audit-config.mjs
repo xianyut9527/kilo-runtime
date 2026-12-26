@@ -2,7 +2,7 @@
 // 配置规范审计（只读，不联网、不写盘；仓库工具，非下发资产）
 // 用法：node scripts/audit-config.mjs
 // 对照 INSTRUCTIONS「Kilo 配置硬约束」+ 本仓库路由不变式，审计**部署副本**并与 SSOT 模板对齐：
-//   strict JSON / 无 `//` 自定义键 / 无未展开 `~` 路径 / provider.npm 三斜杠 /
+//   .json strict JSON / .jsonc 宽容 JSONC / 无 `//` 自定义键 / 无未展开 `~` 路径 / provider.npm 三斜杠 /
 //   权限兜底 `*` 在最前且 deny 不被后续 allow 遮蔽（最后匹配生效）/ agent 模型与 variant 全解析 /
 //   failover 链全注册且全视觉 / modalities⇔attachment 一致 / 审查四席互异 + 引用 ≤7 /
 //   部署与模板路由逐字段一致 / provider spec v3 / 运行时钉选不覆盖路由。
@@ -12,13 +12,35 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseJsonTolerant } from "./lib/probe-config.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = os.homedir();
-const deployedPath = path.join(
-  process.env.KILO_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "kilo"),
-  "kilo.json",
-);
+// 部署副本候选同 loadCfg：KILO_CONFIG_DIR → 默认 CLI 配置目录，各试 kilo.json/.jsonc；
+// Desktop 运行态 KILO_CONFIG_DIR 指向仅含桩 .jsonc 的 runtime 目录，跳过桩审计真实部署副本。
+// 候选存在但 JSON/JSONC 损坏时立即交回它（由 R1 报解析失败），不静默改审另一份。
+function pickDeployedPath() {
+  const defaultDir = path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "kilo");
+  const primaryDir = process.env.KILO_CONFIG_DIR || defaultDir;
+  const dirs = path.resolve(primaryDir) === path.resolve(defaultDir) ? [primaryDir] : [primaryDir, defaultDir];
+  let firstExisting = "";
+  for (const d of dirs) {
+    for (const f of ["kilo.json", "kilo.jsonc"]) {
+      const p = path.join(d, f);
+      if (!fs.existsSync(p)) continue;
+      if (!firstExisting) firstExisting = p;
+      let j;
+      try {
+        const rawCand = fs.readFileSync(p, "utf8");
+        j = f.endsWith(".jsonc") ? parseJsonTolerant(rawCand) : JSON.parse(rawCand.replace(/^\uFEFF+/, ""));
+      } catch { return p; }
+      const opts = j?.provider?.openllamas?.options ?? j?.provider?.hx?.options;
+      if (typeof opts?.baseURL === "string" && opts.baseURL.trim()) return p;
+    }
+  }
+  return firstExisting || path.join(primaryDir, "kilo.json");
+}
+const deployedPath = pickDeployedPath();
 const configDir = path.dirname(deployedPath);
 const tmplPath = path.join(ROOT, "kilo.json.tmpl");
 
@@ -26,9 +48,16 @@ let pass = 0, fail = 0;
 const t = (name, ok, detail = "") => { ok ? pass++ : fail++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " :: " + detail : ""}`); };
 
 const raw = fs.readFileSync(deployedPath, "utf8");
+const isJsonc = deployedPath.endsWith(".jsonc");
 let cfg;
-try { cfg = JSON.parse(raw); t("R1 部署副本 strict JSON（无注释/自定义语法）", true, `${raw.length}B`); }
-catch (e) { t("R1 部署副本 strict JSON", false, e.message); process.exit(1); }
+try {
+  cfg = isJsonc ? parseJsonTolerant(raw) : JSON.parse(raw.replace(/^\uFEFF+/, ""));
+  t(isJsonc ? "R1 部署副本 JSONC（允许注释/尾随逗号）" : "R1 部署副本 strict JSON（无注释/自定义语法）", true, `${raw.length}B`);
+} catch (e) {
+  t(isJsonc ? "R1 部署副本 JSONC" : "R1 部署副本 strict JSON", false, e.message);
+  process.exit(1);
+}
+if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) cfg = {};
 
 const tmplRaw = fs.readFileSync(tmplPath, "utf8");
 let tmpl;
@@ -49,9 +78,11 @@ const tilde = [];
 })(cfg, "$");
 t("R3 无未展开 `~` 路径（Kilo 不展开 ~）", tilde.length === 0, tilde.join(" | "));
 
-const pv = cfg.provider.openllamas;
-const opts = pv.options ?? {};
-const reg = pv.models ?? {};
+const openProv = cfg.provider?.openllamas;
+const legacyProv = cfg.provider?.hx;
+const pv = openProv ?? legacyProv ?? {};
+const opts = openProv?.options ?? legacyProv?.options ?? {};
+const reg = openProv?.models ?? legacyProv?.models ?? {};
 const ids = Object.keys(reg);
 t("R4 provider.npm 为 file:///（三斜杠）", String(pv.npm).startsWith("file:///"), pv.npm);
 
@@ -186,7 +217,7 @@ const checkEffort = (label, models, effort) => {
     if (reg[m] && !reg[m].variants?.[effort]) effortIssues.push(`${label}: ${m} 无 ${effort} 档`);
   }
 };
-checkEffort("moa.reference", moa.references, moa.reference_effort);
+checkEffort("moa.reference", [...(moa.references ?? []), ...(moa.reference_fallbacks ?? [])], moa.reference_effort);
 checkEffort("moa.aggregator", [moa.aggregator, ...(moa.aggregator_fallbacks ?? [])], moa.aggregator_effort);
 checkEffort("dual.positive", [dr.positive, ...(dr.positive_fallbacks ?? [])], dr.positive_effort);
 checkEffort("dual.negative", [dr.negative, ...(dr.negative_fallbacks ?? [])], dr.negative_effort);
@@ -211,15 +242,29 @@ t(
 );
 t("R11b 无单模型备份残留", fs.readdirSync(configDir).filter((f) => f.startsWith("kilo.json.bak-single")).length === 0);
 
-// 部署 vs 模板：安装器会替换路径占位符，故只比对路由相关子树（逐字段）
-const pick = (c) => JSON.stringify({
-  agents: Object.fromEntries(Object.entries(c.agent ?? {}).map(([k, v]) => [k, { model: v.model, variant: v.variant }])),
-  failover: c.provider.openllamas.options?.failover,
-  moa: c.provider.openllamas.options?.moa,
-  dual_review: c.provider.openllamas.options?.dual_review,
-  models: Object.fromEntries(Object.entries(c.provider.openllamas.models ?? {}).map(([k, v]) => [k, { modalities: v.modalities, attachment: v.attachment, variants: v.variants, limit: v.limit }])),
-  small: c.small_model, subagent: c.subagent_model, memory: c.memory_model,
-});
+// 部署 vs 模板：安装器会替换路径占位符，故只比对路由/门禁相关子树（逐字段）。
+// 2026-12-23 查漏：原 pick 漏掉主链超时（780s 预算关键）、门禁阈值/编辑权限/subagent 深度，
+// 这些字段在部署侧陈旧时 R12 仍报零漂移。
+const pick = (c) => {
+  const open = c?.provider?.openllamas;
+  const legacy = c?.provider?.hx;
+  const p = open?.options ?? legacy?.options ?? {};
+  const m = open?.models ?? legacy?.models ?? {};
+  return JSON.stringify({
+    agents: Object.fromEntries(Object.entries(c?.agent ?? {}).map(([k, v]) => [k, { model: v.model, variant: v.variant }])),
+    failover: p.failover,
+    moa: p.moa,
+    dual_review: p.dual_review,
+    models: Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { modalities: v.modalities, attachment: v.attachment, variants: v.variants, limit: v.limit }])),
+    small: c?.small_model, subagent: c?.subagent_model, memory: c?.memory_model,
+    timeout: p.timeout,
+    chunkTimeout: p.chunkTimeout,
+    subagent_depth: c?.subagent_depth,
+    compaction: c?.compaction,
+    tool_output: c?.tool_output,
+    permission_edit: c?.permission?.edit,
+  });
+};
 const routeDiff = (a, b, p = "$") => {
   if (JSON.stringify(a) === JSON.stringify(b)) return "";
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return `${p}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`;
@@ -248,11 +293,17 @@ const tmplVerifyPerm = tmpl.agent?.verify?.permission ?? {};
 const deployedVerifyPerm = cfg.agent?.verify?.permission ?? {};
 const missingVerifyDeny = VERIFY_WRITE_CHANNELS.filter((k) => tmplVerifyPerm[k] !== "deny");
 const deployedMissingDeny = VERIFY_WRITE_CHANNELS.filter((k) => deployedVerifyPerm[k] !== "deny");
+// verify 的 bash 仅用于只读验证命令：兜底 ask 放首位（Kilo 最后匹配生效），下方 deny 规则仍优先。
+const verifyBashMissingAsk = tmplVerifyPerm.bash?.["*"] !== "ask";
+const verifyPermIssues = [
+  ...missingVerifyDeny,
+  ...(verifyBashMissingAsk ? ["bash.*=ask"] : []),
+];
 t(
-  "R13c verify 写通道全禁（模板 SSOT）",
-  missingVerifyDeny.length === 0,
-  missingVerifyDeny.length
-    ? missingVerifyDeny.join(",")
+  "R13c verify 写通道全禁 + bash 兜底 ask（模板 SSOT）",
+  verifyPermIssues.length === 0,
+  verifyPermIssues.length
+    ? verifyPermIssues.join(",")
     : (deployedMissingDeny.length ? `部署副本待下发: ${deployedMissingDeny.join(",")}` : ""),
 );
 

@@ -1,4 +1,5 @@
 // kilo-build: src-sha256=f4f8355790069bf68cb6ae8cce8697e5e8422694e5a04c7dadbe60da3ee6617a
+// kilo-build: esbuild=0.25.12
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name15 in all)

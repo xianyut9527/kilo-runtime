@@ -21,6 +21,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
 const testDataHome = fs.mkdtempSync(path.join(os.tmpdir(), `qg-data-${process.pid}-`));
 process.env.XDG_DATA_HOME = testDataHome;
+// 门禁统计默认路径也锁进临时目录（双保险；默认 DATA_DIR 已由上一行指向临时目录）——绝不写真实 DATA_DIR
+process.env.KILO_GATE_STATS_FILE = path.join(testDataHome, "gate-stats.json");
 const esbuildBin = path.join(ROOT, "provider/hx-failover/node_modules/esbuild/bin/esbuild");
 if (!fs.existsSync(esbuildBin)) {
   console.error("[test] esbuild 未安装：先在 provider/hx-failover 跑 npm install");
@@ -38,10 +40,13 @@ try {
 }
 
 // 工具函数经 _export 命名空间暴露（非顶层导出——Kilo vE2 会把每个导出函数当工厂调用）
-const { parseReviewVerdict, VERIFY_CMD_RE, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks, mergeFixEntries, isPlaceholderFix,
+const { parseReviewVerdict, VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks, mergeFixEntries, isPlaceholderFix,
     pendingChildrenOf, childUnsettledText, registerChildUnsettled, removeChildUnsettled, childAgeLabel,
     setFileCheck, addHighRisk, rememberCommand, MAX_FILE_CHECKS, MAX_HIGH_RISK, SLEEP_CMD_RE,
-    singleModelOf, singleSessionInfoOf, manualReviewOutcome, hasRealFixPending } = mod._export ?? mod;
+    outputShowsFailure, backgroundVerifyUpdate, hasRanVerify, npxInvocation,
+    singleModelOf, strictSinglePin, singleSessionInfoOf, manualReviewOutcome, hasRealFixPending,
+    packDiffBudget, reviewCacheKeyOf, consumeDegradationSummary, todosSettledDone,
+    builderMismatchOf, noteGateStats, gateStatsPath, recordDegradation } = mod._export ?? mod;
 let pass = 0, fail = 0;
 const failed = [];
 // t 双模（层 3 必修项②）：cond 传函数则在其内部捕获异常记为 fail（含错误信息），
@@ -83,6 +88,42 @@ t("singleModel 字符串形态", singleModelOf({ singleModel: "kimi-k3.1-pro" })
 t("singleModel provider 前缀形态", singleModelOf({ singleModel: "openllamas/kimi-k3.1-pro" }) === "kimi-k3.1-pro");
 t("singleModel 对象形态", singleModelOf({ singleModel: { model: "kimi-k3.1-pro" } }) === "kimi-k3.1-pro");
 t("singleModel 缺省为空", singleModelOf({}) === "");
+
+// ── strictSinglePin：配置候选回退（Desktop 运行态 KILO_CONFIG_DIR 指向仅含桩 .jsonc 的 runtime 目录）──
+{
+  const pinTmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-pin-"));
+  const oldPinEnv = { KILO_CONFIG_DIR: process.env.KILO_CONFIG_DIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  const writePinCfg = (p, o) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(o)); };
+  try {
+    const desktopDir = path.join(pinTmp, "desktop-runtime");
+    const cliConfigDir = path.join(pinTmp, "xdg", "kilo");
+    process.env.KILO_CONFIG_DIR = desktopDir;
+    process.env.XDG_CONFIG_HOME = path.join(pinTmp, "xdg");
+    writePinCfg(path.join(desktopDir, "kilo.jsonc"), { permission: { suggest: "deny" } });
+    writePinCfg(path.join(cliConfigDir, "kilo.json"), { provider: { openllamas: { options: { baseURL: "https://x.example/v1", singleModel: "openllamas/minimax-m3.1-flash" } } } });
+    t("strictSinglePin Desktop 桩目录回退默认 CLI 配置读到 pin", () => strictSinglePin() === "minimax-m3.1-flash");
+    writePinCfg(path.join(desktopDir, "kilo.jsonc"), { provider: { openllamas: { options: { baseURL: "https://desktop.example/v1" } } } });
+    t("strictSinglePin 主候选可用时不读回退（无 pin 即空，不继承陈旧 pin）", () => strictSinglePin() === "");
+    process.env.KILO_CONFIG_DIR = path.join(pinTmp, "nowhere");
+    writePinCfg(path.join(cliConfigDir, "kilo.jsonc"), { provider: { openllamas: { options: { baseURL: "https://y.example/v1", singleModel: { model: "kimi-k3.1-pro" } } } } });
+    fs.rmSync(path.join(cliConfigDir, "kilo.json"));
+    t("strictSinglePin 回退 .jsonc 与对象形态归一化", () => strictSinglePin() === "kimi-k3.1-pro");
+    // 2026-12-23 查漏：主候选 kilo.jsonc 带注释/尾逗号（合法 JSONC）不得被 JSON.parse 抛错跳过
+    const jsoncDir = path.join(pinTmp, "jsonc-direct");
+    fs.mkdirSync(jsoncDir, { recursive: true });
+    process.env.KILO_CONFIG_DIR = jsoncDir;
+    fs.writeFileSync(path.join(jsoncDir, "kilo.jsonc"),
+      `{\n  // 行注释\n  "provider": { "openllamas": { "options": { "baseURL": "https://z.example/v1", /* 块注释 */ "singleModel": "openllamas/glm-5.4", }, }, },\n}\n`, "utf8");
+    t("strictSinglePin 主候选 kilo.jsonc 带注释/尾逗号可用", () => strictSinglePin() === "glm-5.4");
+    // 2026-12-23 十九轮查漏：仅 CR 换行（旧 Mac 风格）时 // 注释必须吞到 \r 为止，否则尾随正文被吞 JSON 损坏
+    fs.writeFileSync(path.join(jsoncDir, "kilo.jsonc"),
+      `{\r  // 行注释\r  "provider": { "openllamas": { "options": { "baseURL": "https://cr.example/v1", "singleModel": "openllamas/minimax-m3" } } }\r}\r`, "utf8");
+    t("strictSinglePin 主候选 kilo.jsonc 仅 CR 换行注释可用", () => strictSinglePin() === "minimax-m3");
+  } finally {
+    for (const [k, v] of Object.entries(oldPinEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    fs.rmSync(pinTmp, { recursive: true, force: true });
+  }
+}
 
 // ── singleSessionInfoOf：UI single 会话从消息提取选定模型（层 3 同模型钉扎依据）──
 t("single 消息 + openllamas 模型 → 可路由 pin（user 消息 model 对象）", (() => {
@@ -302,6 +343,8 @@ t("npx tsc --noEmit 命中", VERIFY_CMD_RE.test("npx tsc --noEmit"));
 t("git tag v1.0-test 不命中", !VERIFY_CMD_RE.test("git tag v1.0-test"));
 t("echo verify-skipped 不算验证", !VERIFY_CMD_RE.test('echo "verify-skipped: 理由"'));
 t("管道后半段 pytest 命中", VERIFY_CMD_RE.test("cd x && pytest tests/"));
+t("多行命令换行后的 npm test 命中", VERIFY_CMD_RE.test("cd repo\nnpm test"));
+t("多行命令 CRLF 后的 pytest 命中", VERIFY_CMD_RE.test("cd repo\r\npytest tests/"));
 
 // ── HIGH_RISK_RE ──
 t("文件名开头命中 auth.ts", HIGH_RISK_RE.test("auth.ts"));
@@ -349,7 +392,7 @@ t("exitMasked：|| exit 1 传播失败不遮蔽", exitMasked("npm test || exit 1
 t("exitMasked：|| echo ok 遮蔽", exitMasked('npm test || echo "ok"') === true);
 t("exitMasked：|| false 不遮蔽（false 保留失败退出码）", exitMasked("npm test || false") === false);
 t("exitMasked：; echo ok 遮蔽（分号尾段以成功命令开头）", exitMasked("npm test; echo done") === true);
-t("exitMasked：; true && deploy 不遮蔽（尾段 && 接非成功命令）", exitMasked("npm test; true && deploy") === false);
+t("exitMasked：; true && deploy 遮蔽（验证后接可能成功退出尾段，失败被吞）", exitMasked("npm test; true && deploy") === true);
 t("exitMasked：; true && echo ok 遮蔽（尾段 && 接成功命令）", exitMasked("npm test; true && echo ok") === true);
 t("exitMasked：中间分号段成功但尾段非成功不遮蔽", exitMasked("echo start; true; npm test") === false);
 t("exitMasked：非透传管道遮蔽（cat/tee 类已豁免）", exitMasked("npm test | node check.js") === true);
@@ -365,6 +408,100 @@ t("exitMasked：pipefail 管道不遮蔽", exitMasked("set -o pipefail && npm te
 t("exitMasked：&& 不吞码（不得误标）", exitMasked("cd x && npm test && echo done") === false);
 t("exitMasked：普通验证命令不遮蔽", exitMasked("npm test") === false);
 t("exitMasked：行尾悬挂 ||", exitMasked("npm test ||") === true);
+// 2026-12-23 查漏：换行分隔尾段、set +o pipefail（关闭）、引号内 pipefail 文本、管道之后 set
+t("exitMasked：换行尾段 echo ok 遮蔽", exitMasked("npm test\necho ok") === true);
+t("exitMasked：换行尾段 npm test 不遮蔽", exitMasked("echo start\nnpm test") === false);
+t("exitMasked：&& 续行非成功尾段不遮蔽", exitMasked("npm test &&\necho ok") === false);
+t("exitMasked：分号+换行尾段 echo 遮蔽", exitMasked("npm test;\necho ok") === true);
+t("exitMasked：set +o pipefail 关闭 pipefail 仍遮蔽", exitMasked("set +o pipefail; npm test | tee out.log") === true);
+t("exitMasked：引号内 set -o pipefail 不豁免", exitMasked('echo "set -o pipefail"; npm test | tee out.log') === true);
+t("exitMasked：set -euo pipefail 合并旗标豁免", exitMasked("set -euo pipefail; npm test | tee out.log") === false);
+t("exitMasked：pipefail 在管道之后设置不豁免", exitMasked("npm test | tee out.log; set -o pipefail") === true);
+t("exitMasked：管道后关闭 pipefail 的后续管道仍遮蔽", exitMasked("set -o pipefail; false | true; set +o pipefail; false | true") === true);
+t("exitMasked：单引号内无反斜杠转义（'x\\' 闭合后管道必须可识别）", exitMasked("printf 'x\\'; false | true; printf 'ok'") === true);
+
+// ── 2026-12-25 查漏（glm A1/B5）：Windows 包装命令识别 + Select-Object -Last 白名单 ──
+t("isVerifyCmd：run-all-tests.mjs（含反斜杠路径）识别为验证", () => {
+  return isVerifyCmd("node scripts/run-all-tests.mjs") === true
+    && isVerifyCmd("node scripts\\run-all-tests.mjs") === true;
+});
+t("isVerifyCmd：run_all_tests / foo-test 命名识别，contest/latest 不误识别", () => {
+  return isVerifyCmd("node scripts/run_all_tests.mjs") === true
+    && isVerifyCmd("node scripts/foo-test.mjs") === true
+    && isVerifyCmd("node scripts/contest.mjs") === false
+    && isVerifyCmd("node scripts/latest.mjs") === false;
+});
+t("isVerifyCmd：PowerShell & 引号可执行路径识别（node.exe）", () => {
+  return isVerifyCmd('& "C:\\Users\\hzhb\\AppData\\Local\\hermes\\node\\node.exe" --experimental-strip-types scripts/test-quality-gate.mjs') === true
+    && isVerifyCmd('& "C:\\Users\\hzhb\\AppData\\Local\\hermes\\node\\node.exe" --version') === false;
+});
+t("isVerifyCmd：嵌套 bash -c 单/双引号内验证命令识别", () => {
+  return isVerifyCmd('& "C:\\Program Files\\Git\\bin\\bash.exe" -c "cd /e/AI/agent/kilo-runtime && node scripts/test-x.mjs"') === true
+    && isVerifyCmd("& 'C:\\Program Files\\Git\\bin\\bash.exe' -c 'cd /e/AI/agent/kilo-runtime && node scripts/run-all-tests.mjs'") === true
+    && isVerifyCmd('bash -c "node scripts/test-x.mjs"') === true
+    && isVerifyCmd('bash -c "echo npm test"') === false;
+});
+t("isVerifyCmd：引号内 commit 文本/echo 文本不误放行（包装归一限引号外命令位）", () => {
+  return isVerifyCmd('git commit -m "docs; node scripts/test-x.mjs"') === false
+    && isVerifyCmd("git commit -m 'fix; bash -c \"node scripts/test-x.mjs\"'") === false
+    && isVerifyCmd("echo \"bash -c 'node scripts/test-x.mjs'\"") === false;
+});
+t("exitMasked：包装命令内 || true 遮蔽仍识别", () => {
+  return exitMasked('& "C:\\Program Files\\Git\\bin\\bash.exe" -c "node scripts/test-x.mjs || true"') === true
+    && exitMasked('& "C:\\Program Files\\Git\\bin\\bash.exe" -c "cd x && node scripts/test-x.mjs"') === false;
+});
+t("exitMasked：PowerShell & 调用验证命令不被误判为后台 & 遮蔽", () => {
+  return exitMasked('& "C:\\Users\\hzhb\\AppData\\Local\\hermes\\node\\node.exe" scripts/test-x.mjs') === false
+    && exitMasked('& "C:\\Program Files\\Git\\bin\\bash.exe" -c "node scripts/run-all-tests.mjs"') === false;
+});
+t("exitMasked：Select-Object -Last 透传尾段豁免（实测保留 $LASTEXITCODE）", () => {
+  return exitMasked("node scripts/test-x.mjs | Select-Object -Last 5; exit $LASTEXITCODE") === false
+    && exitMasked("node scripts/test-x.mjs 2>&1 | Select-Object -Last 5; exit $LASTEXITCODE") === false
+    && exitMasked('& "C:\\node\\node.exe" scripts/test-x.mjs | Select-Object -Last 5; exit $LASTEXITCODE') === false;
+});
+t("exitMasked：Select-Object -First 仍遮蔽（提前截断丢 $LASTEXITCODE）", () => {
+  return exitMasked("node scripts/test-x.mjs | Select-Object -First 5; exit $LASTEXITCODE") === true
+    && exitMasked("node scripts/test-x.mjs | Select-Object -Last 5 -First 1; exit $LASTEXITCODE") === true;
+});
+t("outputShowsFailure：零失败/普通文本不误报，真实失败摘要命中", () => {
+  return outputShowsFailure("28 passed, 0 failed, 0 skipped / 28 total") === false
+    && outputShowsFailure("144 passed, 0 failed\n(node) ExperimentalWarning") === false
+    && outputShowsFailure("0 failing") === false
+    && outputShowsFailure("exit 1 且无 FAIL") === false
+    && outputShowsFailure("ℹ fail 1\nℹ pass 2") === true
+    && outputShowsFailure("# fail 2") === true
+    && outputShowsFailure("not ok 1 - x") === true
+    && outputShowsFailure("26 passed, 1 failed") === true
+    && outputShowsFailure("1 failing") === true
+    && outputShowsFailure("FAIL\n") === true
+    && outputShowsFailure("FAIL provider/x.test.mjs") === true
+    && outputShowsFailure("FAIL: bad") === true;
+});
+t("npxInvocation：本地 typescript/eslint 入口优先 process.execPath，缺失回退 npx（Windows 经 cmd）", (() => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-npx-"));
+  try {
+    const tsc = path.join(tmp, "node_modules", "typescript", "bin", "tsc");
+    const eslint = path.join(tmp, "node_modules", "eslint", "bin", "eslint.js");
+    fs.mkdirSync(path.dirname(tsc), { recursive: true });
+    fs.mkdirSync(path.dirname(eslint), { recursive: true });
+    fs.writeFileSync(tsc, "console.log('tsc')");
+    fs.writeFileSync(eslint, "console.log('eslint')");
+    const a = npxInvocation(["tsc", "--noEmit", "--pretty", "false"], tmp);
+    const b = npxInvocation(["eslint", "--version"], tmp);
+    const empty = path.join(tmp, "empty");
+    fs.mkdirSync(empty);
+    const c = npxInvocation(["tsc", "--version"], empty);
+    const localOk = a.cmd === process.execPath && a.local === true
+      && a.args[0] === tsc && a.args.includes("--noEmit")
+      && b.cmd === process.execPath && b.local === true && b.args[0] === eslint;
+    const fallbackOk = process.platform === "win32"
+      ? c.local === false && /cmd/i.test(c.cmd) && c.args.join(" ").includes("npx tsc --version")
+      : c.local === false && c.cmd === "npx" && c.args.join(" ") === "tsc --version";
+    return localOk && fallbackOk;
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { }
+  }
+})());
 
 // ── hasVerified / verifyFailureOf：结果实证判定 ──
 const mk = (commands, codeEditV) => ({ commands, codeEditV });
@@ -443,6 +580,86 @@ t("遮蔽+旧字符串形态不再降级放行", (() => {
 t("旧形态纯字符串（升级前记录）：不算跑赢不算失败", (() => {
   const s = mk(["npm test"], 1);
   return hasVerified(s) === false && verifyFailureOf(s) === null;
+})());
+// 2026-12-25 查漏 B4：exit 未知且输出命中失败标记 → 判明确失败，不得走 hasRanVerify 降级放行
+t("exit 未知 + 失败输出标记：不算跑赢也不算跑过，verifyFailureOf 回注 exit=unknown", (() => {
+  const s = mk([{ cmd: "node scripts/test-x.mjs", exit: undefined, editV: 1, failedText: true }], 1);
+  const f = verifyFailureOf(s);
+  return hasVerified(s) === false && hasRanVerify(s) === false && f && f.exit === "unknown" && f.cmd.includes("test-x");
+})());
+t("exit 未知失败标记：旧版本不改写当前结果，且新鲜通过后出现仍推翻跑赢", (() => {
+  const stale = mk([{ cmd: "npm test", exit: undefined, editV: 1, failedText: true }], 2);
+  const afterPass = mk([
+    { cmd: "npm test", exit: 0, editV: 1 },
+    { cmd: "npm test", exit: undefined, editV: 1, failedText: true },
+  ], 1);
+  return verifyFailureOf(stale) === null && hasRanVerify(stale) === false && hasVerified(afterPass) === false;
+})());
+t("rememberCommand：failedText 仅在 true 时落库，并参与 hasRanVerify 拒绝", (() => {
+  const s = { commands: [], exitContractWarned: true };
+  rememberCommand(s, "node scripts/test-x.mjs", undefined, 2, true);
+  rememberCommand(s, "node scripts/test-x.mjs", 0, 2);
+  const st = { commands: s.commands, codeEditV: 2 };
+  return s.commands[0].failedText === true && !("failedText" in s.commands[1])
+    && hasRanVerify(st) === true && hasVerified(st) === true;
+})());
+// 2026-12-25 查漏 A1：background_process 验证记账（exit 未知降级，失败标记拦截，启动版本绑定）
+t("background_process：start/status running 不记账，logs exited 才入池且绑定启动时 editV", (() => {
+  const s = { commands: [], codeEditV: 2, exitContractWarned: true };
+  backgroundVerifyUpdate(s, { action: "start", command: "node scripts/test-x.mjs" }, {
+    output: "id: bgp_1\nstatus: running\ncommand: node scripts/test-x.mjs", metadata: { processID: "bgp_1", status: "running" },
+  });
+  const running = s.commands.length === 0 && s.bgProcesses.get("bgp_1")?.editV === 2;
+  backgroundVerifyUpdate(s, { action: "status", id: "bgp_1" }, {
+    output: "id: bgp_1\nstatus: exited", metadata: { processID: "bgp_1", status: "exited" },
+  });
+  const statusOnly = s.commands.length === 0;
+  backgroundVerifyUpdate(s, { action: "logs", id: "bgp_1" }, {
+    output: "28 passed, 0 failed, 0 skipped / 28 total", metadata: { processID: "bgp_1", status: "exited" },
+  });
+  const logs = s.commands.length === 1 && s.commands[0].cmd === "node scripts/test-x.mjs"
+    && s.commands[0].exit === undefined && s.commands[0].editV === 2 && !s.commands[0].failedText;
+  backgroundVerifyUpdate(s, { action: "logs", id: "bgp_1" }, {
+    output: "28 passed, 0 failed, 0 skipped / 28 total", metadata: { processID: "bgp_1", status: "exited" },
+  });
+  const dedup = s.commands.length === 1;
+  const ranAt2 = hasRanVerify({ commands: s.commands, codeEditV: 2 }) === true;
+  const staleAfterEdit = hasRanVerify({ commands: s.commands, codeEditV: 3 }) === false;
+  return running && statusOnly && logs && dedup && ranAt2 && staleAfterEdit;
+})());
+t("background_process：logs exited 输出命中失败标记 → failedText 拦截并回注 exit=unknown", (() => {
+  const s = { commands: [], codeEditV: 1, exitContractWarned: true };
+  backgroundVerifyUpdate(s, { action: "start", command: "node scripts/run-all-tests.mjs" }, {
+    output: "id: bgp_2\nstatus: running", metadata: { processID: "bgp_2", status: "running" },
+  });
+  backgroundVerifyUpdate(s, { action: "logs", id: "bgp_2" }, {
+    output: "27 passed, 1 failed, 0 skipped / 28 total", metadata: { processID: "bgp_2", status: "exited" },
+  });
+  const st = { commands: s.commands, codeEditV: 1 };
+  const f = verifyFailureOf(st);
+  return s.commands.length === 1 && s.commands[0].failedText === true
+    && hasRanVerify(st) === false && f && f.exit === "unknown";
+})());
+t("background_process：monitor exited 记账，未 exited/非验证命令/无追踪 id 不记账", (() => {
+  const s = { commands: [], codeEditV: 4, exitContractWarned: true };
+  backgroundVerifyUpdate(s, { action: "monitor", command: "node scripts/test-x.mjs" }, {
+    output: "28 passed, 0 failed", metadata: { processID: "bgp_3", status: "running" },
+  });
+  const runningSkip = s.commands.length === 0;
+  backgroundVerifyUpdate(s, { action: "monitor", command: "node scripts/test-x.mjs" }, {
+    output: "28 passed, 0 failed", metadata: { processID: "bgp_3", status: "exited" },
+  });
+  const mon = s.commands.length === 1 && s.commands[0].editV === 4;
+  backgroundVerifyUpdate(s, { action: "logs", id: "bgp_unknown" }, {
+    output: "28 passed, 0 failed", metadata: { processID: "bgp_unknown", status: "exited" },
+  });
+  backgroundVerifyUpdate(s, { action: "logs", id: "bgp_4" }, {
+    output: "id: bgp_4\ncommand: echo hi\nstatus: exited", metadata: { processID: "bgp_4", status: "exited" },
+  });
+  backgroundVerifyUpdate(s, { action: "stop", id: "bgp_1" }, {
+    output: "stopped", metadata: { processID: "bgp_1", status: "exited" },
+  });
+  return runningSkip && mon && s.commands.length === 1;
 })());
 t("无代码编辑（codeEditV=0）：验证不判跑赢", hasVerified(mk([{ cmd: "npm test", exit: 0, editV: 0 }], 0)) === false);
 t("编辑后只改文档不作废验证", (() => {
@@ -621,10 +838,55 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   const sMergeAuto = mk([], 2);
   sMergeAuto.reviewPending = { editVersion: 0, codeEditV: 2, verdictLine: "手动 FAIL", fixSection: "- 旧人工 A", fixSectionFull: "- 旧人工 A" };
   await settleReviewOutcome(sMergeAuto, "## 裁决\n不通过\n\n## 必须修复项\n- 新自动 B", "kmerge", null, 2);
-  const mergedAuto = String(sMergeAuto.reviewPending?.fixSectionFull ?? "");
-  t("自动普通 FAIL 合并既有真实 pending：旧人工必修项不丢失且新项仍阻断",
-    mergedAuto.includes("旧人工 A") && mergedAuto.includes("新自动 B") &&
+  const mergedAutoNext = String(sMergeAuto.reviewPending?.fixSectionFull ?? "");
+  const mergedAutoResidual = String(sMergeAuto.reviewPending?.prevFixFull ?? "");
+  t("自动普通 FAIL 分离注入清单与残余并集：旧人工必修项不入下轮注入但留在残余，新项仍阻断",
+    mergedAutoNext.includes("新自动 B") && !mergedAutoNext.includes("旧人工 A") &&
+    mergedAutoResidual.includes("旧人工 A") && mergedAutoResidual.includes("新自动 B") &&
     hasRealFixPending(sMergeAuto) === true && reviewPendingBlocks(sMergeAuto) === true);
+  // F1：多轮 FAIL 拆分——本轮 fixSectionFull 只放本轮新项（不复活已修项、不嵌套既有未闭环项），
+  // 多轮残余并集单独存 prevFixFull（供上限放行/inconclusive/异常/review-accepted 沉淀）。
+  const sSplit = mk([], 1);
+  sSplit.editVersion = 1; sSplit.reviewPending = null; sSplit.reviewRounds = 0; sSplit.reviewFailCache = null;
+  await settleReviewOutcome(sSplit, "## 裁决\n不通过\n\n## 必须修复项\n- 缺陷A：空指针\n- 缺陷B：越权", "k-split-1", null, 1);
+  const p1 = sSplit.reviewPending;
+  t("FAIL 拆分第1轮：pending.fixSectionFull 含 A/B 并写入负缓存",
+    () => p1?.fixSectionFull?.includes("缺陷A") && p1?.fixSectionFull?.includes("缺陷B") &&
+      sSplit.reviewFailCache?.key === "k-split-1" && sSplit.reviewFailCache?.codeEditV === 1);
+  sSplit.editVersion++; sSplit.codeEditV++;
+  sSplit.reviewRounds = 0; // 手动 FAIL/新失败链重置轮次，保持普通 FAIL 分支（避免第 2 次即撞上限放行）
+  await settleReviewOutcome(sSplit, "## 裁决\n不通过\n\n## 必须修复项\n- 缺陷B：越权（仍未修）", "k-split-2", null, 2);
+  const p2 = sSplit.reviewPending;
+  t("FAIL 拆分第2轮：已修项 A 不复活（fixSectionFull 仅本轮新项、无【既有未闭环项】），残余 prevFixFull 仍含 A/B",
+    () => p2?.fixSectionFull?.includes("缺陷B") && p2?.fixSectionFull?.includes("仍未修") &&
+      !p2?.fixSectionFull?.includes("缺陷A") && !p2?.fixSectionFull?.includes("【既有未闭环项】") &&
+      p2?.prevFixFull?.includes("缺陷A") && p2?.prevFixFull?.includes("缺陷B"));
+  sSplit.reviewFailCache = { key: "k-split-2", codeEditV: 2 };
+  await settleReviewOutcome(sSplit, "## 裁决\n通过\n\n## 必须修复项\n无", "k-split-pass", null, 2);
+  t("PASS 结算清除 FAIL 负缓存", () => sSplit.reviewFailCache === null);
+  t("invalidateReviewWork 清除 FAIL 负缓存", () => {
+    const sI = { reviewFailCache: { key: "x", codeEditV: 1 }, reviewCache: { key: "y" }, reviewInFlight: {} };
+    mod._export.invalidateReviewWork(sI);
+    return sI.reviewFailCache === null && sI.reviewCache === null && sI.reviewInFlight === null;
+  });
+  t("reviewCacheKeyOf：仅由 reviewerFp/editVersion/codeEditV 决定（todo/pending 变化不改键）",
+    () => {
+      const a = reviewCacheKeyOf("fp-1", { editVersion: 3, codeEditV: 2, lastTodos: [{ content: "x", status: "pending" }], reviewPending: null });
+      const b = reviewCacheKeyOf("fp-1", { editVersion: 3, codeEditV: 2, lastTodos: [{ content: "y", status: "completed" }], reviewPending: { fixSectionFull: "- z" } });
+      return a === b && a !== reviewCacheKeyOf("fp-1", { editVersion: 4, codeEditV: 2 }) &&
+        a !== reviewCacheKeyOf("fp-1", { editVersion: 3, codeEditV: 3 }) &&
+        a !== reviewCacheKeyOf("fp-2", { editVersion: 3, codeEditV: 2 });
+    });
+  t("reviewCacheKeyOf：代码素材摘要变化 → 缓存键失效（不跨异构素材复用）", () => {
+    const a = reviewCacheKeyOf("fp-1", { editVersion: 3, codeEditV: 2, materialDigest: "d1" });
+    const b = reviewCacheKeyOf("fp-1", { editVersion: 3, codeEditV: 2, materialDigest: "d2" });
+    const c = reviewCacheKeyOf("fp-1", { editVersion: 3, codeEditV: 2, materialDigest: "" });
+    return a !== b && a !== c && b !== c;
+  });
+  const qgSourceNeg = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  t("交付启动负缓存守卫：同素材同代码 FAIL 不重复烧审",
+    () => qgSourceNeg.includes("reviewFailCache && s.reviewFailCache.key === subjectKey") &&
+      qgSourceNeg.includes("同一代码版本已审查未通过（未检测到新代码编辑），不重复烧审"));
   // 达限放行：回注与残余沉淀使用 fixSectionFull 全文，不用 600 字截断稿；并保留旧 pending
   const sLongMax = mk([], 2);
   sLongMax.reviewRounds = 1;
@@ -655,18 +917,21 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   const { shouldRestartAfterConsume, reapStaleInflight } = mod._export;
   const vFail = "## 裁决\n不通过\n\n## 必须修复项\n- X 缺测试";
   const s1 = mk([], 1); s1.reviewRounds = 0;
-  t("shouldRestartAfterConsume：同 key FAIL 且轮次未达上限 → 重启",
-    shouldRestartAfterConsume(s1, "k1", "k1", { ok: true, v: vFail }) === true);
+  t("shouldRestartAfterConsume：同 key FAIL 且轮次未达上限 + 审查启动后又有新代码编辑 → 重启",
+    shouldRestartAfterConsume(s1, "k1", "k1", { ok: true, v: vFail }, true) === true);
+  t("shouldRestartAfterConsume：同素材未改代码 FAIL 不重烧（缺省/false）",
+    shouldRestartAfterConsume(s1, "k1", "k1", { ok: true, v: vFail }) === false &&
+    shouldRestartAfterConsume(s1, "k1", "k1", { ok: true, v: vFail }, false) === false);
   const s2 = mk([], 1); s2.reviewRounds = 2;
   t("shouldRestartAfterConsume：轮次已达 MAX_REVIEW_ROUNDS → 不重启（显式守卫，杜绝绕上限循环）",
-    shouldRestartAfterConsume(s2, "k1", "k1", { ok: true, v: vFail }) === false);
+    shouldRestartAfterConsume(s2, "k1", "k1", { ok: true, v: vFail }, true) === false);
   t("shouldRestartAfterConsume：key 不匹配 → 不重启",
-    shouldRestartAfterConsume(s1, "k1", "k2", { ok: true, v: vFail }) === false);
+    shouldRestartAfterConsume(s1, "k1", "k2", { ok: true, v: vFail }, true) === false);
   t("shouldRestartAfterConsume：PASS 裁决 → 不重启",
-    shouldRestartAfterConsume(s1, "k1", "k1", { ok: true, v: "## 裁决\n通过\n\n## 必须修复项\n无" }) === false);
+    shouldRestartAfterConsume(s1, "k1", "k1", { ok: true, v: "## 裁决\n通过\n\n## 必须修复项\n无" }, true) === false);
   const sNaN = mk([], 1); sNaN.reviewRounds = NaN;
   t("shouldRestartAfterConsume：reviewRounds 非有限数（NaN）→ 保守不重启",
-    shouldRestartAfterConsume(sNaN, "k1", "k1", { ok: true, v: vFail }) === false);
+    shouldRestartAfterConsume(sNaN, "k1", "k1", { ok: true, v: vFail }, true) === false);
   const sStale = mk([], 1); sStale.reviewGen = 4;
   sStale.reviewInFlight = { key: "kx", gen: 4, promise: Promise.resolve({ ok: true, v: "x" }), startedAt: Date.now() - 1000000 };
   t("reapStaleInflight：超硬死线在途 → 强收指针+世代作废+账本留痕",
@@ -757,11 +1022,25 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   const withAsk = await reviewSubject(tmp, s, f, ["用户要求实现甲和乙"]);
   t("用户原始请求并入审查素材（需求真源段 + 遗漏按必须修复口径）",
     withAsk.includes("用户原始请求") && withAsk.includes("实现甲和乙") && withAsk.includes("必须修复"));
+  t("需求真源审查口径：遗漏须可见证据，截断/盲区不可核实标不可判定不得列必须修复",
+    () => withAsk.includes("有可见证据证实") && withAsk.includes("不得据此列为必须修复项"));
   t("需求真源段先于验收清单（审查者先读需求再对照清单）",
     withAsk.indexOf("用户原始请求") < withAsk.indexOf("验收清单"));
   const noAsk = await reviewSubject(tmp, s, f);
   t("无原话入参（拉取失败 fail-open）→ 无需求真源段，清单锚点不受影响",
     !noAsk.includes("用户原始请求") && noAsk.includes("验收清单"));
+  // F2（2026-12-24）：长会话跨任务原话——尾 8 为当前核查基线，更早条目降为背景参考
+  const manyAsks = ["旧任务X", "旧任务Y", ...Array.from({ length: 8 }, (_, i) => `近期需求${i}`)];
+  const withMany = await reviewSubject(tmp, s, f, manyAsks);
+  const iRecent = withMany.indexOf("近期用户原始请求");
+  const iOld = withMany.indexOf("更早会话背景参考");
+  t("F2：>8 条原话只把尾 8 条列为当前核查基线，更早条目降为背景参考（无关旧任务不得判 FAIL）",
+    () => iRecent >= 0 && iOld > iRecent &&
+      withMany.slice(iRecent, iOld).includes("近期需求0") && withMany.slice(iRecent, iOld).includes("近期需求7") &&
+      !withMany.slice(iRecent, iOld).includes("旧任务X") &&
+      withMany.slice(iOld).includes("旧任务X") && withMany.slice(iOld).includes("旧任务Y") &&
+      withMany.includes("无关旧任务或已结束事项不得据此判 FAIL") &&
+      withMany.includes("不可判定") && iOld < withMany.indexOf("本次任务的验收清单"));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -814,12 +1093,83 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   git(["add", "tail.ts"]);
   const sBlind = { commands: [], edited: new Set([mine, path.join(tmp, "big.ts"), tail]) };
   const subjectBlind = await reviewSubject(tmp, sBlind, "mine.ts\nbig.ts\ntail.ts");
-  t("盲区清单：diff 截断处之后的文件（tail.ts）被显式列出",
-    subjectBlind.includes("盲区清单") && subjectBlind.includes(`- ${tail}（diff 未完整入素材`) && subjectBlind.includes("不可判定"));
+  t("盲区清单（公平打包）：小文件 tail.ts diff 完整入素材、不再列为盲区，且标注 20K 截断",
+    () => subjectBlind.includes("盲区清单") && subjectBlind.includes("export const tail = 7;") &&
+      !subjectBlind.includes(`- ${tail}（diff 未完整入素材`) &&
+      subjectBlind.includes("超 20000 字符已截断") && subjectBlind.length <= 24000 &&
+      subjectBlind.includes("不可判定"));
   t("盲区清单：只有 diff 头但 hunk 被截断的 big.ts 仍必须列出",
     /^- .*big\.ts（diff 未完整入素材/m.test(subjectBlind));
   t("盲区清单：无盲区时不插入该段（单小文件 diff 全可见，输出与旧版一致）", !subject.includes("盲区清单"));
+  t("F5：diff 段头标注累计差异口径（含前序未提交改动提示）",
+    subject.includes("工作区相对 HEAD 的累计差异") && subject.includes("可能包含本任务之前尚未提交的改动"));
+  fs.writeFileSync(path.join(tmp, "new-unseen.ts"), "export const nu = 1;\n");
+  const subjectNu = await reviewSubject(tmp, { commands: [], edited: new Set(["new-unseen.ts"]) }, "new-unseen.ts");
+  t("F5：未见 diff 的新文件按仓库根解析读取（不依赖进程 cwd）", subjectNu.includes("export const nu = 1;"));
   fs.rmSync(outside, { force: true });
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── 代码素材摘要：同 diff 稳定、diff 变化即变（缓存键不跨异构素材复用） ──
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-md5-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const a = path.join(tmp, "a.ts");
+  fs.writeFileSync(a, "export const a = 0;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  fs.writeFileSync(a, "export const a = 1;\n");
+  const out1 = {};
+  const out2 = {};
+  await reviewSubject(tmp, { commands: [], edited: new Set([a]) }, "a.ts", [], out1);
+  await reviewSubject(tmp, { commands: [], edited: new Set([a]) }, "a.ts", [], out2);
+  fs.writeFileSync(a, "export const a = 2;\n");
+  const out3 = {};
+  await reviewSubject(tmp, { commands: [], edited: new Set([a]) }, "a.ts", [], out3);
+  t("reviewSubject 代码素材摘要：同 diff 稳定，diff 变化即变",
+    () => typeof out1.materialDigest === "string" && out1.materialDigest.length > 0 &&
+      out1.materialDigest === out2.materialDigest && out1.materialDigest !== out3.materialDigest);
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── F3 公平 diff 打包（纯函数）+ 大文件不再饿死后续小文件 ──
+{
+  t("packDiffBudget：小输入原样返回 clipped=false", () => {
+    const small = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n+const a = 1;\n";
+    const r = packDiffBudget(small, 20000);
+    return r.clipped === false && r.text === small;
+  });
+  t("packDiffBudget：大+小文件公平打包，两者内容均在素材、总量≤上限、有中段省略标注", () => {
+    const big = "diff --git a/big.ts b/big.ts\n--- a/big.ts\n+++ b/big.ts\n@@ -1 +1 @@\n+" + "B".repeat(40000) + "\n";
+    const small = "diff --git a/small.ts b/small.ts\n--- a/small.ts\n+++ b/small.ts\n@@ -1 +1 @@\n+export const smallMarker = 9;\n";
+    const r = packDiffBudget(big + small, 20000);
+    return r.clipped === true && r.text.length <= 20000 &&
+      r.text.includes("export const smallMarker = 9;") &&
+      r.text.includes("本文件 diff 中段省略") &&
+      r.text.includes("B".repeat(100));
+  });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-fair-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const bigA = path.join(tmp, "a-big.ts");
+  const smallZ = path.join(tmp, "z-small.ts");
+  fs.writeFileSync(bigA, "export const base = 0;\n");
+  fs.writeFileSync(smallZ, "export const z = 0;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  fs.writeFileSync(bigA, `export const A_BIG_HEAD_MARKER = "head";\n` + Array.from({ length: 400 },
+    (_, i) => `export const big${i} = "${"x".repeat(40)}"; // ${"pad".repeat(10)}\n`).join(""));
+  fs.writeFileSync(smallZ, "export const zSmallMarker = 42;\n");
+  git(["add", "."]);
+  const subjectFair = await reviewSubject(tmp, { commands: [], edited: new Set([bigA, smallZ]) }, "a-big.ts\nz-small.ts");
+  t("公平打包：a-big.ts 之后的 z-small.ts 仍完整入素材且不被列为盲区",
+    () => subjectFair.includes("zSmallMarker = 42") &&
+      subjectFair.includes("A_BIG_HEAD_MARKER") &&
+      subjectFair.length <= 24000 &&
+      subjectFair.includes("超 20000 字符已截断") &&
+      !subjectFair.includes(`- ${smallZ}（diff 未完整入素材`) &&
+      subjectFair.includes(`- ${bigA}（diff 未完整入素材`));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -842,6 +1192,99 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
     subject.includes("freshPanelMustBeReviewed") && subject.includes("完整内容——未出现在 diff 中"));
   t("同名 index.ts：已补全文的新文件不再误报为 diff 盲区",
     !subject.includes("index.ts（未入 diff/新文件素材"));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── reviewSubject：未入 diff 新文件 >4000 字符时标题不得标「完整内容」──
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-longnew-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const base = path.join(tmp, "base.ts");
+  fs.writeFileSync(base, "export const base = 1;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  const bigNew = path.join(tmp, "big-new.ts");
+  fs.writeFileSync(bigNew, "export const bigNewMarker = 1;\n" + "// pad line\n".repeat(600));
+  const subject = await reviewSubject(tmp, { commands: [], edited: new Set([bigNew]) }, "big-new.ts");
+  t("新文件 >4000 字符：标题明确标截断且不冒称完整内容",
+    !subject.includes("完整内容——未出现在 diff 中") && subject.includes("字符已截断——未出现在 diff 中"));
+  t("新文件 >4000 字符：盲区清单如实登记 4000 字符截断",
+    subject.includes("新文件全文超 4000 字符已截断"));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── reviewSubject：文本交付物入 diff 与盲区记账 + 验证证据锚点（2026-12-26 查漏补缺）──
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-noncode-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const instr = path.join(tmp, "INSTRUCTIONS.md");
+  const tmpl = path.join(tmp, "kilo.json.tmpl");
+  const lock = path.join(tmp, "package-lock.json");
+  const aTs = path.join(tmp, "a.ts");
+  const hugeMd = path.join(tmp, "huge.md");
+  fs.writeFileSync(instr, "old prompt line\n");
+  fs.writeFileSync(tmpl, "old tmpl value\n");
+  fs.writeFileSync(lock, '{"lock":1}\n');
+  fs.writeFileSync(aTs, "export const a = 0;\n");
+  fs.writeFileSync(hugeMd, "old doc\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  fs.writeFileSync(instr, "old prompt line\nnew prompt rule PROMPT_DIFF_MARKER\n");
+  fs.writeFileSync(tmpl, "old tmpl value\nTMPL_DIFF_MARKER=true\n");
+  fs.writeFileSync(lock, '{"lock":2,"LOCK_NOISE_MARKER":123456}\n');
+  fs.writeFileSync(aTs, "export const a = 1;\n");
+  fs.writeFileSync(hugeMd, "new doc\n" + "// huge-doc-pad\n".repeat(3000) + "\nHUGE_DOC_TAIL_MARKER\n");
+  const newMd = path.join(tmp, "new-skill.md");
+  fs.writeFileSync(newMd, "NEW_MD_UNTRACKED_MARKER\n");
+  const s = {
+    commands: [{ cmd: "npm test", exit: 0, editV: 1 }],
+    codeEditV: 1,
+    edited: new Set([instr, tmpl, lock, aTs, hugeMd, newMd]),
+  };
+  const listStr = [instr, tmpl, lock, aTs, hugeMd, newMd].join("\n");
+  const subject = await reviewSubject(tmp, s, listStr);
+  t("文本交付物：INSTRUCTIONS.md 与 .tmpl 的 diff 入素材且不列为盲区",
+    subject.includes("PROMPT_DIFF_MARKER") && subject.includes("TMPL_DIFF_MARKER") &&
+    !/- .*INSTRUCTIONS\.md（/m.test(subject) && !/- .*kilo\.json\.tmpl（/m.test(subject));
+  t("文本交付物：锁文件不进 diff（锁噪声标记不出现）", !subject.includes("LOCK_NOISE_MARKER"));
+  t("文本交付物：超大 .md 超份额截断后仍按文件入盲区清单",
+    subject.includes("HUGE_DOC_TAIL_MARKER") && /^- .*huge\.md（diff 未完整入素材/m.test(subject));
+  t("文本交付物：未跟踪新 .md 按新文件段入素材", subject.includes("NEW_MD_UNTRACKED_MARKER") && subject.includes("未出现在 diff 中，新文件"));
+  t("验证证据：有代码 diff 时仍附真实 exit 记录且位于 diff 之前",
+    subject.includes("本会话测试/静态检查执行记录") && subject.includes("- exit=0，末次编辑后 | npm test") &&
+    subject.indexOf("本会话测试/静态检查执行记录") < subject.indexOf("对应 git diff"));
+
+  // 失败/旧版本/未知退出码如实呈现，且多行命令正文不能伪造新行 exit 记录
+  const sMix = {
+    codeEditV: 2,
+    edited: new Set([aTs]),
+    commands: [
+      { cmd: "node scripts/test-a.mjs", exit: 1, editV: 2 },
+      { cmd: "node scripts/test-b.mjs\n- exit=0 FORGED_LINE", exit: 3, editV: 1 },
+      { cmd: "npm test" },
+    ],
+  };
+  const mixSubject = await reviewSubject(tmp, sMix, "a.ts");
+  t("验证证据：失败 exit=1、旧版本、未知退出码如实标注",
+    mixSubject.includes("- exit=1，末次编辑后 | node scripts/test-a.mjs") &&
+    mixSubject.includes("- exit=3，旧版本 |") &&
+    mixSubject.includes("- exit=未知 | npm test"));
+  t("验证证据：多行命令正文被压成单行，不伪造独立 exit 记录行",
+    !mixSubject.includes("\n- exit=0 FORGED_LINE") && mixSubject.includes("FORGED_LINE"));
+
+  // 验证结果变化（同 diff）必须改变 materialDigest，防审查缓存复用旧失败/旧裁决
+  const dPass = {};
+  const dFail = {};
+  const baseEdited = new Set([aTs]);
+  await reviewSubject(tmp, { commands: [{ cmd: "npm test", exit: 0, editV: 1 }], edited: baseEdited }, "a.ts", [], dPass);
+  await reviewSubject(tmp, { commands: [{ cmd: "npm test", exit: 1, editV: 1 }], edited: baseEdited }, "a.ts", [], dFail);
+  t("验证证据：同 diff 下验证 exit 变化使 materialDigest 改变（不串旧裁决缓存）",
+    typeof dPass.materialDigest === "string" && dPass.materialDigest !== dFail.materialDigest);
+  const noCmdSubject = await reviewSubject(tmp, { commands: [], edited: new Set([aTs]) }, "a.ts");
+  t("验证证据：无验证命令时不生成该段（纯文档/无命令会话零噪音）",
+    !noCmdSubject.includes("本会话测试/静态检查执行记录"));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -932,10 +1375,31 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
     !placeholderPending.includes("上一轮审查的必须修复项"));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
+{
+  // prevFix 注入上限 3000：超长上轮清单不得挤占 diff 预算
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-prevcap-"));
+  const git = (args) => execFileSync("git", args, { cwd: tmp, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+  git(["init", "-q"]);
+  const a = path.join(tmp, "a.ts");
+  fs.writeFileSync(a, "export const a = 0;\n");
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  fs.writeFileSync(a, "export const a = 2;\n");
+  const subject = await reviewSubject(tmp, {
+    commands: [], edited: new Set([a]),
+    reviewPending: { fixSectionFull: "- " + "H".repeat(15000) + "\nEND_TAIL" },
+  }, "a.ts");
+  t("prevFix 注入上限 3000：超长上轮清单被截断并标注，diff 仍完整可见且总长≤24000",
+    () => subject.includes("export const a = 2;") &&
+      subject.length <= 24000 &&
+      !subject.includes("H".repeat(15000)) &&
+      subject.includes("上轮必须修复项超 3000 字符已截断"));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
 
 // ── isComplexDelivery：层 3 触发口径 ──
-// 高风险命中与文件数无关；普通改动须 ≥3 个代码文件
-// （口径沿革：≥3 全文件 →≥5 全文件 →回调 ≥3 全文件 →2026-10-07 改 codeEdits 计数）
+// 高风险命中与文件数无关；普通改动须 ≥8 个代码文件
+// （口径沿革：≥3 全文件 →≥5 全文件 →回调 ≥3 全文件 →2026-10-07 改 codeEdits 计数 →2026-12-25 ≥8 codeEdits）
 t("isComplexDelivery：高风险文件命中（1 个编辑也触发）", (() => {
   const s = { highRisk: new Set(["src/auth/x.ts"]), edited: new Set(["src/auth/x.ts"]) };
   return isComplexDelivery(s, ["src/auth/x.ts"]) === true;
@@ -944,15 +1408,19 @@ t("isComplexDelivery：2 个代码文件不触发（阈值以下）", (() => {
   const edited = new Set(["a.ts", "b.ts"]);
   return isComplexDelivery({ highRisk: new Set(), edited }, ["a.ts", "b.ts"]) === false;
 })());
-t("isComplexDelivery：3 个代码文件触发", (() => {
-  const files = ["a.ts", "b.ts", "c.ts"];
+t("isComplexDelivery：7 个代码文件不触发（<8 阈值以下）", () => {
+  const files = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"];
+  return isComplexDelivery({ highRisk: new Set(), edited: new Set(files) }, files) === false;
+});
+t("isComplexDelivery：8 个代码文件触发（≥8 阈值）", () => {
+  const files = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts"];
   return isComplexDelivery({ highRisk: new Set(), edited: new Set(files) }, files) === true;
-})());
+});
 t("isComplexDelivery：1 代码 + 2 文档不触发（2026-10-07 codeEdits 口径，文档不计数）", (() => {
   const edited = new Set(["a.ts", "docs/a.md", "docs/b.md"]);
   return isComplexDelivery({ highRisk: new Set(), edited }, ["a.ts"]) === false;
 })());
-t("isComplexDelivery：2 代码 + 5 文档不触发（代码未满 3，编辑再多文档也不触发）", (() => {
+t("isComplexDelivery：2 代码 + 5 文档不触发（代码未满 8，编辑再多文档也不触发）", (() => {
   const edited = new Set(["a.ts", "b.ts", "d1.md", "d2.md", "d3.md", "d4.md", "d5.md"]);
   return isComplexDelivery({ highRisk: new Set(), edited }, ["a.ts", "b.ts"]) === false;
 })());
@@ -991,7 +1459,7 @@ t("diagCovers：文档编辑不数（editVersion 变但 codeEditV 不变）→ �
   const fpA = await drT.reviewerFingerprint(fpCfg({ positive: "m-a", negative: "m-b", aggregator: "m-c" }));
   t("指纹含版本与模型路由（含 fallback 空位）", /^v=\S+\|p=m-a\|pf=\|n=m-b\|nf=\|a=m-c\|af=$/.test(fpA));
   t("提示词协议修订已递增审查器版本（旧协议缓存失效）",
-    fpA.startsWith("v=dr-2026-12-22.6|"));
+    fpA.startsWith("v=dr-2026-12-24.1|"));
   t("换任一模型 → 指纹变（缓存即失效）",
     fpA !== (await drT.reviewerFingerprint(fpCfg({ positive: "m-x", negative: "m-b", aggregator: "m-c" }))));
   t("换 fallback → 指纹变（兜底路由同样参与缓存键）",
@@ -1104,6 +1572,18 @@ t("residualFixupLine：超长残余正文含截断标注 ≤600 码点并显式�
   const body = line.slice(line.lastIndexOf(marker) + marker.length);
   return Array.from(body).length <= 600 && line.includes("已截断") && line.includes("原文共 2000 字符");
 })());
+t("F3.1：残余指纹取截断前完整原文（超600尾部变化换 key，不撞幂等跳过）", (() => {
+  const key = (l) => l.match(/review_residual_\d{4}-\d{2}-\d{2}_([0-9a-f]{8})/)?.[1];
+  const a = residualFixupLine("A".repeat(650) + "尾部甲", "salt");
+  const b = residualFixupLine("A".repeat(650) + "尾部乙", "salt");
+  const c = residualFixupLine("A".repeat(650) + "尾部甲", "salt");
+  return key(a) && key(a) !== key(b) && key(a) === key(c);
+})());
+t("F3.1：剥离自有段头行（【既有未闭环项】/【本次复审清单】不进正文与指纹）", (() => {
+  const wrapped = residualFixupLine("【既有未闭环项】\n- 修复 A\n\n【本次复审清单】\n- 修复 B", "salt");
+  const plain = residualFixupLine("- 修复 A\n- 修复 B", "salt");
+  return wrapped === plain && !wrapped.includes("【既有未闭环项】") && !wrapped.includes("【本次复审清单】");
+})());
 t("insertUnderHeading：Open Questions 段末追加（不进下一段）", (() => {
   const md = "# Project Memory\n\n## Facts\n\n## Open Questions\n\n## Constraints\n";
   const next = insertUnderHeading(md, "## Open Questions", "- review_residual_x :: 待跟进");
@@ -1202,6 +1682,16 @@ t("degradationSummary：溢出裁剪保留最新（splice 批量）", (() => {
   const out = degradationSummary({ degradations: many });
   return out !== null && out.includes("k59: d") && out.includes("k0: d");
 })());
+t("consumeDegradationSummary：首次返回汇总并清空账本，二次返回 null，新增只报新增", () => {
+  const s = { degradations: ["a: x", "b: y"] };
+  const first = consumeDegradationSummary(s);
+  const second = consumeDegradationSummary(s);
+  s.degradations.push("c: z");
+  const third = consumeDegradationSummary(s);
+  return first !== null && first.includes("a: x") && first.includes("b: y") &&
+    Array.isArray(s.degradations) && s.degradations.length === 0 && second === null &&
+    third !== null && third.includes("c: z") && !third.includes("a: x");
+});
 
 // ── ⑥ staleDeployOf：部署≠生效检测（纯函数）──
 t("staleDeployOf：磁盘指纹与加载期一致 → 不过期", staleDeployOf("abc123", "abc123") === false);
@@ -1307,6 +1797,24 @@ t("mergeFixEntries：仅在判空用 trim，首尾空白原文保留且不误判
   const onlyOld = mergeFixEntries("  B  ", "   ");
   return merged.startsWith("【既有未闭环项】\nA\n") && merged.endsWith(" A ") &&
     equal === "A" && onlyOld === "  B  ";
+})());
+t("F3.2：多轮嵌套扁平化（至多一旧段一本次段），重复报同项幂等去重", (() => {
+  const r1 = mergeFixEntries("项A", "项B");
+  const r2 = mergeFixEntries(r1, "项C");
+  const r3 = mergeFixEntries(r2, "项B");
+  return (r2.split("【既有未闭环项】").length - 1) === 1 &&
+    (r2.split("【本次复审清单】").length - 1) === 1 &&
+    r2.startsWith("【既有未闭环项】\n项A\n\n【本次复审清单】\n项B\n项C") &&
+    r3 === r2;
+})());
+t("F3.2：非自有包装正文恰含同名标签行不误拆（整段逐字保留）", (() => {
+  const oldBody = "【既有未闭环项】\n说明\n【本次复审清单】\n细节"; // 单换行，非自有包装
+  const r = mergeFixEntries(oldBody, "新项");
+  return r.startsWith(`【既有未闭环项】\n${oldBody}\n\n【本次复审清单】\n新项`);
+})());
+t("F3.2：自有包装旧段 + 普通新项跨侧去重并保持新旧桶", (() => {
+  const r = mergeFixEntries(mergeFixEntries("旧1", "旧2"), "旧1");
+  return r === "【既有未闭环项】\n旧1\n\n【本次复审清单】\n旧2";
 })());
 t("isPlaceholderFix：编号/多行/复合否定占位识别，具体条目不被误判", (() => {
   return isPlaceholderFix("1. 无需修复") &&
@@ -2049,6 +2557,22 @@ t("reviewFailPrefix：负数/NaN 非法值走判空分支", reviewFailPrefix({ r
     t("合并：quality-gate 钩子重复调用只注入一次（标记幂等）", tagCount === 1);
     t("合并：compaction-anchor 重复调用只注入一次（标记幂等）", anchorCount === 1);
   }
+  // 场景 5（F1）：合成 user part 过滤——后台/压缩续跑/唤醒噪声不进原话锚点与文件计数
+  {
+    const msgs = [
+      { info: { role: "user" }, parts: [{ type: "text", text: "真实需求：修 A" }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "<task id=\"t1\">子代理完成 noise.ts</task>", metadata: { background: true } }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.", metadata: { compaction_continue: true } }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "[scheduled wakeup] 检查 scheduled.ts", metadata: { background: true, wakeup: true, wakeupID: "w" } }] },
+    ];
+    const caHooks2 = await caFactory({ ...stubCtx, client: { session: { messages: async () => ({ data: msgs }) } } });
+    const out = { context: [] };
+    await runHook(caHooks2, out, "t-filter");
+    const joined = out.context.join("\n");
+    t("F1：compaction-anchor 过滤合成 user part（原话/文件均不被噪声挤出）",
+      () => joined.includes("真实需求：修 A") && joined.includes("用户原话 1 条") &&
+        !joined.includes("scheduled") && !joined.includes("noise.ts"));
+  }
   // 场景 4：全完成 todo → quality-gate 零注入（compaction-anchor 独占正常）
   {
     const out = { context: [] };
@@ -2717,6 +3241,21 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
     const long = extractUserAsks([{ info: { role: "user" }, parts: [{ type: "text", text: "长".repeat(300) }] }]);
     return long[0].length === 241 && long[0].endsWith("…");
   })());
+  t("F1：合成 user part 结构化过滤（background/compaction_continue/wakeup + 窄前缀），真用户 synthetic 保留", (() => {
+    const list = [
+      { info: { role: "user" }, parts: [{ type: "text", text: "<task id=\"t1\">子代理完成</task>", metadata: { background: true } }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.", metadata: { compaction_continue: true } }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "[scheduled wakeup] 看部署", metadata: { background: true, wakeup: true, wakeupID: "w1" } }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "<task id=\"t2\">无 metadata 契约兜底</task>" }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "[scheduled wakeup] 无 metadata 兜底" }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed." }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "继续改 A", synthetic: true }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "真实请求", metadata: {} }] },
+      { info: { role: "user" }, parts: [{ type: "text", text: "混合消息真部分", metadata: {} }, { type: "text", text: "<task id=\"t3\">子代理</task>", metadata: { background: true } }] },
+    ];
+    const r = extractUserAsks(list);
+    return r.length === 3 && r[0] === "继续改 A" && r[1] === "真实请求" && r[2] === "混合消息真部分";
+  })());
   t("verdict v3：无清单+有工作痕迹 → no-checklist；烧过 noListNudged → all-settled", (() => {
     const a = exitGateVerdict(mkS({}), { ...base, undone: null, children: [], noList: true });
     const b = exitGateVerdict(mkS({ noListNudged: true }), { ...base, undone: null, children: [], noList: true });
@@ -3069,6 +3608,90 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
   t("出口门禁：ctx 无 client → event 静默降级不抛错（never-throw 契约）", threw === false);
 }
 
+// ── 出口门禁续跑模型钉扎（2026-12-25；2026-12-26 改以 session 行为准 + 过滤辅助消息）──
+// 独立块自带 injected/msgs，不改动上方出口块硬编码的注入计数序号。
+{
+  const msgsP = new Map();
+  const rowsP = new Map();
+  const injectedP = [];
+  const fakeClientP = {
+    session: {
+      messages: async ({ path: p }) => ({ data: msgsP.get(p.id) ?? [] }),
+      get: async ({ path: p }) => rowsP.get(p.id) ?? { data: { parentID: null } },
+      promptAsync: async (arg) => { injectedP.push(arg); },
+    },
+  };
+  const qgPinFactory = mod.QualityGate ?? mod.default;
+  const hooksP = await qgPinFactory({ directory: ROOT, client: fakeClientP });
+  const mkMsgsP = (info) => [
+    { info: { role: "user" }, parts: [{ type: "text", text: "继续完成当前模块接线" }] },
+    { info: { role: "assistant", ...info }, parts: [{ type: "text", text: "先完成一部分" }] },
+  ];
+  const runIdleP = async (sid, info, extraMsgs) => {
+    const s = mod._export.bucketOf({ sessionID: sid });
+    s.lastTodos = [{ content: "完成剩余模块接线", status: "in_progress" }];
+    s.edited.add("src/pin-check.ts");
+    msgsP.set(sid, [...mkMsgsP(info), ...(extraMsgs ?? [])]);
+    await hooksP.event({ event: { type: "session.idle", properties: { sessionID: sid } } });
+  };
+
+  await runIdleP("t-exit-pin-full", { providerID: "openllamas", modelID: "kimi-k3.2-flash", variant: "max", agent: "code" });
+  t("出口门禁钉扎：完整模型信息时 body 钉住 model/variant/agent", () =>
+    injectedP.length === 1
+      && injectedP[0].path.id === "t-exit-pin-full"
+      && JSON.stringify(injectedP[0].body.model) === JSON.stringify({ providerID: "openllamas", modelID: "kimi-k3.2-flash" })
+      && injectedP[0].body.variant === "max"
+      && injectedP[0].body.agent === "code");
+
+  await runIdleP("t-exit-pin-none", {});
+  t("出口门禁钉扎：lastAssistant 与 session 行均无模型信息时不强塞空 model/variant/agent", () =>
+    injectedP.length === 2
+      && injectedP[1].body.model === undefined
+      && injectedP[1].body.variant === undefined
+      && injectedP[1].body.agent === undefined);
+
+  await runIdleP("t-exit-pin-partial", { providerID: "openllamas", modelID: "kimi-k3.2-flash" });
+  t("出口门禁钉扎：仅有 model 无 variant/agent 时钉 model 且 variant 显式 default（防 agent 默认档覆盖），agent 省略", () =>
+    injectedP.length === 3
+      && JSON.stringify(injectedP[2].body.model) === JSON.stringify({ providerID: "openllamas", modelID: "kimi-k3.2-flash" })
+      && injectedP[2].body.variant === "default"
+      && injectedP[2].body.agent === undefined);
+
+  // session 行优先于末条 assistant（切换模型/模式后旧消息不再代表当前选择）
+  rowsP.set("t-exit-pin-row", { data: { parentID: null, agent: "plan", model: { id: "minimax-m3.1-flash", providerID: "openllamas", variant: "low" } } });
+  await runIdleP("t-exit-pin-row", { providerID: "openllamas", modelID: "kimi-k3.2-flash", variant: "max", agent: "code" });
+  t("出口门禁钉扎：session 行的 agent/model/variant 覆盖旧 assistant 消息", () =>
+    injectedP.length === 4
+      && injectedP[3].body.agent === "plan"
+      && JSON.stringify(injectedP[3].body.model) === JSON.stringify({ providerID: "openllamas", modelID: "minimax-m3.1-flash" })
+      && injectedP[3].body.variant === "low");
+
+  // 压缩 worker 的 assistant 消息（agent=compaction）不得充当末条回复：跳过它后按真实回复判定
+  rowsP.delete("t-exit-pin-aux");
+  await runIdleP("t-exit-pin-aux", { providerID: "openllamas", modelID: "deepseek-v4.1-flash-1214", variant: "high", agent: "code" }, [
+    { info: { role: "assistant", agent: "compaction", providerID: "openllamas", modelID: "deepseek-v4.1-flash-1214", variant: "max" }, parts: [{ type: "text", text: "摘要" }] },
+  ]);
+  t("出口门禁钉扎：compaction 辅助 assistant 被跳过（按真实回复钉 high 而非 max）", () =>
+    injectedP.length === 5
+      && injectedP[4].body.variant === "high"
+      && injectedP[4].body.parts[0].text.includes("回合出口门禁"));
+
+  t("isAuxAssistantInfo：compaction/summary/title/summary:true 识别，真实回复不误判",
+    () => mod._export.isAuxAssistantInfo({ agent: "compaction" }) === true
+      && mod._export.isAuxAssistantInfo({ agent: "summary" }) === true
+      && mod._export.isAuxAssistantInfo({ mode: "title" }) === true
+      && mod._export.isAuxAssistantInfo({ summary: true }) === true
+      && mod._export.isAuxAssistantInfo({ agent: "code" }) === false
+      && mod._export.isAuxAssistantInfo(null) === false);
+  t("promptPinOf：session 行（model:{id,providerID,variant}）与消息平铺字段同口径归一",
+    () => {
+      const a = mod._export.promptPinOf({ agent: "plan", model: { id: "minimax-m3.1-flash", providerID: "openllamas", variant: "default" } });
+      const b = mod._export.promptPinOf({ providerID: "openllamas", modelID: "kimi-k3.2-flash", agent: "code" });
+      return a.agent === "plan" && a.model.modelID === "minimax-m3.1-flash" && a.variant === "default"
+        && b.agent === "code" && b.variant === "default";
+    });
+}
+
 // ── 体检 2026-10-07 闭环：次级有界化 + Start-Sleep 行为纪律记账 ──
 {
   console.log("== 有界化（fileChecks/highRisk 上限驱逐）==");
@@ -3103,6 +3726,731 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
   rememberCommand(sSlp, 'echo "Start-Sleep -Seconds 5"', 0, 3);
   t("幂等：重复与文本形态不再追加账本", sSlp.degradations.length === cnt);
   t("命令本体仍入证据池", sSlp.commands.length === 3);
+}
+
+// ── 一键禁用开关：KILO_QG_DISABLE（仅精确值 "1" 生效；动态读取可逆恢复） ──
+{
+  console.log("== 一键禁用开关 KILO_QG_DISABLE ==");
+  const qgFactoryD = mod.QualityGate ?? mod.default;
+  const hooksD = await qgFactoryD({ directory: ROOT });
+  const hookKeys = ["tool.execute.before", "tool.execute.after", "event", "experimental.session.compacting"];
+  const prevVal = process.env.KILO_QG_DISABLE;
+  const todoDone = (sessionID) => ({
+    tool: "todowrite", sessionID, args: { todos: [{ content: "完成", status: "completed" }] },
+  });
+  const editInput = (sessionID, filePath) => ({ tool: "edit", sessionID, args: { filePath } });
+  const beforeErrOf = async (sessionID) => {
+    try { await hooksD["tool.execute.before"](todoDone(sessionID), {}); return ""; }
+    catch (e) { return String(e?.message ?? e); }
+  };
+  try {
+    delete process.env.KILO_QG_DISABLE;
+    t("禁用前基线：工厂返回 4 个顶层钩子键且均为函数",
+      () => hookKeys.every((k) => typeof hooksD[k] === "function") &&
+        Object.keys(hooksD).length === hookKeys.length &&
+        Object.keys(hooksD).every((k) => hookKeys.includes(k)));
+
+    // 基线：编辑代码文件后 todowrite 全部 completed 被层 2 硬门禁拦截
+    const sidBase = "t-disable-baseline";
+    await hooksD["tool.execute.after"](editInput(sidBase, "src/util/disable-probe.ts"), { output: "" });
+    const baseErr = await beforeErrOf(sidBase);
+    t("基线（未设 env）：编辑代码后 todowrite 全部完成被层 2 拦截",
+      () => baseErr.includes("[quality-gate]") && baseErr.includes("层 2") &&
+        mod._export.bucketOf({ sessionID: sidBase }).edited.size > 0);
+
+    // KILO_QG_DISABLE=1：工厂返回的钩子形状与键集合完全不变
+    process.env.KILO_QG_DISABLE = "1";
+    const hooksDisabledFactory = await qgFactoryD({ directory: ROOT });
+    t("KILO_QG_DISABLE=1：工厂仍返回相同 4 个顶层钩子键且均为函数",
+      () => JSON.stringify(Object.keys(hooksDisabledFactory).sort()) === JSON.stringify(Object.keys(hooksD).sort()) &&
+        hookKeys.every((k) => typeof hooksDisabledFactory[k] === "function"));
+
+    // 同一批输入调 4 个钩子：全部正常 resolve、不抛错、不改 output、不写状态
+    const sidDis = "t-disable-1";
+    const afterOut = { output: "" };
+    const compactOut = { context: [] };
+    let threwAll = "";
+    // 禁用态可观测：stderr 告警（静默放行须与「正常通过」可区分）且每进程只告警一次
+    const disabledWarns = [];
+    const warnOrig = console.warn;
+    console.warn = (...a) => { disabledWarns.push(a.map(String).join(" ")); };
+    try {
+      await hooksD["tool.execute.before"](todoDone(sidDis), {});
+      await hooksD["tool.execute.after"](editInput(sidDis, "src/util/disable-probe2.ts"), afterOut);
+      await hooksD.event({ event: { type: "session.status", properties: { sessionID: sidDis, status: { type: "busy" } } } });
+      await hooksD.event({ event: { type: "session.idle", properties: { sessionID: sidDis } } });
+      await hooksD["experimental.session.compacting"]({ sessionID: sidDis }, compactOut);
+    } catch (e) { threwAll = String(e?.message ?? e); }
+    finally { console.warn = warnOrig; }
+    t("KILO_QG_DISABLE=1：4 个钩子全部正常 resolve 不抛错", () => threwAll === "");
+    t("KILO_QG_DISABLE=1：禁用态 stderr 告警且每进程仅一次",
+      () => disabledWarns.filter((w) => w.includes("KILO_QG_DISABLE")).length === 1);
+    t("KILO_QG_DISABLE=1：after/compacting 不修改 output",
+      () => afterOut.output === "" && JSON.stringify(compactOut) === JSON.stringify({ context: [] }));
+
+    // after 传伪造代码编辑：禁用下不注入/不记命令，但轻量记录编辑版本（防恢复后漏审禁用期改动）
+    const sDis = mod._export.bucketOf({ sessionID: sidDis });
+    t("KILO_QG_DISABLE=1：after 仅轻量记录 codeEdits/edited，不记命令",
+      () => sDis.edited.size === 1 && sDis.codeEditV === 1 && sDis.commands.length === 0);
+    t("KILO_QG_DISABLE=1：event 未写入会话状态（lastStatus 保持空）",
+      () => sDis.lastStatus === "" && sDis.exitNudges === 0);
+
+    // 审查修复：禁用期编辑高风险文件也必须登记 highRisk——否则只改 1~2 个高风险文件时
+    // 恢复后 codeEdits<8 不满足复杂交付，层 3 自动审查会被跳过（与正常分支漏同口径）
+    const sidDisHigh = "t-disable-highrisk";
+    await hooksD["tool.execute.after"](editInput(sidDisHigh, "src/auth/login.ts"), { output: "" });
+    const sDisHigh = mod._export.bucketOf({ sessionID: sidDisHigh });
+    t("KILO_QG_DISABLE=1：高风险文件编辑仍登记 highRisk（恢复后层 3 不漏审）",
+      () => sDisHigh.highRisk.size === 1 && sDisHigh.codeEditV === 1 && sDisHigh.edited.size === 1);
+
+    // compacting 禁用旁路：桶内已有未完成清单也不注入锚点
+    const sidCompact = "t-disable-compact";
+    mod._export.bucketOf({ sessionID: sidCompact }).lastTodos = [{ content: "未完成项", status: "in_progress" }];
+    const compactOut2 = { context: [] };
+    await hooksD["experimental.session.compacting"]({ sessionID: sidCompact }, compactOut2);
+    t("KILO_QG_DISABLE=1：compacting 未注入验收清单锚点", () => compactOut2.context.length === 0);
+
+    // 竞态守卫：event 进入时未禁用，messages await 窗内被设 KILO_QG_DISABLE=1 → 不得再调 promptAsync
+    {
+      delete process.env.KILO_QG_DISABLE;
+      let racePrompts = 0;
+      const raceClient = { session: {
+        messages: async () => {
+          process.env.KILO_QG_DISABLE = "1";
+          return { data: [{ info: { role: "assistant" }, parts: [{ type: "text", text: "中途" }] }] };
+        },
+        get: async () => ({ data: { parentID: null, agent: "code", model: { id: "m", providerID: "openllamas", variant: "high" } } }),
+        promptAsync: async () => { racePrompts++; },
+      } };
+      const hooksRace = await qgFactoryD({ directory: ROOT, client: raceClient });
+      const sidRace = "t-disable-race";
+      const sRace = mod._export.bucketOf({ sessionID: sidRace });
+      sRace.lastTodos = [{ content: "未完成项", status: "in_progress" }];
+      sRace.edited.add("src/race.ts");
+      await hooksRace.event({ event: { type: "session.idle", properties: { sessionID: sidRace } } });
+      t("KILO_QG_DISABLE=1：event 在 await 窗内被禁用 → promptAsync 不被调用、不记注入", () =>
+        racePrompts === 0 && sRace.exitNudges === 0 && process.env.KILO_QG_DISABLE === "1");
+    }
+
+    // 去 env 后紧接调 todowrite：禁用期间编辑仍已记 codeEditV → 必须被层 2 拦住（防假干净旁路）
+    delete process.env.KILO_QG_DISABLE;
+    const warnsBefore = disabledWarns.length;
+    console.warn = (...a) => { disabledWarns.push(a.map(String).join(" ")); };
+    let bypassErr = "";
+    try { bypassErr = await beforeErrOf(sidDis); }
+    finally { console.warn = warnOrig; }
+    t("去 env 后不再出现禁用告警",
+      () => disabledWarns.slice(warnsBefore).every((w) => !w.includes("KILO_QG_DISABLE")));
+    t("禁用期间 edit 已被轻量记账：去 env 后同会话 todowrite 被层 2 拦截",
+      () => bypassErr.includes("[quality-gate]") && bypassErr.includes("层 2") &&
+        mod._export.bucketOf({ sessionID: sidDis }).edited.size === 1 &&
+        mod._export.bucketOf({ sessionID: sidDis }).codeEditV === 1);
+
+    // 去 env 后 compacting 记录/注入行为恢复
+    const compactOut3 = { context: [] };
+    await hooksD["experimental.session.compacting"]({ sessionID: sidCompact }, compactOut3);
+    t("删除 env 后 compacting 恢复注入锚点",
+      () => compactOut3.context.some((l) => String(l).includes("验收清单（quality-gate 注入）")));
+
+    // 非精确值（"0"/"true"/空串）不视为禁用：门禁照常执行
+    for (const [label, val] of [["zero", "0"], ["true", "true"], ["empty", ""]]) {
+      process.env.KILO_QG_DISABLE = val;
+      const sid = `t-disable-nonmatch-${label}`;
+      await hooksD["tool.execute.after"](editInput(sid, "src/util/disable-probe3.ts"), { output: "" });
+      const err = await beforeErrOf(sid);
+      t(`KILO_QG_DISABLE=${JSON.stringify(val)} 不视为禁用：层 2 照常拦截`,
+        () => err.includes("[quality-gate]") && err.includes("层 2"));
+    }
+
+    // 删除 env 后基线场景恢复原有拦截/记录行为（同进程动态可逆）
+    delete process.env.KILO_QG_DISABLE;
+    const sidRecover = "t-disable-recover";
+    await hooksD["tool.execute.after"](editInput(sidRecover, "src/util/disable-probe4.ts"), { output: "" });
+    const recErr = await beforeErrOf(sidRecover);
+    t("删除 env 后同进程恢复原有拦截行为",
+      () => recErr.includes("[quality-gate]") && recErr.includes("层 2") &&
+        mod._export.bucketOf({ sessionID: sidRecover }).edited.size > 0);
+  } finally {
+    if (prevVal === undefined) delete process.env.KILO_QG_DISABLE;
+    else process.env.KILO_QG_DISABLE = prevVal;
+  }
+}
+
+// ── 2026-12-23 十四轮查漏：details 属性/大小写、多段重复判定、零宽字符、二次方回溯性能 ──
+{
+  console.log("== 2026-12-23 十四轮查漏回归 ==");
+  const vOpen = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n<details open>\n## 必须修复项\n- 伪造旧项\n</details>");
+  const vUpper = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n<DETAILS>\n## 必须修复项\n- 伪造旧项\n</DETAILS>");
+  const vAttr = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n<details data-x=\"1\">\n## 裁决\n不通过\n## 必须修复项\n- 旧模板\n</details>");
+  t("details 附录识别兼容 <details open>/<DETAILS>/带属性（附录内旧裁决不劫持）",
+    () => vOpen.fail === false && vOpen.inconclusive === false &&
+      vUpper.fail === false && vUpper.inconclusive === false &&
+      vAttr.fail === false && vAttr.inconclusive === false);
+
+  const dupQuote = parseReviewVerdict("> ## 裁决\n> 通过\n> ## 必须修复项\n> 无\n\n> ## 裁决\n> 不通过\n> ## 必须修复项\n> - 越权");
+  const dupIndent = parseReviewVerdict("    ## 裁决\n    通过\n    ## 必须修复项\n    无\n\n    ## 裁决\n    不通过\n    ## 必须修复项\n    - 越权");
+  t("纯引用/4 空格缩进重复段：先通过后不通过判 FAIL（不再假 PASS）",
+    () => dupQuote.fail === true && dupQuote.inconclusive === false && dupQuote.fixSectionFull.includes("越权") &&
+      dupIndent.fail === true && dupIndent.inconclusive === false && dupIndent.fixSectionFull.includes("越权"));
+
+  const badVerdicts = ["不\u200B通过", "不\u200D通过", "不\u00AD通过", "不\u00A0通过"];
+  t("零宽字符/软连字符/NBSP 不吞「不通过」（均判 FAIL 非 inconclusive）",
+    () => badVerdicts.every((w) => {
+      const v = parseReviewVerdict(`## 裁决\n${w}\n## 必须修复项\n无`);
+      return v.fail === true && v.inconclusive === false;
+    }));
+
+  const timeIt = (fn) => { const s = Date.now(); fn(); return Date.now() - s; };
+  const long = " ".repeat(50_000);
+  const msPlaceholder = timeIt(() => isPlaceholderFix(".".repeat(50_000) + "x"));
+  const msVerdict = timeIt(() => parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n${"经审查后" + long + "，x"}\n`));
+  const msAsks = timeIt(() => asksUser(`正文\n${"-".repeat(50_000)}x\n请确认是否继续`));
+  t("占位/裁决/asksUser 超长单行线性上界（50k 各 <1000ms，防二次方回溯）",
+    () => msPlaceholder < 1000 && msVerdict < 1000 && msAsks < 1000);
+}
+
+// ── 2026-12-23 十八轮：裁决标点/措辞误判、验证命令假绿与空跑、遮蔽漏拦/误拦 ──
+{
+  console.log("== 2026-12-23 十八轮查漏回归 ==");
+  const passLines = [
+    "通过：两路审查均未发现阻断问题", "通过——正向与红队均无阻断项", "通过！",
+    "无。上轮 2 项均已修复并补了回归测试。", "- 无（上轮 3 项已全部修复并验证）",
+    "无，建议后续优化", "无。建议后续优化",
+  ];
+  t("parseReviewVerdict：明确通过带冒号/破折号/叹号与「无」类措辞判 PASS 非 inconclusive",
+    () => passLines.every((line) => {
+      const v = parseReviewVerdict(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === false && v.inconclusive === false && v.undecided === false;
+    }));
+  t("parseReviewVerdict：「暂不建议通过」「退回修改」判 FAIL 非 inconclusive",
+    () => ["暂不建议通过", "退回修改"].every((line) => {
+      const v = parseReviewVerdict(`## 双向审查裁决\n## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === true && v.inconclusive === false;
+    }));
+
+  const goodVerify = [
+    "pnpm vitest run", "pytest", "node_modules/.bin/tsc --noEmit",
+    "npx playwright test", "deno test", "node scripts/test-quality-gate.mjs",
+  ];
+  t("isVerifyCmd：识别 pnpm vitest / 裸 pytest / node_modules/.bin / npx playwright / deno test",
+    () => goodVerify.every((c) => isVerifyCmd(c) === true));
+  const noopVerify = [
+    "pytest --collect-only -q", "mvn -Dmaven.test.skip=true package",
+    "cargo test --no-run", "jest --listTests",
+    "git commit -m 'x\n\nnpm test'", "cat <<EOF\nnpm test\nEOF",
+  ];
+  t("isVerifyCmd：空跑标志/无实际执行标志/引号与 heredoc 文本不算验证命令（防假绿）",
+    () => noopVerify.every((c) => isVerifyCmd(c) === false));
+  t("VERIFY_NOOP_RE 与 isVerifyCmd 均经 _export 暴露",
+    () => VERIFY_NOOP_RE instanceof RegExp && typeof isVerifyCmd === "function");
+
+  t("exitMasked：|| 后接 brace/printf/Write-Host 与 try-catch 判遮蔽（漏拦修复）",
+    () => ["npm test || { echo ok; }", "npm test || printf 'ok\\n'", "npm test || Write-Host \"tests failed\"",
+      "try { npm test } catch { Write-Host \"ignored\" }"].every((c) => exitMasked(c) === true));
+  t("exitMasked：PowerShell 管道 + exit $LASTEXITCODE 保码写法不误判遮蔽",
+    () => ["npm test 2>&1 | Out-Host; exit $LASTEXITCODE",
+      "npm test 2>&1 | Tee-Object -FilePath t.log; exit $LASTEXITCODE"].every((c) => exitMasked(c) === false));
+}
+
+// ── 2026-12-23 十九轮：锚点前置/动态预算、碎片回退、空跑与裁决措辞、引号 diff、版本快照、降级账本 ──
+{
+  console.log("== 2026-12-23 十九轮查漏回归 ==");
+
+  // reviewSubject：超大 diff 下四锚点先入素材 + 锚点超大盲区
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-rsj-anchor19-"));
+  try {
+    const git = (args) => execFileSync("git", args, {
+      cwd: tmp,
+      env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+      stdio: ["ignore", "pipe", "pipe"],
+    }).toString();
+    git(["init", "-q"]);
+    const bigFile = path.join(tmp, "big.ts");
+    fs.writeFileSync(bigFile, "export const base = 0;\n");
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "base"]);
+    const bigBody = "export const BIG_HEAD_ANCHOR = 1;\n" +
+      Array.from({ length: 1600 }, (_, i) => `export const big${i} = "${"x".repeat(28)}";`).join("\n") +
+      "\nexport const BIG_TAIL_ANCHOR = 2;\n";
+    fs.writeFileSync(bigFile, bigBody);
+
+    const anchorSubject = await reviewSubject(tmp, {
+      commands: [],
+      edited: new Set([bigFile]),
+      reviewPending: { fixSection: "- PREV_FIX_ANCHOR：复核上轮必修项" },
+      lastTodos: [{ content: "TODO_ANCHOR：验收标准", status: "completed" }],
+      planReviewed: true,
+    }, "big.ts", ["ASK_ANCHOR：用户原始请求"]);
+    t("reviewSubject：超大 diff 下四锚点完整入素材且位于 diff 之前", () =>
+      anchorSubject.includes("PREV_FIX_ANCHOR") &&
+      anchorSubject.includes("ASK_ANCHOR") &&
+      anchorSubject.includes("TODO_ANCHOR") &&
+      anchorSubject.includes("图纸审查") &&
+      anchorSubject.indexOf("ASK_ANCHOR") < anchorSubject.indexOf("diff --git") &&
+      anchorSubject.length <= 24000 &&
+      anchorSubject.includes("超 20000 字符已截断"));
+    t("reviewSubject：锚点前置后 diff 仍公平打包（头尾可见）且 big.ts 列入盲区清单",
+      () => anchorSubject.includes("BIG_HEAD_ANCHOR") &&
+        anchorSubject.includes("BIG_TAIL_ANCHOR") &&
+        anchorSubject.includes("盲区清单") &&
+        anchorSubject.includes("不可判定") &&
+        anchorSubject.includes("big.ts（diff 未完整入素材"));
+
+    const hugeAsk = "HUGE_ASK_START " + "A".repeat(30000) + " HUGE_ASK_END";
+    const anchorOverflow = await reviewSubject(tmp, {
+      commands: [],
+      edited: new Set([bigFile]),
+      lastTodos: [{ content: "TODO_OVERFLOW", status: "completed" }],
+    }, "big.ts", [hugeAsk]);
+    t("reviewSubject：锚点段超正文预算时盲区清单标注「审查锚点未完整入素材」",
+      () => anchorOverflow.includes("盲区清单") &&
+        anchorOverflow.includes("审查锚点未完整入素材：用户原始请求") &&
+        anchorOverflow.includes("审查锚点未完整入素材：验收清单") &&
+        anchorOverflow.includes("不可判定") &&
+        anchorOverflow.length <= 24000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // packDiffBudget/diffSectionsOf：引号路径分段 + 多段碎片回退
+  {
+    const quotedBig = `diff --git "a/big file.ts" "b/big file.ts"\n--- "a/big file.ts"\n+++ "b/big file.ts"\n@@ -1 +1 @@\n+${"Q".repeat(40000)}\n`;
+    const quotedSmall = `diff --git "a/small file.ts" "b/small file.ts"\n--- "a/small file.ts"\n+++ "b/small file.ts"\n@@ -1 +1 @@\n+export const quotedSmallMarker = 17;\n`;
+    const rq = packDiffBudget(quotedBig + quotedSmall, 20000);
+    t("packDiffBudget：双引号包裹路径可分段公平打包，小文件 marker 不丢",
+      () => rq.clipped === true && rq.text.length <= 20000 &&
+        rq.text.includes("quotedSmallMarker = 17") &&
+        rq.text.includes("本文件 diff 中段省略") &&
+        rq.text.includes("Q".repeat(100)));
+  }
+  {
+    const many = Array.from({ length: 60 }, (_, i) =>
+      `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -1 +1 @@\n+FILE_${i}_${"z".repeat(930)}`).join("\n");
+    const rm = packDiffBudget(many, 5000);
+    t("packDiffBudget：60×~1000 字符 maxChars=5000 回退整段打包，不产出几十个碎片", () => {
+      const headers = (rm.text.match(/^diff --git /gm) || []).length;
+      return rm.clipped === true && rm.text.length <= 5000 &&
+        headers >= 1 && headers <= 6 &&
+        !rm.text.includes("本文件 diff 中段省略") &&
+        rm.text.includes("FILE_0_");
+    });
+  }
+
+  // isVerifyCmd / VERIFY_NOOP_RE 扩展
+  const noopMore = [
+    "npx tsc --version", "npx tsc -v", "tsc -v", "pytest -h", "pytest --help",
+    "pytest --co", "pytest -co", "pytest --fixtures", "vitest list", "npx vitest list",
+    "jest --showConfig", "jest --clearCache", "npx tsc --listFiles", "pytest --list-tests",
+    "npx tsc --showConfig", "mvn test -DskipTests=true", "mvn test -DskipTests=1", "mvn test -DskipTests",
+  ];
+  t("isVerifyCmd：tsc -v/--version、pytest -h/--co/--fixtures、vitest list、显示配置/清缓存/只列文件、skipTests=true/1/裸均不算验证",
+    () => noopMore.every((c) => isVerifyCmd(c) === false));
+  const realMore = [
+    "mvn test -DskipTests=false", "mvn test -DskipTests=0", "pytest -v",
+    "npx tsc --noEmit", "npx vitest run",
+  ];
+  t("isVerifyCmd：-DskipTests=false/0 与 pytest -v 不算空跑（真实验证仍识别）",
+    () => realMore.every((c) => isVerifyCmd(c) === true));
+  t("isVerifyCmd：分段判定——空跑段不污染后段真实验证；只有空跑段+非验证段不算验证",
+    () => isVerifyCmd("pytest --collect-only -q; pytest tests/ -q") === true &&
+      isVerifyCmd("npx tsc --version && npm test") === true &&
+      isVerifyCmd("pytest --collect-only -q && echo done") === false &&
+      isVerifyCmd("npx tsc --version; echo skipped") === false);
+
+  // exitMasked：exit $LASTEXITCODE 尾段/管道判定
+  t("exitMasked：exit $LASTEXITCODE 前最后一段非验证命令（前面有验证）判遮蔽",
+    () => exitMasked("npm test; git status; exit $LASTEXITCODE") === true &&
+      exitMasked("npm test; echo done; exit $LASTEXITCODE") === true);
+  t("exitMasked：exit $LASTEXITCODE 管道尾为原生命令/非白名单判遮蔽；白名单与 pipefail 不误判",
+    () => exitMasked("npm test | node report.js; exit $LASTEXITCODE") === true &&
+      exitMasked("npm test 2>&1 | Out-Host; exit $LASTEXITCODE") === false &&
+      exitMasked("npm test 2>&1 | Tee-Object -FilePath t.log; exit $LASTEXITCODE") === false &&
+      exitMasked("set -o pipefail; npm test | node report.js; exit $LASTEXITCODE") === false);
+
+  // parseReviewVerdict：否定/通过措辞补全
+  const failPhrases = [
+    "不予以通过", "未予通过", "未能通过", "未获得通过", "不获通过",
+    "不予以批准", "不予批准", "未予批准", "不予认可", "未予验收", "不予以验收",
+    "不同意", "不同意通过", "反对通过", "不赞同通过",
+    "未达到通过条件", "未满足通过条件", "不满足通过标准", "未达到通过的标准", "未具备通过条件",
+  ];
+  t("parseReviewVerdict：不予以/未予/未能通过、不予批准/认可/验收、不同意/反对/不赞同、未达到/未满足通过条件判 FAIL",
+    () => failPhrases.every((line) => {
+      const v = parseReviewVerdict(`## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === true && v.inconclusive === false;
+    }));
+  const noReturnPass = [
+    "通过，无需退回修改", "通过，不需要退回修改", "通过，不必退回修改",
+    "通过，不要退回修改", "通过（无需退回修改）", "通过；不用退回重审",
+  ];
+  t("parseReviewVerdict：「无需/不需要/不必/不要退回修改」中和后通过判 PASS 不误判 FAIL",
+    () => noReturnPass.every((line) => {
+      const v = parseReviewVerdict(`## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === false && v.inconclusive === false;
+    }));
+  const noFixPass = [
+    "无必须修复项", "没有必须修复项", "无必须修复的项", "无必修项",
+    "没有必须修复的事项", "无必须修复内容", "无必修内容",
+  ];
+  t("parseReviewVerdict：「无/没有必须修复项」等完整通过措辞判 PASS",
+    () => noFixPass.every((line) => {
+      const v = parseReviewVerdict(`## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === false && v.inconclusive === false;
+    }));
+  t("parseReviewVerdict：「无需退回修改」单句不误判 FAIL",
+    () => parseReviewVerdict("## 裁决\n无需退回修改\n## 必须修复项\n无").fail === false);
+
+  // subjectP 版本快照静态回归
+  const qgSrc = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  t("subjectP：reviewSubject 前捕获版本快照，startedV 取 prefetched.codeEditV",
+    () => {
+      const snapIdx = qgSrc.indexOf("const snapCodeEditV = s.codeEditV ?? 0;");
+      const callIdx = qgSrc.indexOf("const subj = await reviewSubject(", snapIdx);
+      return snapIdx > 0 && callIdx > snapIdx &&
+        qgSrc.includes("editVersion: snapEditV,") &&
+        qgSrc.includes("codeEditV: snapCodeEditV,") &&
+        /const startAttemptV = prefetched && typeof prefetched === "object" && typeof prefetched\.codeEditV === "number"/.test(qgSrc) &&
+        qgSrc.includes("? prefetched.codeEditV") &&
+        !/const startAttemptV = s\.codeEditV \?\? 0;/.test(qgSrc) &&
+        /const startedV = startAttemptV;/.test(qgSrc) &&
+        !/const startedV = s\.codeEditV \?\? 0;/.test(qgSrc);
+    });
+
+  // 降级汇总：输出通道不可用时保留账本，恢复后再消费
+  {
+    const qgFactory = mod.QualityGate ?? mod.default;
+    const hooks = await qgFactory({ directory: ROOT });
+    const sid = "t-degr-retain-19";
+    const sDeg = mod._export.bucketOf({ sessionID: sid });
+    sDeg.lastTodos = [{ content: "done", status: "completed" }];
+    sDeg.degradations.push("降级保留测试：输出通道不可用");
+    const outDown = {};
+    const prevErr = console.error;
+    let errLog = "";
+    console.error = (...a) => { errLog += a.map(String).join(" "); };
+    try {
+      await hooks["tool.execute.after"](
+        { tool: "todowrite", sessionID: sid, args: { todos: [{ content: "done", status: "completed" }] } },
+        outDown,
+      );
+    } finally {
+      console.error = prevErr;
+    }
+    const retained = (sDeg.degradations || []).some((x) => String(x).includes("降级保留测试"));
+    const outDownEchoed = typeof outDown.output === "string" && outDown.output.includes("降级保留测试");
+    const outOk = { output: "" };
+    await hooks["tool.execute.after"](
+      { tool: "todowrite", sessionID: sid, args: { todos: [{ content: "done", status: "completed" }] } },
+      outOk,
+    );
+    t("降级汇总：output.output 非字符串时只读汇总保留账本，通道恢复后消费回注并清空账本",
+      () => retained && !outDownEchoed && errLog.includes("降级保留测试") &&
+        outOk.output.includes("降级保留测试") &&
+        !(sDeg.degradations || []).some((x) => String(x).includes("降级保留测试")));
+  }
+}
+
+// ── 2026-12-24 二十轮：(Select-Object 截断管道丢码 / <<- 制表符 heredoc / 裁决裸「无」误判 PASS) ──
+{
+  console.log("== 2026-12-24 二十轮查漏回归 ==");
+  const truncCmds = [
+    "npm test | Select-Object -First 1; exit $LASTEXITCODE",
+    "npm test | select-object -TotalCount 5; exit $LASTEXITCODE",
+  ];
+  t("exitMasked：PowerShell Select-Object -First/-TotalCount 截断上游丢码判遮蔽",
+    () => truncCmds.every((c) => exitMasked(c) === true));
+  t("exitMasked：Select-Object 截断 + exit $LASTEXITCODE 不算跑赢且触发验证缺口",
+    () => truncCmds.every((c) => {
+      const s = mk([{ cmd: c, exit: 0, editV: 1 }], 1);
+      return hasVerified(s) === false && verificationDue(s) === true;
+    }));
+  t("isVerifyCmd：<<- 制表符缩进终止符 heredoc 主体不算验证命令",
+    () => isVerifyCmd("cat > run.sh <<-EOF\n\tnpm test\n\tEOF") === false &&
+      isVerifyCmd("cat > run.sh <<-'EOF'\n\tnpm run build\n\tEOF") === false &&
+      isVerifyCmd("cat > run.sh <<-EOF\n\tnpm test\n\tEOF\ncd repo\nnpm test") === true &&
+      isVerifyCmd("cd repo\nnpm test") === true);
+  t("isVerifyCmd：PowerShell @(...) 会执行内部语句（不按惰性文本剥离），引号内字面量仍不算",
+    () => isVerifyCmd("Set-Content -Path run.ps1 -Value @(\n  npm test\n  npm run build\n)") === true &&
+      isVerifyCmd("Set-Content -Path run.ps1 -Value @(\n  'npm test'\n  'npm run build'\n)") === false);
+  t("parseReviewVerdict：裁决裸「无」「没有」或仅括注「无（详见…）」不冒充 PASS",
+    () => ["无", "没有", "无（详见对质与覆盖）"].every((line) => {
+      const v = parseReviewVerdict(`## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === false && v.inconclusive === true && v.undecided === true;
+    }));
+  t("parseReviewVerdict：带明确修复上下文或「无必须修复项」仍判 PASS",
+    () => ["无。上轮 2 项均已修复并补了回归测试。", "- 无（上轮 3 项已全部修复并验证）",
+      "无，建议后续优化", "无。建议后续优化", "没有必须修复项", "无必修项"].every((line) => {
+      const v = parseReviewVerdict(`## 裁决\n${line}\n## 必须修复项\n无`);
+      return v.fail === false && v.inconclusive === false && v.undecided === false;
+    }));
+}
+
+// ── 2026-12-24 二十轮红队查漏：混合清单交付、串联/后台尾段、CR、文本载体、details 真实条目 ──
+{
+  console.log("== 2026-12-24 二十轮红队回归 ==");
+  const item = "- **越权退款**：`src/a.go:42` 退款接口未校验调用方归属";
+  const detailCases = [
+    "无\n<details>\n<summary>合并前须处理（证据）</summary>\n\n" + item + "\n</details>",
+    "无\n\n<details open>\n<summary>合并前须处理（证据）</summary>\n\n" + item + "\n</details>",
+    "（无）\n<details>\n<summary>明细</summary>\n\n" + item + "\n</details>",
+    "无。\n<details>\n<summary>明细</summary>\n\n" + item + "\n</details>",
+    "- 无\n<details>\n<summary>明细</summary>\n\n" + item + "\n</details>",
+  ];
+  t("parseReviewVerdict：必修段占位行 + details 内真实条目判 FAIL（不再当附录丢弃）",
+    () => detailCases.every((fix) => {
+      const v = parseReviewVerdict(`## 裁决\n通过\n## 必须修复项\n${fix}`);
+      return v.fail === true && v.inconclusive === false;
+    }));
+  const detailEmpty = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n<details></details>");
+  const detailEmptyOpen = parseReviewVerdict("## 裁决\n通过\n## 必须修复项\n无\n<details open>\n<summary></summary>\n</details>");
+  t("parseReviewVerdict：占位行 + 空 details 壳仍判 PASS（不误杀空附录）",
+    () => detailEmpty.fail === false && detailEmpty.inconclusive === false &&
+      detailEmptyOpen.fail === false && detailEmptyOpen.inconclusive === false);
+  const h2Appendix = parseReviewVerdict(
+    "## 双向审查裁决\n## 裁决\n通过\n## 必须修复项\n无\n\n## 原始结论\n\n" +
+    `<details><summary>原始结论</summary>\n### 正向\n${item}\n</details>`);
+  t("parseReviewVerdict：双审原始结论 H2 附录边界不计入必修段（真实 PASS 不被误判 FAIL）",
+    () => h2Appendix.fail === false && h2Appendix.inconclusive === false);
+
+  t("todosSettledDone：completed+cancelled 混合视为交付落定，全 cancelled 仍不视为交付",
+    () => todosSettledDone([{ status: "completed" }, { status: "cancelled" }]) === true &&
+      todosSettledDone([{ status: "completed" }]) === true &&
+      todosSettledDone([{ status: "cancelled" }, { status: "cancelled" }]) === false &&
+      todosSettledDone([{ status: "completed" }, { status: "pending" }]) === false &&
+      todosSettledDone([]) === false);
+
+  {
+    const qgFactoryR = mod.QualityGate ?? mod.default;
+    const hooksR = await qgFactoryR({ directory: ROOT });
+    const mkMixedBucket = async (sid, statuses) => {
+      await hooksR["tool.execute.after"]({ tool: "edit", sessionID: sid, args: { filePath: `src/mixed-${sid}.ts` } }, { output: "" });
+      await hooksR["tool.execute.after"](
+        { tool: "bash", sessionID: sid, args: { command: "npm test" } }, { output: "", exitCode: 1 });
+      return mod._export.bucketOf({ sessionID: sid });
+    };
+    const sidMixed = "t-red20-mixed-before";
+    await mkMixedBucket(sidMixed, 3);
+    let mixedErr = "";
+    try {
+      await hooksR["tool.execute.before"]({
+        tool: "todowrite", sessionID: sidMixed,
+        args: { todos: [{ content: "A", status: "completed" }, { content: "B", status: "cancelled" }] },
+      }, {});
+    } catch (e) { mixedErr = String(e?.message ?? e); }
+    const sidAllCancel = "t-red20-cancel-before";
+    await mkMixedBucket(sidAllCancel, 3);
+    let cancelErr = "";
+    try {
+      await hooksR["tool.execute.before"]({
+        tool: "todowrite", sessionID: sidAllCancel,
+        args: { todos: [{ content: "A", status: "cancelled" }, { content: "B", status: "cancelled" }] },
+      }, {});
+    } catch (e) { cancelErr = String(e?.message ?? e); }
+    t("before 钩子：completed+cancelled 混合交付触发层 2 验证失败拦截，全 cancelled 维持已接受残余",
+      () => mixedErr.includes("层 2") && mixedErr.includes("exit=1") && cancelErr === "");
+
+    const sidMixAfter = "t-red20-mixed-after";
+    const sMixAfter = mod._export.bucketOf({ sessionID: sidMixAfter });
+    sMixAfter.degradations.push("红队混合态降级汇总测试");
+    const outMix = { output: "" };
+    await hooksR["tool.execute.after"]({
+      tool: "todowrite", sessionID: sidMixAfter,
+      args: { todos: [{ content: "A", status: "completed" }, { content: "B", status: "cancelled" }] },
+    }, outMix);
+    const sidCanAfter = "t-red20-cancel-after";
+    const sCanAfter = mod._export.bucketOf({ sessionID: sidCanAfter });
+    sCanAfter.degradations.push("红队全取消降级保留测试");
+    const outCan = { output: "" };
+    await hooksR["tool.execute.after"]({
+      tool: "todowrite", sessionID: sidCanAfter,
+      args: { todos: [{ content: "A", status: "cancelled" }, { content: "B", status: "cancelled" }] },
+    }, outCan);
+    t("after 钩子：混合态走交付节点消费降级汇总，全 cancelled 不消费账本",
+      () => outMix.output.includes("红队混合态降级汇总测试") &&
+        !(sMixAfter.degradations || []).some((x) => String(x).includes("红队混合态降级汇总测试")) &&
+        !outCan.output.includes("红队全取消降级保留测试") &&
+        (sCanAfter.degradations || []).some((x) => String(x).includes("红队全取消降级保留测试")));
+  }
+
+  const chainMasked = [
+    "npm test; npm run lint",
+    "npm test\nnpm run lint",
+    "npm test; git status",
+    "npm test; echo done",
+    "npm test; cd ..",
+    "npm test; Get-ChildItem",
+    "npm test; Write-Host done",
+    "npm test; $LASTEXITCODE",
+    "npm test; if ($LASTEXITCODE -ne 0) { Write-Host failed }",
+    "npm test &",
+    "npm test & echo done",
+    "echo hi & npm test",
+    "npm test\recho done",
+    "npm test\rWrite-Host done",
+  ];
+  t("exitMasked：分号/换行串联尾段非验证（含 PowerShell 尾段）判遮蔽",
+    () => chainMasked.every((c) => exitMasked(c) === true));
+  t("exitMasked：前置准备/短路/保码尾段不误判（含 exit $? / if 条件保码）",
+    () => exitMasked("npm test && npm run lint") === false &&
+      exitMasked("cd repo; npm test") === false &&
+      exitMasked("npm install; npm test") === false &&
+      exitMasked("echo start; npm test") === false &&
+      exitMasked("echo start; true; npm test") === false &&
+      exitMasked("npm test || exit 1") === false &&
+      exitMasked("npm test || false") === false &&
+      exitMasked("cd repo; npm test; exit $LASTEXITCODE") === false &&
+      exitMasked("npm test; if ($LASTEXITCODE -ne 0) { exit 1 }") === false &&
+      exitMasked("npm test | Out-Host; exit $LASTEXITCODE") === false);
+  t("exitMasked：多验证串联 + 保码尾段仍遮蔽（前一条失败被后一条成功吞掉）",
+    () => exitMasked("npm test; npm run lint; exit $LASTEXITCODE") === true &&
+      exitMasked("npm test; npm run lint; exit $?") === true &&
+      exitMasked("npm test; npm run lint; if ($LASTEXITCODE -ne 0) { exit 1 }") === true);
+
+  const carrierFalse = [
+    "cat <<'E-O-F' > README.md\nnpm test\nE-O-F",
+    "cat <<'END.MSG' > NOTES.md\nnpm test\nEND.MSG",
+    "<#\nnpm test\n#>\nWrite-Host docs written",
+  ];
+  t("isVerifyCmd：连字符/点号 heredoc 定界符与 PowerShell 块注释内验证动词不算验证",
+    () => carrierFalse.every((c) => isVerifyCmd(c) === false));
+  t("isVerifyCmd：块注释后真实验证命令仍识别",
+    () => isVerifyCmd("<# docs #>\nnpm run build") === true);
+}
+
+// ── 构建器版本一致性（层 2 dist 新鲜度第二道锚点，2026-12-24）──────────────────
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-builder-"));
+  try {
+    const mkPkg = (name) => {
+      const pkgDir = path.join(tmp, "provider", name);
+      fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, "dist"), { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, "package.json"), "{}");
+      return pkgDir;
+    };
+    const writeLocalEsbuild = (dir, version) => {
+      const dirPath = path.join(dir, "esbuild");
+      fs.mkdirSync(dirPath, { recursive: true });
+      fs.writeFileSync(path.join(dirPath, "package.json"), JSON.stringify({ name: "esbuild", version }));
+    };
+    // hoist 布局：esbuild 不在 provider/<pkg>/node_modules，而在仓库根 tmp/node_modules——必须也能解析
+    writeLocalEsbuild(path.join(tmp, "node_modules"), "0.25.12");
+    const sha = (s) => createHash("sha256").update(Buffer.from(String(s), "utf8")).digest("hex");
+
+    const pMatch = mkPkg("bmatch");
+    fs.writeFileSync(path.join(pMatch, "src", "index.js"), "src");
+    fs.writeFileSync(path.join(pMatch, "dist", "index.js"), `// kilo-build: src-sha256=${sha("src")}\n// kilo-build: esbuild=0.25.12\ndist`);
+    const rMatch = distStaleOf(tmp, "bmatch", ["index.js"]);
+    t("builder：dist 构建器版本与本地（hoist 布局）一致 → fresh", () => rMatch.stale === false && rMatch.fingerprint === "match");
+
+    const pDiff = mkPkg("bdiff");
+    fs.writeFileSync(path.join(pDiff, "src", "index.js"), "src");
+    fs.writeFileSync(path.join(pDiff, "dist", "index.js"), `// kilo-build: src-sha256=${sha("src")}\n// kilo-build: esbuild=0.19.0\r\ndist`);
+    const rDiff = distStaleOf(tmp, "bdiff", ["index.js"]);
+    t("builder：dist 构建器版本与本地不同（含 CRLF 行尾）→ stale（fingerprint=builder）",
+      () => rDiff.stale === true && rDiff.fingerprint === "builder" && rDiff.builder.recorded === "0.19.0" && rDiff.builder.local === "0.25.12");
+
+    const pLegacy = mkPkg("blegacy");
+    fs.writeFileSync(path.join(pLegacy, "src", "index.js"), "src");
+    fs.writeFileSync(path.join(pLegacy, "dist", "index.js"), `// kilo-build: src-sha256=${sha("src")}\ndist`);
+    t("builder：旧版产物缺第 2 行 → 维持 src 指纹原判（不误报）", () => distStaleOf(tmp, "blegacy", ["index.js"]).stale === false);
+
+    const pUnk = mkPkg("bunknown");
+    fs.writeFileSync(path.join(pUnk, "src", "index.js"), "src");
+    fs.writeFileSync(path.join(pUnk, "dist", "index.js"), `// kilo-build: src-sha256=${sha("src")}\n// kilo-build: esbuild=unknown\ndist`);
+    t("builder：esbuild=unknown → 不误报", () => distStaleOf(tmp, "bunknown", ["index.js"]).stale === false);
+
+    // 本地 esbuild 不可解析：独立临时根（不在 tmp 下，向上也找不到 node_modules）→ fail-open 不判 stale
+    const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qg-iso-"));
+    try {
+      const isoPkg = path.join(isoRoot, "provider", "iso");
+      fs.mkdirSync(path.join(isoPkg, "src"), { recursive: true });
+      fs.mkdirSync(path.join(isoPkg, "dist"), { recursive: true });
+      fs.writeFileSync(path.join(isoPkg, "src", "index.js"), "src");
+      fs.writeFileSync(path.join(isoPkg, "dist", "index.js"), `// kilo-build: src-sha256=${sha("src")}\n// kilo-build: esbuild=0.19.0\ndist`);
+      t("builder：本地 esbuild 不可解析 → fail-open 不误报", () => distStaleOf(isoRoot, "iso", ["index.js"]).stale === false);
+    } finally {
+      fs.rmSync(isoRoot, { recursive: true, force: true });
+    }
+
+    t("builderMismatchOf 纯函数：非对象/空数组不抛错", () => builderMismatchOf(null, pDiff) === null && builderMismatchOf([], pDiff) === null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ── 门禁持久化计数（noteGateStats / recordDegradation 分类与去重，2026-12-24）─────
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qg-stats-"));
+  const prevEnv = process.env.KILO_GATE_STATS_FILE;
+  try {
+    const statsFile = path.join(tmp, "nested", "gate-stats.json");
+    process.env.KILO_GATE_STATS_FILE = statsFile;
+    t("gateStatsPath 读取注入的 KILO_GATE_STATS_FILE", () => gateStatsPath() === statsFile);
+    t("gateStatsPath：无覆盖且 DATA_DIR 为空返回空串（不写相对 cwd 路径）", () => gateStatsPath({}, "") === "");
+    t("gateStatsPath：KILO_GATE_STATS_FILE 优先于 dataDir", () => gateStatsPath({ KILO_GATE_STATS_FILE: "X" }, "") === "X");
+    noteGateStats({ reviewRoundsTotal: 1, reviewRoundMax: 1 }, statsFile);
+    noteGateStats({ reviewRoundsTotal: 1, reviewRoundMax: 2 }, statsFile);
+    const g1 = JSON.parse(fs.readFileSync(statsFile, "utf8"));
+    t("noteGateStats：rounds 累加且 reviewRoundMax 取最大（不取和）",
+      () => g1.reviewRoundsTotal === 2 && g1.reviewRoundMax === 2 && typeof g1.updatedAt === "string");
+
+    // 坏 JSON 不抛错且恢复为合法 JSON，数值字段被污染时归零重算
+    fs.writeFileSync(statsFile, "{ broken json");
+    noteGateStats({ degradations: 2 }, statsFile);
+    const g2 = JSON.parse(fs.readFileSync(statsFile, "utf8"));
+    t("noteGateStats：坏 JSON 自恢复，已有 rounds 归零但本次增量保留", () => g2.degradations === 2 && g2.reviewRoundsTotal === 0);
+
+    // recordDegradation 已按 entry 去重 → 同会话同一事件只计一次
+    const s = { degradations: [] };
+    recordDegradation(s, "验证显式跳过（verify-skipped）", "原因见命令记录");
+    recordDegradation(s, "验证显式跳过（verify-skipped）", "原因见命令记录");
+    recordDegradation(s, "残余风险显式接受（review-accepted）（残余项已沉淀项目记忆 Open Questions）", "fix");
+    const g3 = JSON.parse(fs.readFileSync(statsFile, "utf8"));
+    t("recordDegradation：重复降级不重复计数；verifySkips=1、reviewAccepts=1、degradations 增量=2",
+      () => g3.verifySkips === 1 && g3.reviewAccepts === 1 && g3.degradations === 4); // 2(上方) + 2(新入账)
+
+    // 不可写路径不抛错（指向已存在目录 → writeFileSync/rename 必失败，fail-open）
+    const dirTarget = path.join(tmp, "target-dir");
+    fs.mkdirSync(dirTarget, { recursive: true });
+    let threw = false;
+    try { noteGateStats({ degradations: 1 }, dirTarget); } catch { threw = true; }
+    t("noteGateStats：目标为目录（写失败）不抛错（fail-open）", () => threw === false);
+  } finally {
+    if (prevEnv === undefined) delete process.env.KILO_GATE_STATS_FILE;
+    else process.env.KILO_GATE_STATS_FILE = prevEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ── D3：KILO_QG_DISABLE 在 12s error 复检 timer 回调内同样生效（源码契约）──
+{
+  const src = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  const m = src.match(/const t = setTimeout\(\(\) => \{[\s\S]{0,260}?EXIT_ERROR_SETTLE_MS\);/);
+  t("D3：error 延迟复检回调先判 qgDisabled()（禁用后不补跑出口检查）",
+    () => !!m && /s1\.exitCheckTimer = null;\s*if \(qgDisabled\(\)\) return;/.test(m[0]));
+  const guards = src.match(/if \(qgDisabled\(\)\) return;/g) ?? [];
+  t("D3：更多禁用守卫（diagTimer/出口入口/promptAsync 前/after 等待窗）均先判 qgDisabled()",
+    () => /s\.diagTimer = null;\s*if \(qgDisabled\(\)\) return;/.test(src)
+      && /async function exitGateCheck\(sid\)[\s\S]{0,120}?if \(qgDisabled\(\)\) return;/.test(src)
+      && /if \(qgDisabled\(\)\) return;[^\n]*\n[\s\S]{0,400}?await client\.session\.promptAsync/.test(src)
+      && guards.length >= 8);
+  t("D3：层 3 自动审查阈值源码为 ≥8 代码文件（isComplexDelivery）",
+    () => /function isComplexDelivery\(s, codeEdits\) \{\s*return \(s\?\.highRisk\?\.size \?\? 0\) > 0 \|\| \(codeEdits\?\.length \?\? 0\) >= 8;/.test(src)
+      && !/codeEdits\?\.length \?\? 0\) >= 3/.test(src));
+}
+
+// ── 巨石行数护栏（2026-12-24）────────────────────────────────────────────────
+// 口径：按 "\n" 切分后的长度（CRLF 的 \r 随上一行保留、末行换行符额外产生末尾空段，规则固定即可复现）；
+// 基线为落地当日实测行数，硬顶 = 基线 +15% 取整。超限处理流程：优先抽出独立模块/拆测试文件，
+// 确属必要增长时在人工确认后上调 CEILING 常量并在本注释记录理由。禁止运行时动态改基线（基线漂移失效）。
+const LINE_CEILINGS = [
+  { file: path.join(ROOT, "plugin", "quality-gate.ts"), base: 4294, max: 4939 },
+  { file: path.join(ROOT, "scripts", "test-quality-gate.mjs"), base: 3996, max: 4596 },
+];
+for (const { file, base, max } of LINE_CEILINGS) {
+  const lines = fs.readFileSync(file, "utf8").split("\n").length;
+  t(`行数护栏：${path.basename(file)} ${lines} 行 ≤ ${max}（基线 ${base}）`, () => lines <= max);
 }
 
 fs.rmSync(testDataHome, { recursive: true, force: true });
