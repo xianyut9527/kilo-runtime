@@ -981,6 +981,13 @@ t("verificationDue：无清单/全 cancelled 场景只看当前验证，不信�
   const subject = await reviewSubject(tmp, s, f);
   t("审查素材包含编辑文件清单", subject.includes("编辑了以下文件"));
   t("无 git 时未跟踪新文件全文仍入素材", subject.includes("const a = 1;"));
+  // 非 git 目录下 git diff 以非零退出并输出 ~68 字符 fatal stderr（>50 阈值）：runCmd 的 err 非空，
+  // 必须丢弃 out 而非把 fatal 文本冠以「对应 git diff」注入素材。
+  t("git diff 非零退出时 stderr 不得冒充「对应 git diff」入素材", !subject.includes("对应 git diff") && !subject.includes("fatal:"));
+  // 多项目共享宿主进程：reviewSubject 调用点须取本工厂闭包 directory，不得取会被后初始化项目覆盖的模块级 projectRoot
+  const qgSrcRoot = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  t("reviewSubject 在 QualityGateImpl 内使用闭包 directory || projectRoot（防跨项目覆盖降级）",
+    qgSrcRoot.includes("reviewSubject(directory || projectRoot, s, editedList") && !qgSrcRoot.includes("reviewSubject(projectRoot,"));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -1459,7 +1466,7 @@ t("diagCovers：文档编辑不数（editVersion 变但 codeEditV 不变）→ �
   const fpA = await drT.reviewerFingerprint(fpCfg({ positive: "m-a", negative: "m-b", aggregator: "m-c" }));
   t("指纹含版本与模型路由（含 fallback 空位）", /^v=\S+\|p=m-a\|pf=\|n=m-b\|nf=\|a=m-c\|af=$/.test(fpA));
   t("提示词协议修订已递增审查器版本（旧协议缓存失效）",
-    fpA.startsWith("v=dr-2026-12-24.1|"));
+    fpA.startsWith("v=dr-2026-12-27.1|"));
   t("换任一模型 → 指纹变（缓存即失效）",
     fpA !== (await drT.reviewerFingerprint(fpCfg({ positive: "m-x", negative: "m-b", aggregator: "m-c" }))));
   t("换 fallback → 指纹变（兜底路由同样参与缓存键）",
@@ -3549,6 +3556,42 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
   await idle(sidQ);
   t("层0 兜底：纯调研（无编辑无委派）不触发（低风险口径改完即交付）",
     injected.length === 11 && sQ.noListNudged !== true);
+  // B3（2026-12-27）：层0 未建清单仅对代码编辑触发，纯文档编辑与仅委派不触发
+  const sidDoc = "t-exit-nolist-doc";
+  const sDoc = mod._export.bucketOf({ sessionID: sidDoc });
+  sDoc.edited.add("README.md");
+  msgs.set(sidDoc, plainAssistant("文档已更新"));
+  await idle(sidDoc);
+  const sidDel = "t-exit-nolist-delegated";
+  const sDel = mod._export.bucketOf({ sessionID: sidDel });
+  sDel.delegated.push("explore: 检索仓库说明文档");
+  msgs.set(sidDel, plainAssistant("检索完成"));
+  await idle(sidDel);
+  t("层0 兜底 B3：纯 .md 编辑与仅委派（只读子代理）均不触发 no-checklist 注入",
+    injected.length === 11 && sDoc.noListNudged !== true && sDel.noListNudged !== true);
+  t("noListEligibleOf 纯函数：仅「有代码编辑+无清单+未催过」为真", (() => {
+    const f = mod._export.noListEligibleOf;
+    return typeof f === "function" &&
+      f({ edited: new Set(["a.ts"]), lastTodos: [] }) === true &&
+      f({ edited: new Set(["README.md"]), delegated: ["x"], lastTodos: [] }) === false &&
+      f({ delegated: ["x"], lastTodos: [] }) === false &&
+      f({ edited: new Set(["a.ts"]), lastTodos: [{ status: "completed" }] }) === false &&
+      f({ edited: new Set(["a.ts"]), lastTodos: [], noListNudged: true }) === false;
+  })());
+  // 查漏补缺 B3 残余收口（2026-12-27）：原层0收窄为「仅代码编辑触发」，而 CODE_EXT 不含脚本后缀，
+  // 导致只改 install.ps1 / deploy.sh 不触发层0。补脚本后缀进 CODE_EXT（含 ps1/psm1/sh/bash/zsh/bat/cmd，大小写不敏感），
+  // 但单脚本编辑（非高风险、<8 代码文件）不单独触发层3双审查；html/css/json/md 仍豁免层0。
+  t("B3 脚本后缀纳入代码编辑口径：ps1/psm1/sh/bash/zsh/bat/cmd 触发层0资格，文档/样式/配置不触发，单脚本不单独触发双审查", (() => {
+    const f = mod._export.noListEligibleOf;
+    const complex = mod._export.isComplexDelivery;
+    const exts = ["ps1", "psm1", "sh", "bash", "zsh", "bat", "cmd"];
+    const allHit = exts.every((ext) => f({ edited: new Set([`dir/deploy.${ext}`]), lastTodos: [] }) === true);
+    const upperHit = f({ edited: new Set(["Install.PS1"]), lastTodos: [] }) === true;
+    const nonCodeMiss = ["README.md", "app.html", "style.css", "cfg.json", "notes.txt"]
+      .every((name) => f({ edited: new Set([name]), lastTodos: [] }) === false);
+    const oneScriptNoReview = exts.every((ext) => complex({ highRisk: new Set() }, [`deploy.${ext}`]) === false);
+    return allHit && upperHit && nonCodeMiss && oneScriptNoReview;
+  })());
 
   // 单模型质量闭环（2026-11-11 用户裁定）：agent=single 不再豁免出口门禁——
   // 未落定清单与层0兜底两条注入路径都必须生效，否则 Single 会绕过收口纪律。
@@ -3606,6 +3649,39 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
   let threw = false;
   try { await hooksY.event({ event: { type: "session.idle", properties: { sessionID: "t-exit-no-client" } } }); } catch { threw = true; }
   t("出口门禁：ctx 无 client → event 静默降级不抛错（never-throw 契约）", threw === false);
+}
+
+// ── 层0 脚本文件兜底端到端（2026-12-27）：独立块自带 injected，不改动上方硬编码序号 ──
+{
+  const msgsS = new Map();
+  const injectedS = [];
+  const fakeClientS = {
+    session: {
+      messages: async ({ path: p }) => ({ data: msgsS.get(p.id) ?? [] }),
+      get: async ({ path: p }) => ({ data: { id: p.id, parentID: null } }),
+      promptAsync: async (arg) => { injectedS.push(arg); },
+    },
+  };
+  const qgScriptFactory = mod.QualityGate ?? mod.default;
+  const hooksS = await qgScriptFactory({ directory: ROOT, client: fakeClientS });
+  for (const [idx, file] of ["scripts/install.ps1", "scripts/deploy.sh"].entries()) {
+    const sid = `t-exit-nolist-script-${idx}`;
+    const s = mod._export.bucketOf({ sessionID: sid });
+    s.edited.add(file);
+    msgsS.set(sid, [
+      { info: { role: "user" }, parts: [{ type: "text", text: "调整部署脚本参数并验证" }] },
+      { info: { role: "assistant" }, parts: [{ type: "text", text: "脚本已改完" }] },
+    ]);
+    await hooksS.event({ event: { type: "session.idle", properties: { sessionID: sid } } });
+    const last = injectedS[injectedS.length - 1];
+    t(`层0 端到端：仅改 ${file} 触发 no-checklist 注入（代码文件文案+用户原话）且无 highRisk 标记`,
+      injectedS.length === idx + 1 && last?.path?.id === sid
+        && /层0兜底/.test(last.body.parts[0].text)
+        && last.body.parts[0].text.includes("有代码文件改动")
+        && !last.body.parts[0].text.includes("委派执行痕迹")
+        && last.body.parts[0].text.includes("调整部署脚本参数并验证")
+        && s.noListNudged === true && s.highRisk.size === 0);
+  }
 }
 
 // ── 出口门禁续跑模型钉扎（2026-12-25；2026-12-26 改以 session 行为准 + 过滤辅助消息）──
@@ -4438,6 +4514,23 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
   t("D3：层 3 自动审查阈值源码为 ≥8 代码文件（isComplexDelivery）",
     () => /function isComplexDelivery\(s, codeEdits\) \{\s*return \(s\?\.highRisk\?\.size \?\? 0\) > 0 \|\| \(codeEdits\?\.length \?\? 0\) >= 8;/.test(src)
       && !/codeEdits\?\.length \?\? 0\) >= 3/.test(src));
+}
+
+// ── 第 10 轮查漏补缺（2026-12-28）：跨项目根路径状态隔离（进程级缓存按根分桶）──
+{
+  const src10 = fs.readFileSync(path.join(ROOT, "plugin", "quality-gate.ts"), "utf8");
+  const { stateKeyOf } = mod._export ?? {};
+  t("第10轮：stateKeyOf 经 _export 暴露", () => typeof stateKeyOf === "function");
+  if (typeof stateKeyOf === "function") {
+    const rA = path.join(ROOT, "a"), rB = path.join(ROOT, "b");
+    t("第10轮：stateKeyOf 同根归一（尾部分隔符/. 等价）", () => stateKeyOf("probe:tsc", rA) === stateKeyOf("probe:tsc", rA + path.sep + "."));
+    t("第10轮：stateKeyOf 不同根隔离", () => stateKeyOf("probe:tsc", rA) !== stateKeyOf("probe:tsc", rB));
+    t("第10轮：stateKeyOf 不同状态名隔离", () => stateKeyOf("probe:tsc", rA) !== stateKeyOf("tsbuildinfo", rA));
+  }
+  t("第10轮：进程级缓存按根分桶（4 个 Map 声明）", () => ["probeByRoot", "tscInFlightByRoot", "tscIncrementalOkByRoot", "tsbuildInfoPathByRoot"].every((n) => src10.includes(`const ${n} = new Map();`)));
+  t("第10轮：分桶读写一律经 stateKeyOf 键", () => ["probeByRoot.has(key)", "probeByRoot.set(key, ok)", "tsbuildInfoPathByRoot.set(key, p)", "tscInFlightByRoot.set(flightKey, p)", "tscIncrementalOkByRoot.set(incKey, false)"].every((s) => src10.includes(s)));
+  t("第10轮：hook 调用点用工厂闭包 directory || projectRoot", () => src10.includes("scheduleDiags(s, directory || projectRoot)") && src10.includes("flushDiags(s, directory || projectRoot)") && src10.includes("reviewSubject(directory || projectRoot, s, editedList, userAsks, subjectOut)") && (src10.match(/directory \|\| projectRoot/g) ?? []).length >= 8);
+  t("第10轮：记忆/诊断不再回落模块级 projectRoot", () => !src10.includes("memoryRootFor(projectRoot)") && !src10.includes("staticDiagnose(files[i], projectRoot"));
 }
 
 // ── 巨石行数护栏（2026-12-24）────────────────────────────────────────────────

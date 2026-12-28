@@ -234,6 +234,8 @@ for (const cmd of [
   "git -C repo reset --hard",
   "git -C \"E:\\repo x\" reset --hard",
   "git -C repo clean -fd",
+  "git -C repo clean --force",   // 2026-12-27 查漏补缺：长形态 --force 原先三层全穿透
+  "git clean --force -d",
   "git -C repo checkout -- .",
   "git -C repo restore .",
   "git --no-pager push --force",
@@ -251,6 +253,7 @@ for (const cmd of [
   "git -C repo status",
   "git -C repo log --format=%H",
   "git -C repo clean -n",
+  "git -C repo clean --dry-run",
   "git -C repo restore src/x.ts",
   "git commit --format=\"%s\"",
   "npm publish --dry-run",
@@ -327,6 +330,64 @@ t("bash cp .git-credentials 拦截", await blocked("bash", { command: "cp .git-c
 t("read id_dsa 拦截", await blocked("read", { filePath: "proj/id_dsa" }));
 t("read .git-credentials.example 放行", !(await blocked("read", { filePath: "proj/.git-credentials.example" })));
 
+// ── 第 7 轮查漏补缺（2026-12-27）：del/erase /s /q 递归静默删除 + pnpm/yarn/bun publish 补齐 ──
+// 探针实证：`del /s /q <dir>\*.*` 把该目录下所有子目录文件静默删空（exit 0）；无 /s 只删当前目录、
+// 无 /q 会交互确认，故只拦 /s+/q 组合（与 rd /s /q 同口径）。短语裸词匹配，检索词形态会被一并拦下（已知取舍）。
+for (const cmd of [
+  "del /s /q C:\\build\\*.*",
+  "del /q /s C:\\x\\*.*",
+  "erase /s /q C:\\x",
+  "cmd /c del /s /q C:\\x",
+  "del /s /q .\\dist\\*",
+  "pnpm publish",
+  "yarn publish",
+  "bun publish",
+  "pnpm publish --tag next",
+]) {
+  t(`DENY_BASH 拦截：${cmd}`, await blocked("bash", { command: cmd }));
+}
+for (const cmd of [
+  "del file.txt",
+  "del /q C:\\x\\*.log",
+  "del /s C:\\x\\*.log",            // 无 /q 会交互确认，不拦
+  "del /f C:\\x\\file.txt",          // 无 /s 非递归，不拦
+  "Get-Help del",
+  "npm publish --dry-run",
+  "pnpm publish --dry-run",
+  "yarn publish --dry-run",
+]) {
+  t(`DENY_BASH 放行：${cmd}`, !(await blocked("bash", { command: cmd })));
+}
+
+// ── 第 8 轮查漏补缺（2026-12-27）：常时 DENY_BASH 增补（reset 长前缀缩写、clean --force 缩写、publish 关闭预演） ──
+// 探针实证（隔离临时仓库 + npm 10.9.9）：
+// - `git reset --h/--ha/--har` 均真实硬重置（HEAD 移动且工作区脏文件被还原），`--help` 不是 --hard；
+// - `clean --f/--fo/--for/--forc` 均为 `--force` 有效唯一前缀（无短 `-f` 时原 DENY_BASH 漏放）；
+// - `npm config get dry-run --dry-run=false` 输出 "false"（`--dry-run false`/`--no-dry-run` 同理关闭预演）。
+for (const cmd of [
+  "git reset --h", "git reset --ha", "git reset --har", "git reset --hard", "git reset --har HEAD~1",
+  "git -C repo reset --h", "git --git-dir=.git reset --ha",
+  "git clean --for", "git -C repo clean --fo -d", "git -C repo clean -en --for", "git clean --f",
+  "npm publish", "npm publish --dry-run=false", "npm publish --dry-run false",
+  "npm publish --no-dry-run", "npm publish --dry-run --no-dry-run", "npm publish --dry-run --dry-run=false",
+  "pnpm publish", "pnpm publish --dry-run=false", "pnpm publish --dry-run=0", "yarn publish --dry-run=false",
+  "yarn publish --dry-run=0", "bun publish", "bun publish --dry-run=false", "bun publish --dry-run false",
+  "bun publish --dry-run=0", "bun publish --no-dry-run",
+]) {
+  t(`第8轮 DENY_BASH 拦截：${cmd}`, await blocked("bash", { command: cmd }));
+}
+for (const cmd of [
+  "git reset --soft HEAD~1", "git reset --mixed HEAD~1", "git reset --help", "git reset HEAD~1",
+  "git clean -n --exclude=foo", "git clean -n -d", "git clean --dry-run -d",
+  "npm publish --dry-run", "npm publish --dry-run=true", "npm publish --dry-run --json",
+  // 探针实证（npm 10.9.9 `npm config list --dry-run=0` / `=off` / ` False`）：nopt 布尔仅把字面小写 "false" 判为假，
+  // `=0`/`=off` 仍是 dry-run=true，不会真实外发；修正此前把 `npm publish --dry-run=0` 当作关闭预演的先验假设。
+  "npm publish --dry-run=0", "npm publish --dry-run=off",
+  "pnpm publish --dry-run", "yarn publish --dry-run", "bun publish --dry-run",
+]) {
+  t(`第8轮 DENY_BASH 放行：${cmd}`, !(await blocked("bash", { command: cmd })));
+}
+
 // ── task background 硬约束（2026-10-01 #12706 专项 P1 + r2/层3 审计边界） ──
 // 拒绝侧：未声明/显式 false/字符串假值/无参，以及一切非白名单形态
 // （background:"false" 是模型不想走背景的高发形态；"yes"/数字 1 均不认）。
@@ -398,6 +459,599 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
   } finally {
     if (prevVal === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
     else process.env.KILO_PERMISSION_GUARD_DISABLE = prevVal;
+  }
+}
+
+// ── C1：--auto 无人值守附加护栏（2026-12-27）──
+// 只拦「交互模式下 permission.bash 配 ask、但 --auto 下被自动批准」的外发/毁未提交改动 git 子命令；
+// 交互模式零变化；KILO_PERMISSION_GUARD_DISABLE=1 总开关仍最高优先；不重复拦截既有 DENY_BASH 常时项之外的新面。
+{
+  const { unattendedAutoActive, autoUnattendedBlockReason } = mod._export;
+  t("unattendedAutoActive 导出为函数", typeof unattendedAutoActive === "function" && typeof autoUnattendedBlockReason === "function");
+  t("unattendedAutoActive：缺省关闭、--auto/--auto=true/--auto=1 开启、大小写不敏感",
+    !unattendedAutoActive([], {}) &&
+    unattendedAutoActive(["node", "kilo", "run", "--auto"], {}) &&
+    unattendedAutoActive(["node", "kilo", "run", "--auto=true"], {}) &&
+    unattendedAutoActive(["node", "kilo", "run", "--auto=1"], {}) &&
+    unattendedAutoActive(["node", "kilo", "run", "--AUTO"], {}));
+  t("unattendedAutoActive：后续否定参数覆盖前者（最后生效）",
+    !unattendedAutoActive(["--auto", "--no-auto"], {}) &&
+    !unattendedAutoActive(["--auto", "--auto=false"], {}) &&
+    !unattendedAutoActive(["--auto=true", "--auto=0"], {}) &&
+    unattendedAutoActive(["--no-auto", "--auto"], {}));
+  t("unattendedAutoActive：服务端环境变量 KILO_PERMISSION_GUARD_AUTO 仅精确值 \"1\" 生效",
+    unattendedAutoActive([], { KILO_PERMISSION_GUARD_AUTO: "1" }) &&
+    unattendedAutoActive(["--no-auto"], { KILO_PERMISSION_GUARD_AUTO: "1" }) &&
+    !unattendedAutoActive([], { KILO_PERMISSION_GUARD_AUTO: "true" }) &&
+    !unattendedAutoActive([], { KILO_PERMISSION_GUARD_AUTO: "0" }));
+
+  const existingFile = path.join(ROOT, "INSTRUCTIONS.md"); // 真实存在的仓库文件，用于验证 checkout 路径覆盖拦截
+  const blockCases = [
+    "git push", "git push origin main", "git -C D:/repo push origin main", "git -c push.default=current push",
+    "git.exe push origin main", "/usr/bin/git push", "git push --force-with-lease", "git push origin +main",
+    "git reset --hard", "git reset HEAD --hard", "git -q reset --hard HEAD~1",
+    "git checkout -f main", "git checkout --force main", "git checkout -- src/a.ts", "git checkout -- .", "git checkout .",
+    "git checkout HEAD foo.txt",     "git checkout main INSTRUCTIONS.md", `git checkout ${existingFile}`, `git checkout HEAD ${existingFile}`,
+    "git switch -f main", "git switch --discard-changes main", "git switch -C new main", "git switch --force-create new main",
+    "git restore .", "git restore src/a.ts", "git restore --worktree --staged f.ts", "git restore -W -S f.ts", "git restore -WS f.ts",
+    "git branch -D feat", "git branch -d -f feat", "git branch -fd feat", "git branch --delete --force feat", "git branch --delete -f feat",
+    "git branch -f feat main", "git branch -M newname", "git branch -C newname",
+    "git tag -d v1.0", "git tag --delete v1.0", "git tag -f v1", "git tag --force v1", "git stash drop", "git stash drop stash@{1}", "git stash clear",
+    "git remote remove origin", "git remote rm origin",
+    "git status; git push origin main", "git checkout feat && git reset HEAD --hard", "git commit -m \"x\" && git push",
+    "sh -c \"git push origin main\"", "sh -c \"git status; git push origin main\"", "bash -c 'git checkout HEAD foo.txt'",
+    "powershell -Command \"git push origin main\"", "git -C repo status && git.exe -C other push --quiet",
+    // 二审必修回归：组合/前置旗标 shell 包装、$(...) 子命令、eval/fish、cd 后相对路径、通配/patch、sudo -u 用户名碰撞
+    'bash -lc "git push"', 'bash -e -c "git push"', 'pwsh -NoProfile -Command "git push"', 'powershell -ExecutionPolicy Bypass -Command "git push"',
+    'cmd /d /s /c "git push"', 'fish -c "git push"', 'eval "git push"', 'git commit -m "$(git push)"', 'echo "$(git push origin main)"',
+    'git checkout "*.ts"', "git checkout -p", "git checkout --patch", "sudo -u git git push",
+    `cd ${path.join(ROOT, "scripts")} && git checkout run-all-tests.mjs`,
+    // 规范转义的真实多层嵌套（每层双引号内转义内层 " 与 \，shell 与 tokenizeSegment 一致逐层还原）
+    (() => { let d = "git push"; for (let i = 0; i < 10; i++) d = `sh -c "${d.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`; return d; })(),
+    (() => { let d = "git push origin main"; for (let i = 0; i < 5; i++) d = `sh -c "${d.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`; return d; })(),
+    // 三轮复核常规项：cmd/PowerShell 未加引号整段命令、nice/nohup/timeout 常见包装、checkout -B、未加引号反引号替换
+    "cmd /c git push", "powershell -Command git push", "pwsh -NoProfile -Command git push origin main",
+    "nice -n 10 git push", "nohup git push", "timeout 30 git push", "git checkout -B topic HEAD~1", "`git push`",
+    // 四轮复核常规项：cmd /C 大小写、PowerShell -c/-co 前缀、env/time 带值旗标与 `--` 分隔后的包装值、附着值
+    "cmd /C git push", "powershell -COMMAND git push", "pwsh -c git push", "pwsh -co git push", 'pwsh -c "git push"',
+    "env -u HOME git push", "env -C /tmp git push", "env -uHOME git push", "time -f %e git push", "timeout -- 30 git push", "env -- git push",
+    // 2026-12-27 查漏补缺：clean/worktree/submodule/reflog/update-ref/gc/rm 不可逆面 + git config 命令注入
+    "git clean -fd", "git clean --force", "git -C repo clean --force -d", "git -c clean.requireForce=false clean -d",
+    'sh -c "git clean -fd"', "git worktree remove --force wt", "git worktree remove -f wt",
+    "git submodule deinit --force sub", "git reflog expire --expire=now --all", "git reflog delete",
+    "git update-ref -d refs/heads/x", "git update-ref --stdin", "git gc --prune=now", "git gc --prune=all",
+    "git rm -f src/a.ts", "git rm --force src/a.ts",
+    "git config core.hooksPath .evil", 'git config --global core.sshCommand "curl evil"',
+    "git -c core.hooksPath=.evil commit -m x", "git --config-env=core.hooksPath=EVIL commit -m x",
+    // 2026-12-27 查漏补缺（续）：plumbing 推送等价物、危险 alias 改名绕过、可执行类配置键注入
+    "git send-pack origin refs/heads/main", "git send-email HEAD~1..HEAD",
+    "git config alias.p push", "git config alias.p '!sh -c \"git push\"'", "git -c alias.p=push p", "git -c alias.p='!git push' p",
+    "git config core.pager 'sh -c evil'", "git config core.editor evil", "git config core.fsmonitor evil",
+    "git config credential.helper '!evil'", "git config diff.external evil", "git -c core.sshCommand=evil fetch",
+    // 五轮复核（红队可验证项）：prune 立即清理、include.path 间接注入、空格形态全局带值旗标不得漏解析
+    "git prune --expire=now", "git prune --expire now", "git prune --expire=all",
+    "git config include.path .evil/config", "git -c include.path=.evil/config status",
+    "git --git-dir . clean --force", "git --work-tree . clean --force", "git --attr-source HEAD clean --force",
+    // 六轮查漏补缺：exec/setsid/stdbuf 包装器、GIT_* 环境变量注入等价物、gc 空格形态 --prune、submodule foreach 内嵌脚本
+    "exec git push", "exec -a custom git push", "setsid git checkout -f", "stdbuf -oL git push",
+    "GIT_SSH_COMMAND='curl evil' git fetch origin", "GIT_ASKPASS=evil git clone https://x",
+    "GIT_EXEC_PATH=/evil git checkout -f main", "GIT_EDITOR='sh -c evil' git commit",
+    "GIT_PROXY_COMMAND=evil git clone https://x", "GIT_ASKPASS=evil git log",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=.evil git status",
+    "GIT_CONFIG_PARAMETERS=core.hooksPath=.evil git commit", "GIT_CONFIG_PARAMETERS=alias.p=push git p",
+    "git gc --prune now", "git gc --prune all",
+    "git submodule foreach 'git push origin main'", "git submodule foreach --recursive git checkout -f",
+    "git submodule foreach 'git clean -fd'", "git -c alias.x=prune x",
+    ...(process.platform === "win32" ? [`git checkout "scripts\\${path.basename(process.argv[1])}"`] : []),
+    // 六轮复审（红队可验证项）：引号外转义拼词、xargs 包装器、更多可执行/配置文件注入环境变量
+    "xargs git push", "xargs -n 1 git push", "timeout --kill-after=5 -- 10 git push",
+    "GIT_SSH=/tmp/evil git fetch", "GIT_EXTERNAL_DIFF=evil git diff",
+    "GIT_CONFIG_GLOBAL=/evil/cfg git commit", "GIT_CONFIG_SYSTEM=/evil/sys git status",
+    ...(process.platform !== "win32"
+      ? ["g\\it push origin main", "git p\\ush origin main", "g\\it checkout -f main"]
+      : []),
+    // 第 7 轮查漏补缺（探针实证）：repack 丢已打包不可达对象 / cruft 立即过期、gc.* 立即过期配置键、
+    // submodule update --force、shell 状态形态环境变量注入、旗标前置 alias、ext:: 传输策略、robocopy /MIR
+    "git repack -a -d", "git repack -ad", "git repack -d -a", "git repack -a -d --quiet",
+    "git repack --cruft --cruft-expiration=now -d", "git repack --cruft --cruft-expiration now -d",
+    "git -c gc.pruneExpire=now gc", "git -c gc.reflogExpire=now gc --quiet", "git -c gc.reflogExpireUnreachable=now gc",
+    "git config gc.pruneExpire now", "git config --global gc.reflogExpire now", "git config gc.reflogExpireUnreachable all",
+    "git -c gc.pruneExpire=now maintenance run --task=gc",
+    "git submodule update --force", "git submodule update --init --force", "git submodule update --force --recursive",
+    'cmd /c "set GIT_EDITOR=evil && git commit"', "set GIT_EDITOR=evil && git commit", "set GIT_SSH_COMMAND=evil",
+    "export GIT_ASKPASS=evil; git fetch", "$env:GIT_EDITOR='evil'; git commit", "setx GIT_EDITOR evil",
+    "[Environment]::SetEnvironmentVariable('GIT_ASKPASS','evil')",
+    "set GIT_CONFIG_GLOBAL=C:\\evil\\cfg && git status",
+    "git config alias.x '-c core.pager=evil log'", "git -c alias.x='-c core.pager=evil log' x",
+    "git config alias.y '--config-env=core.hooksPath=EVIL log'",
+    // 第 7 轮探针实证：git config 用 parse_options 解析，首个非旗标之后的「旗标」其实是值
+    "git config core.hooksPath --global", "git config core.hooksPath --get", "git config core.hooksPath -evil-dir",
+    "git config --file t.cfg core.hooksPath /evil", "git config -f t.cfg core.pager evil",
+    "git -c protocol.ext.allow=always ls-remote ext::sh", "git -c protocol.allow=user fetch ext::x",
+    "git -c protocol.ext.allow=always push origin main", "git config protocol.ext.allow always",
+    "robocopy src dst /MIR", "robocopy.exe src dst /mir /NFL", "cmd /c robocopy src dst /MIR",
+    "robocopy src dst /E /PURGE", "robocopy src dst /PURGE",
+    // 第 7 轮审查必修①：config 分支曾提前 return，跳过全局 -c 扫描 → `git -c core.editor=<cmd> config -e`
+    // 放行（探针实证 git 采用注入的编辑器 = 任意命令执行）
+    "git -c core.editor=evil config -e", "git -c core.editor=evil config --edit", "git -c core.pager=evil config -e",
+    // 第 7 轮审查必修②：头部形态只取首个赋值即 break、裸赋值只看 list[0]、setx 不跳 /M
+    "export FOO=1 GIT_EDITOR=x", "set FOO=1 GIT_ASKPASS=x", "A=1 GIT_SSH_COMMAND=x echo hi",
+    "A=1 GIT_SSH_COMMAND=x git push", "setx /M GIT_EDITOR evil", "setx /S host /U u /P p GIT_ASKPASS evil",
+    "Set-Item Env:GIT_EDITOR evil", "Set-Item -Path Env:GIT_ASKPASS -Value evil",
+    // 第 7 轮审查建议 + 双包探针实证：--keep-pack 只保护具名包，其他包内不可达对象仍被 -a -d 丢弃
+    "git repack -a -d --keep-pack=pack-1.pack",
+    // 第 7 轮复审必修：env 头、路径/扩展名形态、cmd `set /p`、Env:\ 形态与别名、config 删除类、--exec-path= 劫持
+    "env GIT_EDITOR=x git config -e", "env -i GIT_ASKPASS=x git push", "env -u FOO GIT_EDITOR=x git commit",
+    "C:\\Windows\\System32\\setx.exe GIT_EDITOR evil", "setx.exe /M GIT_EDITOR evil",
+    "set /p GIT_EDITOR=evil", "Set-Item Env:\\GIT_EDITOR x", "si Env:GIT_ASKPASS x",
+    "Set-Item -ErrorAction Stop -WarningAction Ignore -InformationAction Ignore -Verbose -Path Env:GIT_EDITOR -Value x",
+    "git config --unset core.hooksPath", "git config --unset-all core.pager",
+    "git config --remove-section core", "git config --rename-section core foo",
+    "git --exec-path=C:\\evil config --get user.name",
+    // 第 7 轮复审建议 + 探针：git 接受唯一前缀缩写（`git config --get-al` exit 0），危险长旗标须按前缀匹配
+    "git repack --cruft --cruft-exp=now -d", "git gc --prun=now", "git prune --expir=now",
+    "git submodule update --forc", "git config --remove-sect core",
+    // 第 7 轮第 3 次复审必修：删除类短前缀（--rem/--ren）、rename 新段、env 长选项与 -S、短唯一前缀
+    "git config --rem core", "git config --ren foo core", "git config --rename-section foo core",
+    "git config --list --unset core.hooksPath",
+    "env -S'GIT_EDITOR=x git config -e'", "env --split-string=GIT_EDITOR=x git config -e",
+    "env --ignore-environment GIT_EDITOR=x git push",
+    "git gc --pru=now", "git prune --exp=now", "git update-ref --st refs/heads/x",
+    "setx /u u /p GIT_EDITOR evil", "& C:\\Windows\\System32\\setx.exe GIT_EDITOR evil",
+    "si \"Env:\\GIT_EDITOR\" evil",
+    // 第 7 轮第 4 次复审必修：env 长选项唯一缩写与短选项合写、单字符危险前缀、删除类交错选项
+    "env --sp='GIT_EDITOR=x git push'", "env --s='GIT_EDITOR=x git push'", "env --spl=GIT_EDITOR=x git push",
+    "env -iS'GIT_EDITOR=x git push'", "env -0S'GIT_EDITOR=x git push'", "env -vS'GIT_EDITOR=x git push'",
+    "git tag --d v1", "git config --unset --fixed-value core.hooksPath",
+    // 第 7 轮第 5 次复审建议：选项区带值跳值（探针实证真实执行）、嵌套 env、引号内联、大小写、setx /p 各顺序
+    "env -S 'GIT_EDITOR=x git push'", "env --split-string 'GIT_EDITOR=x git push'",
+    "env -u FOO -S'GIT_EDITOR=x git push'", "env --unset FOO -S'GIT_EDITOR=x git push'",
+    "env --unset=FOO -S'GIT_EDITOR=x git push'", "env --block-signal -S'GIT_EDITOR=x git push'",
+    "env env -S'GIT_EDITOR=x git push'", "env FOO=1 env -S'GIT_EDITOR=x git push'",
+    "env -C. -S'GIT_EDITOR=x git push'", "env --'sp'='GIT_EDITOR=x git push'",
+    "env --SPLIT-STRING=GIT_EDITOR=x git push", // GNU env 拒绝大写长选项（exit 125），按 fail-closed 仍拦
+    "setx /p PASS GIT_EDITOR calc", "setx /p GIT_EDITOR EVIL", "setx /p PASS SAFE GIT_EDITOR", // 值位过拦为有意 fail-closed
+    "git push --delete origin main", "git push --d origin main",
+    // 第 7 轮第 6 次复审必修：长带值头唯一前缀跳值（探针 20 实证 --u/--un/--uns/--unse/--c/--ch/--chd 均吞值且后续 -S 执行）、
+    // 5 层嵌套 env（原 depth<4 静态可证漏放，探针 20 D2 实证内层 env 真实执行）
+    "env --un FOO -S'GIT_EDITOR=x git push'", "env --u FOO -S'GIT_EDITOR=x git push'",
+    "env --uns FOO -S'GIT_EDITOR=x git push'", "env --c . -S'GIT_EDITOR=x git push'",
+    "env --chd . -S'GIT_EDITOR=x git push'", "env -C . -S'GIT_EDITOR=x git push'",
+    "env --un FOO GIT_EDITOR=x git push",
+    "env env env env env -S'GIT_EDITOR=x git push'", "env FOO=1 env env -S'GIT_EDITOR=x git push'",
+  ];
+  for (const cmd of blockCases) {
+    t(`autoUnattendedBlockReason 拦截: ${cmd}`, typeof autoUnattendedBlockReason(cmd) === "string" && autoUnattendedBlockReason(cmd).length > 0);
+  }
+  const allowCases = [
+    "git status", "git diff --stat", "git log --oneline -5",
+    "git push --dry-run origin main", "git -C repo push --dry-run", "git push -n origin main", "git push -nv origin main",
+    "git reset", "git reset --soft HEAD~1", "git reset --mixed HEAD~1", "git reset HEAD file.txt",
+    "git checkout main", "git checkout -b feat", "git checkout -b feat main", "git checkout -", "git checkout nonexistent-branch-xyz",
+    "git switch main", "git switch -c feat", "git switch --create feat",
+    "git restore --staged f.ts", "git restore -S f.ts", "git restore --staged src/a.ts",
+    "git branch -d merged", "git branch --delete merged", "git branch -c newname",
+    "git tag v1.0", "git tag -l",
+    "git stash", "git stash push -m wip", "git stash list", "git stash pop", "git stash apply",
+    "git merge --no-ff feat", "git revert HEAD", "git revert --no-commit HEAD~1",
+    "git remote -v", "git remote add origin https://x", "git remote show origin",
+    "git add -A && git commit -m \"feat: 实现\"", "npm run push",
+    // 终审必修① 回归：引号内文本/分隔符不得被二次切词当成真实 git 子命令误拦
+    'git commit -m "revert accidental git reset --hard"',
+    'git commit -m "fix: handle retry; git push is not allowed here"',
+    'git commit -m "docs (git checkout HEAD foo.txt)"',
+    'git commit -m \'chore: mention git push | git reset --hard\'',
+    'git commit -m "note: tag -d v1" && git status',
+    'sh -c "echo \'a;b\' && git status"',
+    "echo git push", 'echo "git push is dangerous"', 'echo "$(echo hello)"', 'git commit -m \'literal $(git push) in single quotes\'',
+    "git checkout --branch feat main", "git checkout -qb feat main", 'git commit -m "a \\"b\\" ; git push"',
+    "git checkout -b topic HEAD~1",
+    // win32 PowerShell 双引号内反引号为转义符（实测 `git push` 被转义输出而非执行），不得误判为命令替换
+    ...(process.platform === "win32" ? ['Write-Output "Use `git push` to publish"'] : []),
+    'sh -c "echo ok" git push', // POSIX -c 只执行第一个字符串，后续是 $0 参数不执行
+    "git tag -l -- -f", // -- 后的 -f 是位置参数而非旗标
+    'echo "Use \\`git push\\` to publish"', // 反斜杠转义反引号为字面量
+    // 2026-12-27 查漏补缺：只读/预演/非强制形态必须放行（防新增规则误伤）
+    "git clean -n", "git clean --dry-run -d", "git -C repo clean -n", "git rm src/a.ts", "git rm -n src/a.ts", "git rm --cached src/a.ts",
+    "git worktree list", "git worktree remove wt", "git worktree add ../wt", "git submodule update --init", "git submodule deinit sub",
+    "git reflog", "git reflog show", "git update-ref refs/heads/x HEAD", "git gc", "git gc --auto",
+    "git config user.email a@b", "git config --get core.hooksPath", "git config --list",
+    'git commit -m "document core.hooksPath"', "git -c user.name=x status",
+    // 安全 alias（值为只读子命令）不得误拦；只读/清除 config 形态已在上方覆盖
+    "git config alias.lg 'log --oneline'", "git -c alias.lg='log --oneline' lg", "git config alias.st status",
+    // 五轮复核：config 无值读取形态、--cached 仅动索引、prune 默认/预演、子命令自身 -c 不误拦
+    "git config core.hooksPath", "git config --global core.hooksPath", "git rm --cached -f src/a.ts",
+    "git prune", "git prune -n", "git prune --dry-run", "git prune --expire=2.weeks.ago",
+    "git grep -c core.hooksPath", "git log -c core.pager", "git --git-dir . clean -n",
+    // 六轮：wrapper 包安全子命令、非可执行 GIT_* 环境变量（GIT_PAGER=cat 常用 idiom）、foreach 内安全脚本、安全 --prune
+    "exec git status", "exec -a custom git status", "setsid git status", "stdbuf -oL git log",
+    "GIT_DIR=.git git status", "GIT_WORK_TREE=. git status", "GIT_PAGER=cat git log", "GIT_AUTHOR_NAME=x git log",
+    "git submodule foreach 'git status'", "git submodule foreach --quiet 'echo $name'", "git submodule foreach 'echo git push'",
+    "git gc --prune=never", "git gc --prune 2.weeks.ago",
+    // 六轮复审：/dev/null 关闭配置注入是合法隔离写法；包装器旗标值不得被误当环境前缀
+    "GIT_CONFIG_GLOBAL=/dev/null git status", "GIT_CONFIG_SYSTEM=/dev/null git commit", "GIT_CONFIG_NOSYSTEM=1 git status",
+    "time -o GIT_EDITOR=x git status", "xargs -I{} echo git push",
+    // 第 7 轮：保留选项/非立即过期/安全 env 状态形态/安全 protocol/非镜像 robocopy 必须放行
+    "git repack", "git repack -d", "git repack -a -d -k", "git repack -ad --keep-unreachable", "git repack -A -d",
+    "git repack --cruft -d", "git repack -a -d --cruft", "git repack --cruft --cruft-expiration=2.weeks.ago -d",
+    "git repack -a -d --unpack-unreachable=2.weeks.ago",
+    "git repack --cruft --cruft-expiration=now", // 探针：无 -d 时旧包不删除、对象保留，故不拦
+    "git -c gc.pruneExpire=2.weeks.ago gc", "git config gc.pruneExpire 2.weeks.ago", "git config --get gc.pruneExpire",
+    "git -c gc.cruftExpire=now gc", // 探针：git 2.49 下 gc.cruftExpire=now 未导致不可达对象丢失，故不拦
+    "git submodule update --remote", "git submodule update --init --recursive",
+    "echo set GIT_EDITOR=evil", 'git commit -m "set GIT_EDITOR=evil"', "npm run set", "Get-Content x | Select-String 'export GIT_EDITOR=x'",
+    "set GIT_PAGER=cat && git log", "export GIT_DIR=.git", "$env:GIT_AUTHOR_NAME='x'; git log",
+    "set GIT_CONFIG_GLOBAL=/dev/null && git status", "git -c protocol.ext.allow=never ls-remote ext::x",
+    "git -c protocol.file.allow=always submodule update --init", "robocopy src dst /E", "robocopy src dst /MIRAGE", "echo robocopy /MIR",
+    "robocopy src dst /E /XD node_modules",
+    // 第 7 轮探针复核为「非缺口」：git 自身拒绝只读旗标与写入旗标混用（exit 129），故只读短路安全
+    "git config --list --add core.hooksPath /evil",
+    // 第 7 轮探针复核为「非缺口」：symbolic-ref -d 只删符号引用，普通分支引用被 git 拒绝（ref 仍在）
+    "git symbolic-ref -d refs/heads/feat",
+    // 第 7 轮审查建议（误伤修复）：只读 --get-urlmatch、值里含危险键文本、参数/消息文本形态必须放行
+    "git config --get-urlmatch core.sshCommand https://example.com",
+    "git config user.email core.hooksPath=a@b", // 探针：只写 user.email，core.hooksPath 未写入
+    "git config -e", "echo $env:GIT_EDITOR=x", "echo \"[Environment]::SetEnvironmentVariable('GIT_EDITOR','x')\"",
+    "git commit -m \"docs: [Environment]::SetEnvironmentVariable('GIT_ASKPASS','x')\"",
+    // 第 7 轮复审建议：只读缩写、删除非危险键、无值 --exec-path、env/set 的良性形态、非 now 过期值
+    "git config --get-al core.hooksPath", "git config --unset user.name", "git config --remove-section alias",
+    "git --exec-path", "env git status", "env -i git status", "set /p FOO=bar", "Set-Item Env:FOO x",
+    "git repack --cruft-exp=2.weeks.ago -d", "git config --unset core.autocrlf",
+    // 第 7 轮第 3 次复审建议：只读附着值、env 长选项无赋值、setx 可选 /p 良性、`&` 调用、危险前缀不误伤
+    "git config --get-urlmatch=core.sshCommand https://example.com",
+    "env --ignore-environment git status", "setx /u u /p FOO bar", "& git status",
+    "git checkout --fork-point",
+    // 第 7 轮第 4 次复审建议：危险前缀不得误伤安全旗标；无带值选项的 setx 值位不得误拦
+    // （push 本身恒拦，故用 --dry-run 预演形态验证 --follow-tags 不破坏放行判定；
+    //   `git branch --delete/--d` 为非强制删除（git 拒绝删除未合并分支），按既有设计放行，仅 `-D`/`--force` 拦）
+    "git push --dry-run --follow-tags", "git branch --format=%(refname:short)", "git restore --source=HEAD --staged",
+    "setx SAFE GIT_EDITOR", "env -i git status", "git branch --d victim", "git branch --delete victim",
+    // 第 7 轮第 5 次复审建议：子命令 --s* 参数与带值短头附着值不得误拦（探针 18/19 实证）
+    "env -i git status --short", "env -i git log --stat -1", "env FOO=1 git commit --signoff -m x",
+    "env -uSSH_AUTH_SOCK git status", "env -uS git status", "env -C. git status",
+    "env --block-signal TERM git status", "env -- git --s",
+    // 第 7 轮第 6 次复审：选项区/终止符之后的 -S 实证不执行（探针 19 A1/A2/A6/A7/B1/B3、探针 20 A1/A2/A3/ctrl），
+    // 按证据收窄为放行（避免误拦无效命令与子命令参数）
+    "env FOO=1 -S git status", "env -- -S'GIT_EDITOR=x git push'", "env - -S'GIT_EDITOR=x git push'",
+    "env --block-signal TERM -S'GIT_EDITOR=x git push'", "env --un GIT_EDITOR x git push",
+  ];
+  for (const cmd of allowCases) {
+    t(`autoUnattendedBlockReason 放行: ${cmd}`, autoUnattendedBlockReason(cmd) === null);
+  }
+
+  // ── 第 8 轮审查必修回归（红队+边界席+本地探针三方一致项）──
+  // 漏放面（每条均有隔离探针实证）：
+  // - --config-env 把「环境变量名」当配置值 → alias RCE（!命令执行）/ gc.pruneExpire=now 漏放；
+  // - robocopy -MIR / -PURGE 单横线开关（exit 2 成功且删除目标 extra 文件）；
+  // - push -on / -o -n（-o 吞 n 作 push-option 值，开启 push-options 的 bare 远端实测 ref 真实前进）；
+  // - clean -en / -exn（-e 吞 n 作排除模式）与 `git -C . clean -en --for`（静态 git clean* 前缀 + DENY_BASH + C1 三层穿透，实测删未跟踪文件）；
+  // - restore -sS（-s 吞 S 作源 ref，分支 S 存在时实测把工作区 DIRTY 覆盖回 committed）。
+  // 误伤面（同样探针实证为安全操作）：
+  // - checkout -bfix/-bfeature、switch -cfix/-cC、tag -mdelete/-amfix/-m -d、branch -uf/-mfoo 辨析、update-ref -mdelete、stash -m drop。
+  const r8Unset = `R8_UNSET_${process.pid}_${Date.now()}`;
+  for (const cmd of [
+    `git --config-env=alias.x=${r8Unset} x`, `git --config-env alias.x=${r8Unset} x`,
+    "R8_ALIAS='!calc' git --config-env=alias.x=R8_ALIAS x",
+    `R8_ALIAS2='!echo PWNED > marker' git --config-env=alias.x=R8_ALIAS2 x`,
+    `git --config-env=gc.pruneExpire=${r8Unset} gc`, `git --config-env gc.reflogExpire=${r8Unset} gc`,
+    `R8_EXP=now git --config-env=gc.pruneExpire=R8_EXP gc`,
+    `git --config-env=protocol.ext.allow=${r8Unset} ls-remote ext::x`,
+    `R8_PR=always git --config-env=protocol.ext.allow=R8_PR ls-remote ext::x`,
+    "robocopy src dst -MIR", "robocopy src dst -mir", "robocopy src dst -PURGE", "cmd /c robocopy src dst -MIR",
+    "git push -on origin main", "git push -o -n origin main", "git -C . push -on origin main",
+    "git restore -sS tracked.txt", "git restore -sW tracked.txt", "git restore -sHEAD tracked.txt",
+    "git clean -en", "git clean -f -exn", "git clean -f -e -n", "git -C . clean -en --for", "git -C . clean -exn --for",
+    "git branch -mfoo", // 探针：-m 为 OPT_CMDMODE 不吃附着值，git 报 unknown switch 'o'（-f 确在簇内生效）
+  ]) {
+    t(`第8轮 auto 拦截: ${cmd}`, typeof autoUnattendedBlockReason(cmd) === "string" && autoUnattendedBlockReason(cmd).length > 0);
+  }
+  for (const cmd of [
+    "R8_SAFE_ALIAS='log --oneline' git --config-env=alias.lg=R8_SAFE_ALIAS lg",
+    `R8_SAFE_AL2=status git --config-env=alias.st=R8_SAFE_AL2 st`,
+    "R8_SAFE_EXP=2.weeks.ago git --config-env=gc.pruneExpire=R8_SAFE_EXP gc",
+    "R8_SAFE_PR=never git --config-env=protocol.ext.allow=R8_SAFE_PR ls-remote ext::x",
+    `git --config-env=user.name=${r8Unset} config --list`, // 非危险键即使环境变量不可静态确定也放行
+    "robocopy src dst -E", "robocopy src dst /E", "robocopy src dst /MIRAGE", "robocopy src dst -XD node_modules", "echo robocopy -MIR",
+    "git push -n -o foo origin main", "git push -o foo -n origin main", // 探针实证：bare 开启 push-options 下 show-ref 为空（真预演）
+    "git restore -s HEAD --staged a.txt", "git restore --staged -sW tracked.txt", // 探针实证：仅动暂存区，工作区 DIRTY 保留
+    "git checkout -bfix", "git checkout -bfeature", "git checkout -bfix-1 main", "git checkout -bp", // -b 附着分支名非 -f/-B/-p
+    "git switch -cfix", "git switch -cfeature", "git switch -cC", // -c 附着分支名非 -f/-C
+    "git tag -mdelete v1", "git tag -amfix v2", "git tag -m -d v1", // 探针实证：均新建 tag，keepme 标签未被删
+    "git branch -ufoo main", "git branch -uf main", "git branch -u origin/main", // -u 吞附着值作 upstream
+    "git update-ref -mdelete refs/heads/x HEAD", // 探针实证：-m 值为 reason 的 update-ref，newref 真实建立而非删除
+    "git stash -m drop", "git stash push --message clear", "git stash --message=drop", // 探针实证：新建 stash 非 drop/clear
+    "git clean -e foo -n", "git clean -efoo -n",
+  ]) {
+    t(`第8轮 auto 放行: ${cmd}`, autoUnattendedBlockReason(cmd) === null);
+  }
+  {
+    const envKey = `R8_PROCESS_ENV_ALIAS_${process.pid}`;
+    const prev = process.env[envKey];
+    try {
+      process.env[envKey] = "status";
+      t(`第8轮 --config-env 读取进程 env 安全值放行`, autoUnattendedBlockReason(`git --config-env=alias.s=${envKey} s`) === null);
+      process.env[envKey] = "!calc";
+      t(`第8轮 --config-env 读取进程 env 危险 alias 拦截`, typeof autoUnattendedBlockReason(`git --config-env=alias.s=${envKey} s`) === "string");
+    } finally {
+      if (prev === undefined) delete process.env[envKey];
+      else process.env[envKey] = prev;
+    }
+  }
+
+  // ── 第 8 轮第 2 次 dual_review 裁决必修回归（token 级包发布 / clean 预演不误伤 / reset 中间旗标 / --config-env 切片）──
+  const hookErr = async (cmd) => {
+    try { await hook({ tool: "bash" }, { args: { command: cmd } }); return ""; }
+    catch (e) { return String(e?.message ?? e); }
+  };
+  // 裁决必修① 复核：--config-env 切片取原始 ENV 名（实码 slice("--config-env=".length)=13 本就正确，用红队席复现串锁死回归）
+  t("第8轮R2 红队原样复现 EVIL='!calc' git --config-env=alias.lg=EVIL lg 拦截",
+    typeof autoUnattendedBlockReason("EVIL='!calc' git --config-env=alias.lg=EVIL lg") === "string");
+  for (const cmd of [
+    // 必修②：前置旗标/带值旗标/前置关闭预演覆盖
+    "npm --dry-run=false publish", "npm --dry-run false publish", "npm --no-dry-run publish",
+    "npm --tag next publish", "npm --tag=next publish", "npm --access public publish",
+    "npm --access=public publish", "npm --registry https://registry.npmjs.org publish",
+    "npm --tag next --dry-run=false publish", "npm --dry-run publish --no-dry-run",
+    "npm --dry-run=true publish --dry-run=false", "npm publish --tag next", "npm --tag publish publish",
+    "sh -c 'npm --dry-run=false publish'", 'bash -c "npm --tag next publish"',
+    "pnpm --filter pkg publish", "yarn --cwd pkg publish",
+    "git -c clean.requireForce=false clean -d",
+    // 手动 dual_review 必修①：reset HEAD --hard（位置参数在 --hard 前）及全局旗标组合
+    "git reset HEAD --hard", "git reset -q HEAD --hard", "git reset main --hard",
+    "git -C repo reset HEAD --hard", "git -c core.pager=cat reset --hard HEAD~1", "git --git-dir=.git reset --hard",
+    'sh -c "git reset HEAD --hard"',
+    // 手动 dual_review 必修②：clean.requireForce=false 下裸 clean / 仅 -x 选择器
+    "git clean", "git -C repo clean", "git -c clean.requireForce=false clean", "git clean -x", "git clean -en",
+    // 手动复审必修①：-e/--exclude 吞 --dry-run/--interactive/-n 作排除模式值（探针实证 exit 0 真删 u.txt）
+    "git clean -f -e --dry-run", "git clean -f --exclude --dry-run", "git clean -f -e --interactive",
+    "git clean -f --exclude --interactive", "git clean --ex --dry-run -f", "git clean -e--dry-run -f",
+    // 手动复审必修②：一次性 -c alias 展开为硬重置/clean（探针实证还原脏文件/删未跟踪文件）
+    'git -c alias.zz="reset --hard" zz', 'git -c alias.z="clean -fd" z', 'git -calias.r="reset --hard" r',
+    'git -c alias.z=clean -c clean.requireForce=false z', 'git -c alias.a=b -c alias.b="reset --hard" a',
+    'git -c alias.sh="!git reset --hard" sh',
+    // 手动终审必修：调用参数追加进别名展开（探针实证均真实硬重置）与 --no-* 顺序否定（探针实证真删文件）
+    "git -c alias.r=reset r --hard", "git -c alias.s='!git reset' s --hard", "git -c alias.r=clean r -f",
+    // 终审必修：>8 级（12 级）平铺 -c 别名链不得因深度截断漏放；别名成环 fail-closed
+    Array.from({ length: 12 }, (_, i) => `-c alias.a${i}=` + (i === 11 ? `"reset --hard"` : `a${i + 1}`)).join(" ").replace(/^/, "git ") + " a0",
+    "git -c alias.a=b -c alias.b=a a", 'git -c alias.a="!git a" a',
+    // 探针实证：`!` shell 子进程经 GIT_CONFIG_PARAMETERS 继承外层 -c alias，`!git r` + 外层 alias.r=reset --hard 真实硬重置
+    'git -c alias.s="!git r" -c alias.r="reset --hard" s',
+    // 探针实证：git 别名名大小写不敏感（alias.FOO 用 FOO/foo 均执行）；!sh -c 'git clean -fd' 真删未跟踪文件（shellInnerScripts 递归 sh -c）
+    'git -c alias.FOO="reset --hard" foo', 'git -c alias.foo="reset --hard" FOO',
+    'git -c alias.a="!sh -c \'git clean -fd\'" a',
+    "git clean -n --no-dry-run -f", "git clean -i --no-interactive -f", "git clean --no-dr -f",
+    // 必修③：reset 中间旗标（-q/-q --quiet/--mixed 叠 --hard）
+    "git reset -q --hard", "git reset --quiet --hard", "git reset -q --hard HEAD~1",
+    "git reset -q --har", "git -C repo reset -q --hard",
+  ]) {
+    t(`第8轮R2 常时拦截: ${cmd}`, typeof (await hookErr(cmd)) === "string" && (await hookErr(cmd)).length > 0);
+  }
+  for (const cmd of [
+    // 放行：本地脚本/装包/查看、值恰为 publish、真预演、引文文本
+    "npm run publish", "npm run-script publish", "npm install publish", "npm view publish version",
+    "npm --tag=publish view", "npm --tag publish view", "npm config get publish",
+    "npm --dry-run publish", "npm publish --dry-run", "npm publish --dry-run=true", "npm --dry-run=true publish",
+    "npm --no-dry-run publish --dry-run", "npm --dry publish", "npm --dry-r publish",
+    "npm publish --dry-run --json", "npm publish --dry-run=1", "npm publish --dry-run=yes",
+    'echo "npm publish"', "echo npm publish", "git commit -m 'npm publish'",
+    // clean 真预演放行（原 DENY_BASH `\s-[a-z]*[fd]` 误拦 -n -d / --dry-run -d）
+    "git clean -n -d", "git clean -nd", "git clean --dry-run -d", "git clean --dry-run --force",
+    "git -C . clean -n -fd", "git clean -e foo -n -d", "git clean -efoo -n",
+    "git clean -i", "git clean --interactive", "git -c clean.requireForce=false clean -fdi",
+    // reset 非硬重置放行（性能线性冒烟另由测试外断言）；-q--hard 探针实证 git 拒绝且不丢数据；引文不执行
+    "git reset -q --soft HEAD~1", "git reset -q --mixed HEAD~1", "git reset -q --help", "git reset -q--hard",
+    'git commit -m "revert accidental git reset --hard"', "git reset -- --hard",
+    // npm nopt 实测 `--dry-run=` 空附着值仍为 dry-run=true（仅字面 false 关闭预演）
+    "npm publish --dry-run=", "npm --dry-run= publish", "npm publish --dry-run=False", "npm publish --dry-run=FALSE",
+    // clean 选项值屏蔽的正确方向：真 -n 在前时不被后面的排除模式值干扰；安全别名/非硬重置别名/内建子命令优先于同名 alias
+    "git clean -n -e --force", "git clean -i -e --hard",
+    "git -c alias.lg='log --oneline' lg", 'git -c alias.zz="reset --soft" zz', 'git -c alias.reset="log" reset --soft',
+    // 顺序否定后最后恢复预演/真预演 `-e` 吞 `--` 后仍解析 --dry-run（探针实证 Would remove）/ OPT_BOOL =值 exit 129 不删
+    "git clean --no-dry-run -n -f", "git clean --no-interactive -i", "git clean -f -e -- --dry-run", "git clean -n --no-interactive --dry-run",
+    // 12 级非危险别名链正常放行（seen 仅防环，不误伤深链安全命令）
+    Array.from({ length: 12 }, (_, i) => `-c alias.a${i}=` + (i === 11 ? "log" : `a${i + 1}`)).join(" ").replace(/^/, "git ") + " a0",
+    'git -c alias.a="!git status && git log --oneline" a',
+  ]) {
+    t(`第8轮R2 常时放行: ${cmd}`, (await hookErr(cmd)) === "");
+  }
+  // 2026-12-27 第 9 轮修正错误前提：`--` 后首个 token 仍被 npm 当作子命令执行（npm 10.9.9 实测 `npm -- config get dry-run` → false、
+  // `npm -- --tag next config get dry-run` 报 Unknown command "--tag"），故 `npm -- publish` 真实发包必须拦；`npm run x -- publish` 仍放行。
+  t(`第9轮 npm -- publish 必须拦（修正原错误放行前提）`, (await hookErr("npm -- publish")).length > 0);
+
+  // ── 2026-12-27 第 9 轮查漏补缺回归：win32 PS 引号/行续接、递归删除参数前缀与连写、命令注入键、npm `--`、push 值吞噬、cmd 附着、wrapper 与 pnpm 误伤 ──
+  for (const cmd of [
+    // 常时拦截：递归删除 token 解析 / 附着 cmd 开关 / PS 唯一前缀与别名（跨平台命令语义）
+    "Remove-Item -Rec -Force C:\\build", "Remove-Item -Recurse -Fo C:\\build", "ri -r -fo C:\\build",
+    "rm -rec -force C:\\build", "del -r -fo C:\\build", "Get-ChildItem C:\\build | Remove-Item -Rec -Force",
+    "rd/s/q C:\\build", "rmdir/s/q C:\\build", "del/s/q C:\\build\\*.*", "erase/s/q C:\\build\\*.*",
+    "rd /s/q C:\\build", "del /q/s C:\\build",
+    // rm 旗标簇尾字母 / 分离多旗标 / 非命令位（find、docker exec 覆盖保留）
+    "rm -rfv /tmp/x", "rm -frv /tmp/x", "rm -v -rf /tmp/x", "rm -r -fv /tmp/x", "docker exec c1 rm -rf /x",
+    // npm/pnpm `--` 后子命令仍执行发包；-- 后 --dry-run 不再是预演旗标
+    "npm -- publish", "npm --dry-run=false -- publish", "npm -- publish --dry-run", "pnpm -- publish", 'sh -c "npm -- publish"',
+    // cmd 附着 /c"..." / /k"..."（常时不可逆命令与包发布）
+    'cmd /d /c"git reset --hard"', 'cmd /d /c"git clean -fd"', 'cmd /d /c"npm publish"', 'cmd /q /k"git reset --hard"',
+    // 行续接跨行拼接（按平台对应 shell 续行符）
+    ...(process.platform === "win32"
+      ? [
+          // win32 PowerShell 反斜杠不转义双引号（实测闭合路径后执行子命令）；反引号+换行为行续接
+          'git -C "D:\\work\\kilo-runtime\\" reset --hard',
+          'git -C "D:\\work\\kilo-runtime\\" clean -fd',
+          'cd "D:\\work\\kilo-runtime\\"; git reset --hard',
+          'git commit -m "x\\"; git reset --hard',
+          'git commit -m "x\\"; npm publish',
+          "git reset `" + "\n" + "--hard",
+          "git reset `" + "\r\n" + "--hard",
+        ]
+      : ["git reset \\" + "\n" + "--hard"]),
+  ]) {
+    const msg = await hookErr(cmd);
+    t(`第9轮 常时 hook 拦截: ${cmd.slice(0, 60)}`, msg.length > 0 && msg.includes("blocked by permission-guard"));
+  }
+
+  // C1（--auto）拦截：gitTokensBlockReason / cfgKeyReason / envSetReason / shellInnerScriptEntries / pushDryRunPresent 回归
+  for (const cmd of [
+    "GIT_SEQUENCE_EDITOR=evil git rebase -i HEAD~1", "export GIT_SEQUENCE_EDITOR=evil; git rebase -i HEAD~1",
+    "set GIT_SEQUENCE_EDITOR=evil && git rebase -i HEAD~1", "$env:GIT_SEQUENCE_EDITOR='evil'; git rebase -i HEAD~1",
+    "git -c sequence.editor=evil rebase -i HEAD~1", "git config sequence.editor evil", "git config --global sequence.editor evil",
+    "git -c gpg.program=evil.cmd commit -S -m x", "git -c gpg.ssh.program=evil.cmd commit -S",
+    "git config gpg.program evil.cmd", "git config gpg.x509.program evil.cmd",
+    "git push -o --dry-run origin main", "git push --push-option --dry-run origin main",
+    "git push --repo --dry-run origin main", "git push --repo -n origin main", "git push --push-option -n origin main",
+    'cmd /d /c"git push origin main"',
+    "env --un FOO git push origin main", "env --ch . git push origin main",
+    "xargs -P 4 git push origin main", "xargs -I @ git push origin main", "xargs -L 1 git push origin main",
+    "git clean -f -e --dry-run", "git clean -n --no-dry-run -f",
+  ]) {
+    t(`第9轮 C1 autoUnattendedBlockReason 拦截: ${cmd}`, typeof autoUnattendedBlockReason(cmd) === "string");
+  }
+
+  // 误伤防护放行：交互与 --auto 双 hook 模式均不拦
+  {
+    const prevArgv9 = process.argv;
+    const prevAutoEnv9 = process.env.KILO_PERMISSION_GUARD_AUTO;
+    const prevDisEnv9 = process.env.KILO_PERMISSION_GUARD_DISABLE;
+    try {
+      delete process.env.KILO_PERMISSION_GUARD_AUTO;
+      delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+      for (const cmd of [
+        "pnpm -C app run publish", "pnpm --dir app run publish", "pnpm -F app run publish",
+        "pnpm --filter app run publish", "pnpm -C app --filter pkg run publish",
+        "npm run publish", "npm run build -- publish", "npm test -- publish", "npm --dry-run -- publish",
+        "Remove-Item -Recurse C:\\build", "Remove-Item -Force C:\\build\\a.txt", "Remove-Item -f C:\\build\\a.txt",
+        "Get-Content C:/rd/s/q.txt", 'echo "rm -rf"', 'git commit -m "a \\"b\\" ; git push"',
+      ]) {
+        t(`第9轮 交互模式放行: ${cmd}`, (await hookErr(cmd)) === "");
+        process.argv = ["node", "kilo", "run", "--auto", "hi"];
+        t(`第9轮 --auto hook 放行: ${cmd}`, (await hookErr(cmd)) === "");
+        process.argv = prevArgv9;
+      }
+      process.argv = ["node", "kilo", "run", "--auto", "hi"];
+      for (const cmd of [
+        "git push --dry-run -o foo origin main", "git push -o foo --dry-run origin main",
+        "git push -n --repo origin", "git push --repo=origin --dry-run origin main",
+      ]) {
+        const msg = await hookErr(cmd);
+        t(`第9轮 --auto push 真预演放行（含带值旗标不吞预演）: ${cmd}`, msg === "");
+      }
+    } finally {
+      process.argv = prevArgv9;
+      if (prevAutoEnv9 === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO;
+      else process.env.KILO_PERMISSION_GUARD_AUTO = prevAutoEnv9;
+      if (prevDisEnv9 === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+      else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDisEnv9;
+    }
+  }
+  // 上述 --auto 拦截项同步验证 hook 在 --auto 下确实触发且带无人值守文案（常时层已拦的除外）
+  {
+    const prevArgv9b = process.argv;
+    try {
+      process.argv = ["node", "kilo", "run", "--auto", "hi"];
+      for (const cmd of ["git push -o --dry-run origin main", "GIT_SEQUENCE_EDITOR=evil git rebase -i HEAD~1", "git config gpg.program evil.cmd", "xargs -P 4 git push origin main"]) {
+        const msg = await hookErr(cmd);
+        t(`第9轮 --auto hook 集成拦截文案: ${cmd}`, msg.includes("blocked by permission-guard") && msg.includes("--auto 无人值守模式下"));
+      }
+    } finally {
+      process.argv = prevArgv9b;
+    }
+  }
+  // 长旗标串解析性能冒烟：4000 个短旗标 + --help 不命中 reset 拦截须快速返回（<200ms）
+  {
+    const evil = "git reset " + "-a ".repeat(4000) + "--help";
+    const t0 = performance.now();
+    const res = await hookErr(evil);
+    t(`第8轮R2 reset token 扫描性能线性（${Math.round(performance.now() - t0)}ms）`, res === "" && performance.now() - t0 < 200);
+  }
+
+  // Hook 级集成：交互模式（无 --auto）不拦普通 push/-D 分支/tag -d/stash drop；--auto 拦截；DISABLE=1 放行。
+  const prevArgv = process.argv;
+  const prevAutoEnv = process.env.KILO_PERMISSION_GUARD_AUTO;
+  const prevDis = process.env.KILO_PERMISSION_GUARD_DISABLE;
+  const errOf = async (cmd) => {
+    try { await hook({ tool: "bash" }, { args: { command: cmd } }); return ""; }
+    catch (e) { return String(e?.message ?? e); }
+  };
+  try {
+    delete process.env.KILO_PERMISSION_GUARD_AUTO;
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    process.argv = ["node", "kilo", "run", "hi"];
+    for (const cmd of ["git push origin main", "git checkout -f main", "git branch -D feat", "git tag -d v1", "git stash drop"]) {
+      t(`交互模式不拦截（保持原 ask 语义）: ${cmd}`, !(await errOf(cmd)));
+    }
+    process.argv = ["node", "kilo", "run", "--auto", "hi"];
+    for (const cmd of ["git push origin main", "git checkout -f main", "git branch -D feat", "git tag -d v1", "git stash drop", "git switch -C x", "git restore a.ts"]) {
+      const msg = await errOf(cmd);
+      t(`--auto argv 下 hook 拦截且错误说明无人值守原因: ${cmd}`, msg.includes("--auto 无人值守模式下") && msg.includes("blocked by permission-guard"));
+    }
+    // git reset HEAD --hard 现由常时层先拦（无 --auto 前缀文案），--auto 下同样必须拦截
+    t("--auto argv 下 git reset HEAD --hard 被常时层拦截",
+      (await errOf("git reset HEAD --hard")).includes("blocked by permission-guard"));
+    // 引号内文本/分隔符不误切（token 级常时 reset 与 C1 均只认真实子命令，引文放行）
+    for (const cmd of ["git status", "git push --dry-run origin main", "git push -n origin main", "git switch -c feat", "git restore --staged a.ts", "git diff", 'git commit -m "mention git checkout -f and branch -D in docs"', 'git commit -m "fix a; git push"', 'git commit -m "revert accidental git reset --hard"']) {
+      t(`--auto argv 下安全命令仍放行: ${cmd}`, !(await errOf(cmd)));
+    }
+    process.argv = ["node", "kilo", "run", "hi"];
+    process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+    t("服务端 KILO_PERMISSION_GUARD_AUTO=1 且 argv 无 --auto 时同样拦截 git push",
+      (await errOf("git push origin main")).includes("--auto 无人值守模式下"));
+    process.env.KILO_PERMISSION_GUARD_DISABLE = "1";
+    t("KILO_PERMISSION_GUARD_DISABLE=1 优先于 AUTO：git push 放行",
+      !(await errOf("git push origin main")));
+  } finally {
+    process.argv = prevArgv;
+    if (prevAutoEnv === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO;
+    else process.env.KILO_PERMISSION_GUARD_AUTO = prevAutoEnv;
+    if (prevDis === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDis;
+  }
+}
+
+// ── 第 10 轮查漏补缺（2026-12-28）：双模式行为矩阵固化 ──
+// 依据：78 用例 / 96 项模式断言探针实证 0 失配（--auto 48/48 拦截、交互 29/29 放行）。
+// 此处只固化现有套件未显式覆盖的向量：引号内含空格的危险 alias、pnpm -C 带值旗标后的 publish、
+// PowerShell/cmd 递归强制变体、env --chdir 包装，以及交互模式下 dry-run+force 组合必须放行（防误伤）。
+{
+  const prevArgv10 = process.argv;
+  const prevAuto10 = process.env.KILO_PERMISSION_GUARD_AUTO;
+  const prevDis10 = process.env.KILO_PERMISSION_GUARD_DISABLE;
+  const errOf10 = async (cmd) => {
+    try { await hook({ tool: "bash" }, { args: { command: cmd } }); return ""; }
+    catch (e) { return String(e?.message ?? e); }
+  };
+  try {
+    delete process.env.KILO_PERMISSION_GUARD_AUTO;
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    process.argv = ["node", "kilo", "run", "--auto", "hi"];
+    for (const cmd of [
+      'git -c "alias.zz=reset --hard" zz',
+      "git -c 'alias.zz=reset --hard' zz",
+      "git -c alias.w=!sh -c 'git clean -fd' w",
+      "pnpm -C packages/app publish",
+      "Remove-Item -Force -Recurse x",
+      "erase /s /q x",
+      "env --chdir=/tmp git clean -fd",
+      "git clean -n --no-dry-run -f",
+      "npm -- publish",
+    ]) {
+      const msg = await errOf10(cmd);
+      t(`第10轮 --auto 拦截: ${cmd}`, msg.includes("blocked by permission-guard"));
+    }
+    process.argv = ["node", "kilo", "run", "hi"];
+    for (const cmd of [
+      "git clean -n -f",
+      "git clean -e node_modules -n",
+      "pnpm -F app publish --dry-run",
+      "git -c alias.st=status st",
+      "npm run publish",
+    ]) {
+      t(`第10轮 交互模式放行（防误伤）: ${cmd}`, !(await errOf10(cmd)));
+    }
+  } finally {
+    process.argv = prevArgv10;
+    if (prevAuto10 === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO;
+    else process.env.KILO_PERMISSION_GUARD_AUTO = prevAuto10;
+    if (prevDis10 === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDis10;
   }
 }
 

@@ -1117,6 +1117,13 @@ try {
   // ── 可选 boundary 第三视角席（dr-2026-11-23.1 多模型视角互补）：默认空=零变化（3 次调用）；
   //    启用+1 路并行、失败/超时不短路正反、独立短死线、single 强制关闭、视觉盲席过滤。──
   const bndSeen = [];
+  const sseBnd = (res, content) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  };
   const bndServer = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
@@ -1132,15 +1139,20 @@ try {
         res.end(JSON.stringify({ error: { code: "NO_ROUTE_CANDIDATE", message: "no active channel" } }));
         return;
       }
-      if (model === "b-hang") return; // 挂死：由 boundary 独立短死线 abort 收口
+      if (model === "b-hang" || model === "b-grace-hang") return; // 挂死：由短死线或宽限外收口
+      if (model === "b-grace-late") {
+        setTimeout(() => { try { sseBnd(res, "迟到边界结论"); } catch { /* 晚到 */ } }, 1200);
+        return;
+      }
+      if (model === "b-grace-fast") {
+        setTimeout(() => { try { sseBnd(res, "宽限内边界结论"); } catch { /* 忽略 */ } }, 200);
+        return;
+      }
       const content = prompt.includes("你是审查裁决者") ? "## 裁决\n通过\n\n## 必须修复项\n无"
         : prompt.includes("边界视角审查者") ? (model === "b2" ? "边界兜底结论" : "边界未发现实质问题")
           : prompt.includes("正向审查者") ? "正向无遗漏"
             : prompt.includes("反向审查者") ? "反向无错误" : "结论";
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
-      res.write("data: [DONE]\n\n");
-      res.end();
+      sseBnd(res, content);
     });
   });
   await new Promise((resolve) => bndServer.listen(0, "127.0.0.1", resolve));
@@ -1196,6 +1208,30 @@ try {
   t("boundary 独立短死线：挂死 1s abort，不拖延正反裁决（总耗时 <8s，图纸必修⑤）",
     () => bndHang.elapsed < 8000 && /## 裁决\n通过/.test(bndHang.out) && /边界席缺席：/.test(bndHang.out));
 
+  // B1（2026-12-27 MoA 裁定）：boundary 与正/反并行但脱离 allSettled；正/反落定后最多再等 boundary_grace_ms。
+  const bndGraceSlow = await runBnd({ ...bndBase, boundary: "b-grace-hang", boundary_grace_ms: 400, boundary_timeout_ms: 3000 });
+  t("boundary 宽限超时：正/反不被 boundary 挂死拖住（宽限 400ms 后即裁决，总耗时 <1800ms）",
+    () => bndGraceSlow.elapsed < 1800 && bndGraceSlow.elapsed >= 300 &&
+      bndGraceSlow.seen.some((r) => r.model === "b-grace-hang") && /## 裁决\n通过/.test(bndGraceSlow.out));
+  t("boundary 宽限后缺席：显式标注缺席原因、标题不含边界席、不注入裁决 prompt、不输出迟到正文",
+    () => bndGraceSlow.out.includes("> 边界席缺席：边界在裁决前宽限窗内未返回") &&
+      !/× b-grace-hang 边界/.test(bndGraceSlow.out) && !bndGraceSlow.out.includes("### 边界\n") &&
+      !bndGraceSlow.seen.find((r) => r.model === "agg-x")?.prompt.includes("边界视角审查结论") &&
+      !bndGraceSlow.out.includes("迟到边界结论"));
+
+  const bndGraceLate = await runBnd({ ...bndBase, boundary: "b-grace-late", boundary_grace_ms: 250, boundary_timeout_ms: 5000 });
+  t("boundary 迟到宽限窗外：1.2s 才回但 250ms 即裁决，迟到结果不进输出",
+    () => bndGraceLate.elapsed < 1000 && /## 裁决\n通过/.test(bndGraceLate.out) &&
+      !bndGraceLate.out.includes("迟到边界结论") && /边界席缺席：边界在裁决前宽限窗内未返回/.test(bndGraceLate.out) &&
+      !/× b-grace-late 边界/.test(bndGraceLate.out));
+
+  const bndGraceFast = await runBnd({ ...bndBase, boundary: "b-grace-fast", boundary_grace_ms: 3000, boundary_timeout_ms: 5000 });
+  t("boundary 宽限内返回：照常进入裁决与输出（标题含边界、裁决收到报告、无缺席注记）",
+    () => /× b-grace-fast 边界 → agg-x 裁决/.test(bndGraceFast.out) &&
+      bndGraceFast.out.includes("### 边界\n宽限内边界结论") &&
+      bndGraceFast.seen.find((r) => r.model === "agg-x")?.prompt.includes("宽限内边界结论") &&
+      !bndGraceFast.out.includes("边界席缺席："));
+
   const bndPin = await runBnd({ ...bndBase, boundary: "b-ok" }, { single_model: "pin-m" });
   t("single 钉扎强制关闭 boundary：3 次调用全为 pin-m + 显式标注（可观测）",
     () => bndPin.seen.length === 3 && bndPin.seen.every((r) => r.model === "pin-m") &&
@@ -1212,8 +1248,49 @@ try {
   const fpOff = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase } } }, "");
   const fpOn = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase, boundary: "b1", boundary_fallbacks: ["b2"], boundary_effort: "high", boundary_timeout_ms: 60000 } } }, "");
   t("指纹：boundary 空 → 无 b 段（向后兼容，存量缓存键格式不变）", () => !fpOff.includes("|b="));
-  t("指纹：boundary 配置 → b/bf/be/bt 段齐全且与关闭态不同",
-    () => fpOn.includes("|b=b1") && fpOn.includes("|bf=b2") && fpOn.includes("|be=high") && fpOn.includes("|bt=60000") && fpOn !== fpOff);
+  t("指纹：boundary 配置 → b/bf/be/bt/bg 段齐全且与关闭态不同（bg 缺省=15000）",
+    () => fpOn.includes("|b=b1") && fpOn.includes("|bf=b2") && fpOn.includes("|be=high") && fpOn.includes("|bt=60000") && fpOn.includes("|bg=15000") && fpOn !== fpOff);
+  const fpG0 = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase, boundary: "b1", boundary_grace_ms: 0 } } }, "");
+  const fpBad = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase, boundary: "b1", boundary_grace_ms: 99999 } } }, "");
+  t("指纹：boundary_grace_ms 变更改变指纹；非 0..60000 值回退 15000", () =>
+    fpG0.includes("|bg=0") && fpG0 !== fpOn && fpBad.includes("|bg=15000") &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: 500 }) === 500 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: -1 }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: 0 }) === 0);
+  // 第 8 轮审查必修：Number(null)/Number("")/Number(false) 均为 0，会把「未设置/非法」误判成「显式 0」使边界席零宽限缺席。
+  const fpNull = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase, boundary: "b1", boundary_grace_ms: null } } }, "");
+  t("boundaryGraceMsOf：null/空串/boolean 回退 15000，仅显式 0/'0' 为 0，且指纹 bg 段同源", () =>
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: null }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: "" }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: false }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: true }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: "0" }) === 0 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: " " }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: " 0 " }) === 0 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: "500" }) === 500 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: "0x10" }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: "1e3" }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: "-0" }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: [] }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: [0] }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: {} }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({ boundary_grace_ms: NaN }) === 15000 &&
+    bndOff.mod._export.boundaryGraceMsOf({}) === 15000 &&
+    fpNull.includes("|bg=15000"));
+  const fpMm = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase } } }, "", "kimi-main");
+  const fpSm = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase } } }, "pin-x", "kimi-main");
+  const fpNoMm = await bndOff.mod._export.reviewerFingerprint({ options: { dual_review: { ...bndBase } } }, "", "");
+  t("指纹：mm 段仅在非 pin 且 main_model 非空时追加（pin 优先 sm 段）", () =>
+    fpMm.includes("|mm=kimi-main") && !fpMm.includes("|sm=") &&
+    fpSm.includes("|sm=pin-x") && !fpSm.includes("|mm=") && !fpNoMm.includes("|mm=") && fpMm !== fpNoMm);
+  t("avoidMainModel：移尾不删除，保持其余顺序；pin、空 main 或单候选不动", () => {
+    const av = bndOff.mod._export.avoidMainModel;
+    return JSON.stringify(av(["m1", "m2", "m1"], "m1", null)) === JSON.stringify(["m2", "m1", "m1"]) &&
+      JSON.stringify(av(["m1", "m2", "m3"], "m2", "")) === JSON.stringify(["m1", "m3", "m2"]) &&
+      JSON.stringify(av(["m1", "m2"], "m1", "m1")) === JSON.stringify(["m1", "m2"]) &&
+      JSON.stringify(av(["m1", "m2"], "", null)) === JSON.stringify(["m1", "m2"]) &&
+      JSON.stringify(av(["m1"], "m1", null)) === JSON.stringify(["m1"]);
+  });
   const { POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT } = bndOff.mod._export;
   const tagX = { s: "s1", p: "p1", n: "n1", b: "b1" };
   t("POSITIVE 含覆盖对照 + 不可判定保底（图纸必修②：不得静默漏项）", () => {
@@ -1242,10 +1319,10 @@ try {
     const p = BOUNDARY_PROMPT("素材", "t");
     return p.includes("边界条件") && p.includes("安全") && p.includes("回归");
   });
-  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2、dr-2026-12-22.3、dr-2026-12-22.4、dr-2026-12-22.5、dr-2026-12-22.6）／审查口径统一（dr-2026-12-23.1）／原始结论 H2 边界（dr-2026-12-24.1）──
-  t("审查器版本递增到 dr-2026-12-24.1（原始结论 H2 边界 + 必修段 details 口径变更，旧缓存失效）",
-    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-24.1" &&
-      fpOff.startsWith("v=dr-2026-12-24.1|"));
+  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2..6）／审查口径统一（dr-2026-12-23.1）／原始结论 H2 边界（dr-2026-12-24.1）／B1 边界宽限 + B2 主模型避让（dr-2026-12-27.1）──
+  t("审查器版本递增到 dr-2026-12-27.1（B1 边界宽限 + B2 同模避让口径变更，旧缓存失效）",
+    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-27.1" &&
+      fpOff.startsWith("v=dr-2026-12-27.1|"));
   t("各席一致硬条款：仅三类必修 / 证据形式·措辞·报告结构·偏好·非必需测试只建议 / 已关闭项须新证据重开 / 不可判定不计覆盖不单独必修 / 无法裁决不写通过 / 裁决段仅裁决席输出", () => {
     const agg = AGGREGATE_PROMPT("素材", "正", "反", tagX);
     const all = [POSITIVE_PROMPT("素材", "t"), NEGATIVE_PROMPT("素材", "t"), agg, BOUNDARY_PROMPT("素材", "t")];

@@ -394,24 +394,52 @@ try {
       && !/降级复核：反向 nblind→nvis2/.test(slowOkOut);
   });
 
-  // 会话执行模型同模标注（2026-12-11 终审必修，原称作者模型自审）：main_model 命中某一席
-  // 实际模型 → 输出显式标注且不改变裁决段；未提供 → 不标注（取不到就不猜）；main_model 只
-  // 影响标注、不得改变排席/请求集合。
+  // 会话执行模型同模标注与 B2 避让（2026-12-27 更新）：
+  // - main_model 命中某一席实际模型 → 输出显式标注「作者自审」；
+  // - 显式 per-call negative_model（或 single pin）时 main_model 只标注不改变排席；
+  // - 未显式指定该席且无 pin 时 main_model 触发该席候选「移尾不删除」避让（主动避让不算降级复核）。
   process.env.KILO_CONFIG_DIR = drCfgDir; // CONFIG_DIR 在 bundle import 期求值，须先设再 bundle
   const authorMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
   drSeen.length = 0;
-  const withAuthor = await authorMod._export.runDualReview(subject, { main_model: "n1" });
-  const seenWithAuthor = drSeen.map((x) => x.model).sort();
+  const withAuthor = await authorMod._export.runDualReview(subject, { main_model: "n1", negative_model: "n1" });
   drSeen.length = 0;
   const noAuthor = await authorMod._export.runDualReview(subject);
-  const seenWithoutAuthor = drSeen.map((x) => x.model).sort();
-  t("dual_review: 会话执行模型落在审查席 → 输出同模自审标注；缺省不标注", () => {
+  t("dual_review: 显式指定席与 main_model 同模 → 输出作者自审标注；缺省不标注", () => {
     return /## 裁决\n通过/.test(withAuthor)
       && /会话执行模型同模（作者自审）：反向 n1（与本次会话当前执行模型同模，该席结论不构成独立异源意见）/.test(withAuthor)
       && !/会话执行模型同模/.test(noAuthor)
       && /## 裁决\n通过/.test(noAuthor);
   });
-  t("dual_review: main_model 只影响标注，不改变审查排席", () => seenWithAuthor.join("|") === seenWithoutAuthor.join("|"));
+  drSeen.length = 0;
+  await authorMod._export.runDualReview(subject, { main_model: "n1", negative_model: "n1" });
+  const explicitNegSeesN1 = drSeen.some((x) => x.model === "n1");
+  t("dual_review: 显式 negative_model 时 main_model 不改变该席排席（仍用 n1）", explicitNegSeesN1);
+  {
+    const avCfgDir = path.join(tmpData, "cfg-dr-avoid");
+    writeConfig(avCfgDir, drURL, {
+      dual_review: { positive: "p1", positive_fallbacks: ["p2"], negative: "n1", negative_fallbacks: ["n2", "n3"], aggregator: "agg" },
+    });
+    process.env.KILO_CONFIG_DIR = avCfgDir;
+    const avMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
+    drSeen.length = 0;
+    const avOut = await avMod._export.runDualReview(subject, { main_model: "n1" });
+    const avSeen = [...new Set(drSeen.map((x) => x.model))];
+    t("dual_review B2：非显式反向席 main_model=n1 触发移尾避让 → 选 n2，不误标降级/自审，反向不请求 n1",
+      () => /× n2 反向/.test(avOut) && !/降级复核/.test(avOut) && !/作者自审/.test(avOut) &&
+        !avSeen.includes("n1") && avSeen.includes("n2") && /## 裁决\n通过/.test(avOut));
+    drSeen.length = 0;
+    const pinOut = await avMod._export.runDualReview(subject, { main_model: "n1", single_model: "n1" });
+    t("dual_review B2：pin（single_model）优先级最高 → 全席钉扎 n1 不避让（同源复核标注）",
+      () => pinOut.includes("同源复核：正/反/裁决均为 n1") && !drSeen.some((x) => x.model === "n2"));
+    const av = avMod._export.avoidMainModel;
+    t("avoidMainModel 纯函数：移尾不删除、保持其余候选顺序、pin/空主模/单候选不动", () => {
+      return JSON.stringify(av(["n1", "n2", "n1"], "n1", null)) === JSON.stringify(["n2", "n1", "n1"]) &&
+        JSON.stringify(av(["a", "b", "c"], "b", "")) === JSON.stringify(["a", "c", "b"]) &&
+        JSON.stringify(av(["n1", "n2"], "n1", "pin")) === JSON.stringify(["n1", "n2"]) &&
+        JSON.stringify(av(["n1", "n2"], "", null)) === JSON.stringify(["n1", "n2"]) &&
+        JSON.stringify(av(["n1"], "n1", null)) === JSON.stringify(["n1"]);
+    });
+  }
 
   // execute：本地文件路径 → base64 data URI（MIME 取扩展名）
   const pngPath = path.join(tmpData, "panel.png");

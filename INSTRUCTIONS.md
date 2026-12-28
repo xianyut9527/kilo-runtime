@@ -19,9 +19,9 @@
 - 仅可执行类型且类型样本/速度/有效票达到脚本门槛（`pickStatus=可择优` 且 `best` 非空）、`keepCurrent=false`、`switchAllowed=true` 时才切；`spreadVsCurrent≤5`、当前证据不足、数据截断、无当前基准或 `best=null` 均维持/停止动态路由（`--compact` 不含候选级 `selectable` 明细，需查候选时用 `--json`）。**审查/复核/其他桶不参与执行路由，不得回落岗位 picks**。首周期 advisory-only；脚本只读，不自动改配置。
 - `agent.code/general` 冷启动为 `deepseek-v4.1-flash-1214@high/@max`；切换只在任务边界且确认可用性/成本，同会话中途不换，用户当场指定除外。高风险实现才升级 `general@max`。
 - `small_model` 与 `memory_model` 均为 `minimax-m3.1-flash`，压缩位 deepseek@low；均不占主执行模型。kimi-k3.1-pro 只用于 plan、moa/dual_review 裁决与 verify 等低频席位。
-- **复核必须异源**：verify 用 kimi-k3.1-pro@high；不得用 task 覆盖成主执行同族。主执行也是 kimi 时，per-call 改文本 glm-5.4@high、视觉 minimax-m4@high；failover 同族降级须标「降级复核」，不计独立异源票。视觉须核应答内容，200 不等于能看图。
+- **复核必须异源**：verify 默认 kimi-k3.1-pro@high，禁 task 覆盖同族；主执行同为 kimi 时 per-call 改文本 glm-5.4@high、视觉 minimax-m4@high。failover 同族降级标「降级复核」（不计独立票）；视觉须核应答，200 不等于能看图。
 - 审查面板：minimax-m4 正向 / glm-5.4 红队 / qwen3.8-flash 边界 / kimi-k3.1-pro 裁决。协议支持 images（工作区或 Kilo 临时目录，最多8张、解码总量≤512KB、魔数校验）；按 modalities 过滤盲席，fallback/同源/作者自审必须显式标注。fallback 不得撞主席或落主执行模型，既有审计例外不得扩大。
-- moa 用 `diversify:true` 分工正确性/风险/简化，聚合保留分歧。dual_review 正向逐条覆盖对照，裁决对质分歧、锚定证据；boundary 失败不短路正反。让位、有界回试、保底窗和作者标注以 `plugin/dual-review.ts`、`plugin/moa.ts` 为真源，不自行改路由语义。
+- moa 用 `diversify:true` 分工正确性/风险/简化，聚合保留分歧。dual_review 正向逐条覆盖对照，裁决对质分歧、锚定证据；boundary 失败或宽限（boundary_grace_ms）内未回不阻塞裁决；非显式正/反席避让主执行同模（移尾不删）。让位、有界回试、保底窗和作者标注以 `plugin/dual-review.ts`、`plugin/moa.ts` 为真源，不自行改路由语义。
 - 网关注册表中仍在 `/v1/models` 的模型是手动选择池，零路由引用不等于冗余，不得借清理删除。其余岗位以 `kilo.json.tmpl` 为准。
 - **`single`=单模型质量闭环**：规划/执行/审查只用选定模型，todo/quality-gate 照常；三席同源须标注，禁 task/moa/agent_manager/技能/记忆工具。非 openllamas 选定模型不静默跳审；failover 换模型即按混模型处理。严格隔离用 `scripts/single-model.mjs enter/restore`。
 

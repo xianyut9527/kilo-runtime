@@ -2,6 +2,8 @@
 // 契约（7.6.2 实测）：tool.execute.before 内 throw 会否决并中止该工具调用。
 // 定位：即使静态规则漏配或配置被改坏，这几类不可逆命令仍然拦得住。
 // 一键禁用：KILO_PERMISSION_GUARD_DISABLE=1（精确值 1）临时停用本插件全部钩子；宿主删除变量并重启后恢复；禁用态每工厂实例 stderr 告警一次。
+import fs from "node:fs";
+import path from "node:path";
 
 // 危险命令词（否定前瞻用）：wrapper 的参数值若恰是这些词，不得被当作参数值吞掉，
 // 否则 `env -i format` / `sudo -n format` / `env -i shutdown` 会漏拦（r3 反向必修）。
@@ -28,9 +30,9 @@ const GIT_FLAGS = String.raw`(?:(?=(-{1,2}[A-Za-z][\w-]*(?:=[^\s"']*)?(?:(?:\s+"
 // 锚定后：`; iex $x`/`| iex`/`&& format C:`/`sudo -u root format` 仍拦，参数/检索词形态放行。
 // 已知局限（未阻塞，根治需 正则 → shell token 化重构）：① 引号字面量内的分隔符
 // （`rg "a|b"` 的 `|` 使后段落入命令位）；② 反引号命令替换、变量间接与编码 payload
-// （`iex $x` 拦的是 iex 本身，`$x`/base64 内容不可见）；③ 复合短语规则（rm -rf/
-// rd /s /q/vssadmin delete shadows 等）保持裸词匹配——锚定会打开 `find -exec rm`/
-// `docker exec rm` 真实逃逸面，短语作 grep 检索词的误伤率远低于单词规则，两害相权保留裸词。
+// （`iex $x` 拦的是 iex 本身，`$x`/base64 内容不可见）；③ 复合短语规则（rd /s /q、
+// vssadmin delete shadows 等）保持裸词匹配，rm 递归强删用 token 级旗标解析且同样不限命令位——
+// 锚定命令位会打开 `find -exec rm`/`docker exec rm` 真实逃逸面，两害相权保留非锚定覆盖。
 // 本层定位为防误伤兜底而非对抗性沙箱，对抗性绕过由静态规则与人工确认兜底。
 // 可选「盘符 / 路径」前缀（`C:\Windows\System32\format.com`、`./format C:`、`C:format`）
 const PATH_PREFIX = String.raw`(?:[A-Za-z]:)?(?:[^\s]*[\\/])?`;
@@ -46,17 +48,21 @@ const DENY_BASH = [
   // git 家族（r5 补旗标链）：`git -C repo push --force`/`git --git-dir=x reset --hard` 这类
   // 全局旗标穿插形态，原 `\bgit\s+子命令` 锚不住；`\s\+\S` 拦 +refspec 强推（`git push origin +master`）。
   { re: new RegExp(String.raw`\bgit\s+` + GIT_FLAGS + String.raw`push\b[^\n]*(\s--force\b|\s-f(\s|$)|\s--force-with-lease\b|\s\+\S)`, "i"), why: "git push 强推" },
-  { re: new RegExp(String.raw`\bgit\s+` + GIT_FLAGS + String.raw`clean\b[^\n]*\s-[a-z]*[fd]`, "i"), why: "git clean -fd" },
-  { re: new RegExp(String.raw`\bgit\s+` + GIT_FLAGS + String.raw`reset\s+--hard\b`, "i"), why: "git reset --hard" },
+  // git clean / git reset --hard 常时不可逆检查已移至 gitWorktreeConstantBlockReason（token 级判定：
+  // 精确区分 `-n` 真预演与 `-e -n` 吞值、`-i` 交互确认与 `clean.requireForce=false` 裸删，以及位置参数混排 `git reset HEAD --hard`；
+  // 避免正则锚点漏掉 `reset HEAD --hard` 或误拦 `git clean -n -d` 预演与 commit 消息引文）。
   { re: new RegExp(String.raw`\bgit\s+` + GIT_FLAGS + String.raw`checkout\s+--\s+\.`, "i"), why: "丢弃全部工作区改动" },
   { re: new RegExp(String.raw`\bgit\s+` + GIT_FLAGS + String.raw`restore\s+\.(?:\s|$)`, "i"), why: "丢弃全部工作区改动" },
-  // rm（r5 补拆分旗标）：`rm -r -f`/`rm --recursive --force` 等非合并形态；单 r 或单 f 不拦（正常删除）
-  { re: /\brm\s+(?:(?:-[a-z]*r[a-z]*|--recursive)\s+(?:-[a-z]*f|--force)|(?:-[a-z]*f[a-z]*|--force)\s+(?:-[a-z]*r|--recursive)|-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b/i, why: "rm -rf" },
-  // rd/rmdir /s /q：cmd.exe 递归强删（Windows 版 rm -rf，r5 补；短语裸词，与 rm -rf 同取舍）
-  { re: /\b(?:rd|rmdir)\s[^\n]*\/s\b[^\n]*\/q\b|\b(?:rd|rmdir)\s[^\n]*\/q\b[^\n]*\/s\b/i, why: "rd /s /q 递归强删" },
-  { re: /\bRemove-Item\b[^\n]*-Recurse\b[^\n]*-Force\b|\bRemove-Item\b[^\n]*-Force\b[^\n]*-Recurse\b/i, why: "Remove-Item -Recurse -Force" },
-  // --dry-run 是打包验证而非真实发布（r5 误伤修复）
-  { re: /\bnpm\s+publish\b(?![^\n]*\s--dry-run)/i, why: "npm publish" },
+  // rm 递归强删已移至 rmRecursiveForceInTokens（token 级 r/f 旗标簇与多旗标解析，消除 -rfv/-v -rf 漏拦，保留 find/docker exec 覆盖）
+  // rd/rmdir /s /q：cmd.exe 递归强删（支持 `rd /s /q`、`rd/s/q`、`rd /s/q`；前后瞻限定 /s、/q 边界避免误伤路径中的 s/q 段）
+  { re: /\b(?:rd|rmdir)(?=\s|\/)[^\n]*\/s(?=[\/\s]|$)[^\n]*\/q(?=[\/\s]|$)|\b(?:rd|rmdir)(?=\s|\/)[^\n]*\/q(?=[\/\s]|$)[^\n]*\/s(?=[\/\s]|$)/i, why: "rd /s /q 递归强删" },
+  // del/erase /s /q：cmd.exe 递归静默删除（2026-12-27 第 7 轮探针实证：`del /s /q <dir>\*.*` 把该目录
+  // 下所有子目录文件静默删空，exit 0；无 /s 只删当前目录、无 /q 会交互确认，故与 rd /s /q 同口径只拦 /s+/q 组合）。
+  { re: /\b(?:del|erase)(?=\s|\/)[^\n]*\/s(?=[\/\s]|$)[^\n]*\/q(?=[\/\s]|$)|\b(?:del|erase)(?=\s|\/)[^\n]*\/q(?=[\/\s]|$)[^\n]*\/s(?=[\/\s]|$)/i, why: "del /s /q 递归静默删除" },
+  // PowerShell Remove-Item 递归强删（含别名与参数唯一前缀）已移至 psRemoveItemRecurseForceInTokens
+  // 包发布检查（npm/pnpm/yarn/bun publish，--dry-run 预演除外）已移至 packagePublishBlockReason（token 级判定）：
+  // 原 `\bnpm\s+publish` 锚点既漏掉前置全局旗标（`npm --dry-run=false publish`、`npm --tag next publish`，
+  // 静态 `npm publish*` 同样锚不到），又难在正则里精确表达 npm 空格分离布尔值（`--dry-run false`）与覆盖顺序。
   // 删除卷影副本/系统备份：勒索软件标志性破坏命令（r5 补，短语裸词）
   { re: /\bvssadmin\s+delete\s+shadows\b/i, why: "删除卷影副本" },
   { re: /\bwbadmin\s+delete\b/i, why: "wbadmin 删除备份" },
@@ -207,6 +213,1313 @@ function pathsInCommand(cmd) {
   return out;
 }
 
+// ── --auto 无人值守附加护栏（2026-12-27 C1）────────────────────────────
+// 背景：静态 permission.bash 大量破坏性 git 操作（push、reset、checkout、restore、branch -D、
+// stash drop 等）只配了 "ask"；--auto 下 "ask" 自动批准等同 allow，会把交互式护栏全部穿透。
+// 本层仅在检测到无人值守 --auto 时附加拦截（交互模式零变化）；--auto 由宿主进程 argv 体现，
+// 对 `kilo serve` + `kilo --attach ... --auto` 形态服务端 argv 不含 --auto，需显式设服务端环境
+// 变量 KILO_PERMISSION_GUARD_AUTO=1 开启（仅精确值 "1"）。KILO_PERMISSION_GUARD_DISABLE=1
+// 总开关仍在 hook 第一行优先生效。显式 deny（rm -rf 等）与 DENY_BASH 常时规则不受任何模式影响。
+function unattendedAutoActive(argv = process.argv, env = process.env) {
+  if (env && env.KILO_PERMISSION_GUARD_AUTO === "1") return true;
+  const list = Array.isArray(argv) ? argv : [];
+  let on = false;
+  for (const raw of list) {
+    const a = String(raw ?? "").trim().toLowerCase();
+    if (a === "--auto" || a === "--auto=true" || a === "--auto=1") on = true;
+    else if (a === "--no-auto" || a === "--auto=false" || a === "--auto=0") on = false;
+  }
+  return on;
+}
+
+// posix 控制词法规则：win32 顶层 bash 命令经 PowerShell 5.1 解析——双引号内反斜杠是普通字符不转义 `"`（实测 `git -C "DIR\" reset --hard`
+// 在 PS 下闭合引号后真实执行 reset），而 PowerShell 反引号转义生效；POSIX sh -c 内嵌脚本（含 win32 Git sh）仍须按 POSIX 反斜杠规则还原。
+// 行续接在词法前剥离：PowerShell 反引号+换行、POSIX \+换行（实测跨行拼接 `--hard` 生效）。
+function tokenizeSegment(seg, posix = process.platform !== "win32") {
+  const raw0 = String(seg ?? "");
+  const raw = posix ? raw0.replace(/\\\r?\n/g, "") : raw0.replace(/`\r?\n/g, "");
+  const out = [];
+  let cur = "";
+  let hasCur = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (/\s/.test(ch)) {
+      if (hasCur) { out.push(cur); cur = ""; hasCur = false; }
+      i++;
+      continue;
+    }
+    hasCur = true;
+    if (ch === '"') {
+      i++;
+      while (i < raw.length && raw[i] !== '"') {
+        if (posix && raw[i] === "\\" && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === "\\" || raw[i + 1] === "$" || raw[i + 1] === "`")) { cur += raw[i + 1]; i += 2; continue; }
+        if (!posix && process.platform === "win32" && raw[i] === "`" && i + 1 < raw.length) { cur += raw[i + 1]; i += 2; continue; }
+        cur += raw[i++];
+      }
+      if (i < raw.length) i++;
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < raw.length && raw[i] !== "'") cur += raw[i++];
+      if (i < raw.length) i++;
+      continue;
+    }
+    if (posix && ch === "\\" && i + 1 < raw.length) {
+      cur += raw[i + 1];
+      i += 2;
+      continue;
+    }
+    cur += ch;
+    i++;
+  }
+  if (hasCur) out.push(cur);
+  return out;
+}
+
+const GIT_VALUE_FLAGS = new Set([
+  "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source",
+]);
+const GIT_CMD_RE = /(?:^|[\\/])git(?:\.exe)?$/i;
+const SHELL_BIN_RE = /(?:^|[\\/])(?:sh|bash|dash|zsh|ksh|ash|fish|csh|tcsh|cmd|powershell|pwsh)(?:\.exe)?$/i;
+const CHECKOUT_VALUE_FLAGS = new Set(["-b", "-B", "--orphan", "--conflict", "--branch"]);
+
+// 单次扫描同时产出「引号外分隔的命令段」与「真实执行的 $(...) 子命令脚本」：
+// - 只在引号外按 ; & | 反引号 换行 括号/花括号 切段，单/双引号内的普通文本（如 commit -m 消息）不切段；
+// - 单引号内的 $(...) 不执行（bash 与 PowerShell 均如此），不收集；未加引号或双引号内的 $(...) 提取为子脚本
+//   并从当前段抹除（以空格占位避免相邻 token 粘连），由调用方递归解析——支持嵌套与引号包裹。
+// - 转义处理：posix 模式双引号内 \ 转义下一字符（bash \" / \$）不当作闭引号；win32 PowerShell 模式反斜杠不转义、反引号转义下一字符（`` `" ``）。
+function scanShell(inputRaw, posix = process.platform !== "win32", extractBacktickSubsts = posix && process.platform !== "win32") {
+  const raw = posix ? inputRaw.replace(/\\\r?\n/g, "") : inputRaw.replace(/`\r?\n/g, "");
+  const segments = [];
+  const subscripts = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (posix && ch === "\\" && i + 1 < raw.length) { cur += ch + raw[i + 1]; i++; continue; }
+    if (ch === "`" && quote === '"' && extractBacktickSubsts) {
+      // POSIX sh/bash 双引号内反引号是命令替换；win32 PowerShell 下反引号仅为转义符（已实测不执行）。
+      // 配对查找严格限制在当前双引号段内（遇未转义 " 即终止），防止跨闭引号配对吞掉 " 导致 quote 状态失同步。
+      let end = -1;
+      for (let k = i + 1; k < raw.length; k++) {
+        if (raw[k] === "\\" && k + 1 < raw.length) { k++; continue; }
+        if (raw[k] === "`") { end = k; break; }
+        if (raw[k] === '"') break;
+      }
+      if (end > i + 1) { subscripts.push(raw.slice(i + 1, end)); cur += " "; i = end; continue; }
+    }
+    if (!posix && quote === '"' && ch === "`" && i + 1 < raw.length) { cur += ch + raw[i + 1]; i++; continue; }
+    if (ch === "$" && raw[i + 1] === "(") {
+      // 找配对的右括号（考虑引号与嵌套括号）
+      let depth = 1, k = i + 2, innerQ = "";
+      for (; k < raw.length && depth > 0; k++) {
+        const c = raw[k];
+        if (innerQ) { if (c === innerQ) innerQ = ""; continue; }
+        if (c === '"' || c === "'") { innerQ = c; continue; }
+        if (c === "(") depth++;
+        else if (c === ")") depth--;
+      }
+      const innerEnd = depth === 0 ? k - 1 : raw.length;
+      subscripts.push(raw.slice(i + 2, innerEnd));
+      cur += " ";
+      i = depth === 0 ? k - 1 : raw.length - 1;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === '"') quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "`" || ch === "\r" || ch === "\n" || ch === "(" || ch === ")" || ch === "{" || ch === "}") {
+      if (cur.trim()) segments.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur);
+  return { segments, subscripts };
+}
+
+// 提取 shell 解释器的内嵌脚本参数：支持前置/组合旗标，如
+// `bash -lc "..."`、`bash -e -c "..."`、`pwsh -NoProfile -Command "..."`、`powershell -ExecutionPolicy Bypass -Command "..."`、
+// `cmd /d /s /c "..."`。命令旗标只认 `-c` 或以 c 结尾的短旗标簇（如 -lc/-ec）、`/c`、`-Command`；
+// 普通命令（如 `git -c key=val`）因二进制名不匹配 SHELL_BIN_RE 完全不进入此逻辑。
+const PS_BIN_RE = /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/i;
+const CMD_BIN_RE = /(?:^|[\\/])cmd(?:\.exe)?$/i;
+const POSIX_SHELL_HEAD_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:[^\s"']*[\\/])?(?:sh|bash|dash|zsh|ksh|ash|fish|csh|tcsh)(?:\.exe)?(?=\s)/i;
+
+// 返回 { script, posix }：posix 标记内层脚本所属 shell 的词法（POSIX sh -c 为 true；cmd /c 与 PowerShell -Command 为 false），
+// 供调用方在递归内层脚本时按该 shell 的真实引号/转义规则解析。
+function shellInnerScriptEntries(tokens) {
+  const out = [];
+  for (let j = 0; j < tokens.length; j++) {
+    const bin = String(tokens[j] ?? "");
+    if (!SHELL_BIN_RE.test(bin)) continue;
+    const isPs = PS_BIN_RE.test(bin);
+    const isCmd = CMD_BIN_RE.test(bin);
+    const limit = Math.min(tokens.length - 1, j + 12);
+    for (let k = j + 1; k <= limit; k++) {
+      const t = String(tokens[k] ?? "");
+      const tl = t.toLowerCase();
+      // cmd 附着形式 `cmd /d /c"git reset --hard"`：tokenizeSegment 剥离内层引号后合并为 `/c<命令行>` 单 token（余参同属命令行）；
+      // 仅对 cmd 二进制识别且第 3 字符非路径分隔符（防 POSIX `/cygdrive` 误判），slice(2) 还原内层脚本。
+      if (isCmd && t.length > 2 && (tl.startsWith("/c") || tl.startsWith("/k")) && t[2] !== "/" && t[2] !== "\\") {
+        out.push({ script: t.slice(2) + (k + 1 < tokens.length ? " " + tokens.slice(k + 1).join(" ") : ""), posix: false });
+        break;
+      }
+      if (!t.startsWith("-") && t !== "/c" && !tl.startsWith("/")) continue;
+      // cmd 的 /c、PowerShell 的 -Command（含 -c 等前缀别名，大小写不敏感）把其后余参整体作为命令行；
+      // POSIX sh 的 -c / -lc 仅取紧随的一个命令字符串 token（后续为 $0/$1，不得并入以免误拦）。
+      const isWholeRest = tl === "/c" || tl === "-command" || (isPs && /^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/i.test(t));
+      const isPosixC = !isPs && !tl.startsWith("/") && /^-[a-z]*c$/i.test(t);
+      if (isWholeRest || isPosixC) {
+        if (k + 1 < tokens.length) out.push({ script: isWholeRest ? tokens.slice(k + 1).join(" ") : tokens[k + 1], posix: isPosixC });
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+// git 必须位于命令位（行首，或 sudo/env/command 等前置 wrapper / VAR=val 赋值之后）：
+// 既消除 `echo git push` 把参数文本误判为 git 子命令，也防 `sudo -u git git push` 把用户名 git 当成 git 二进制。
+const WRAPPER_VALUE_FLAGS = {
+  sudo: new Set(["-u", "-g", "-h", "-p", "-c", "--user"]),
+  doas: new Set(["-u"]),
+  env: new Set(["-u", "--unset", "-c", "-C", "--chdir"]),
+  nice: new Set(["-n", "--adjustment"]),
+  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
+  time: new Set(["-f", "--format", "-o", "--output"]),
+  command: new Set(),
+  nohup: new Set(),
+  exec: new Set(["-a"]),
+  setsid: new Set(),
+  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+  xargs: new Set(["-n", "--max-args", "-I", "--replace", "-P", "--max-procs", "-L", "--max-lines", "-d", "--delimiter", "-a", "--arg-file"]),
+};
+
+function findGitCommandIndex(tokens) {
+  const max = tokens.length;
+  const assignIdx = [];
+  let i = 0;
+  while (i < max) {
+    const t = String(tokens[i] ?? "");
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { assignIdx.push(i); i++; continue; }
+    const base = t.replace(/^.*[\\/]/, "").toLowerCase();
+    const vflags = Object.prototype.hasOwnProperty.call(WRAPPER_VALUE_FLAGS, base) ? WRAPPER_VALUE_FLAGS[base] : null;
+    if (!vflags) break;
+    i++;
+    while (i < max && String(tokens[i]).startsWith("-")) {
+      const rawF = String(tokens[i]);
+      if (rawF === "--") { i++; break; }
+      const fl = rawF.toLowerCase();
+      // env 短带值簇（-u/-c/-C，大小写敏感：-C 是 chdir、-c 是 argv0）：簇尾吞下一 token，簇内余下为附着值（不吞下一 token）。
+      if (base === "env" && !fl.includes("=") && !rawF.startsWith("--") && /^-[A-Za-z]+$/.test(rawF)) {
+        let consumed = 0;
+        for (let c = 1; c < rawF.length; c++) {
+          const ch = rawF[c];
+          if (ch === "u" || ch === "c" || ch === "C") { consumed = c === rawF.length - 1 ? 2 : 1; break; }
+        }
+        i += consumed || 1;
+        continue;
+      }
+      // 短旗标大小写精确匹配（xargs 的 -I/-P/-L 大写带值，原转小写后与表内大写项永不相等而漏跳值，致 xargs -P 4 git push 漏检）；
+      // env 长选项额外支持唯一前缀（--un/--ch 等，复用 envLongTakesValue）。
+      if (!fl.includes("=") && (vflags.has(rawF) || (base === "env" && envLongTakesValue(fl)))) i += 2;
+      else i++;
+    }
+    if (base === "timeout" && i < max && !String(tokens[i]).startsWith("-")) i++; // timeout 的首个非旗标参数是时长
+  }
+  return { index: i < max && GIT_CMD_RE.test(String(tokens[i])) ? i : -1, assignIdx, cmdIndex: i };
+}
+
+function parseGitInvocation(tokens) {
+  const { index: gi, assignIdx } = findGitCommandIndex(tokens);
+  if (gi < 0) return null;
+  let k = gi + 1;
+  while (k < tokens.length) {
+    const t = tokens[k];
+    if (t === "--") { k++; break; }
+    if (t.startsWith("-") && t.length > 1) {
+      if (t.includes("=")) { k++; continue; }
+      if (/^-(?:c|C).+/.test(t)) { k++; continue; } // -Cdir / -ckey=val 粘连值
+      if (GIT_VALUE_FLAGS.has(t.toLowerCase())) { k += 2; continue; } // -C 与 -c 共用 lower-case 值旗标项 "-c"
+      k++;
+      continue;
+    }
+    break;
+  }
+  const sub = String(tokens[k] ?? "").toLowerCase();
+  if (!sub || sub.startsWith("-")) return null;
+  return { sub, args: tokens.slice(k + 1), globals: tokens.slice(gi + 1, k), gitIndex: gi, subIndex: k, assignIdx };
+}
+
+// 可注入命令执行/劫持流量的 git 配置键（2026-12-27 查漏补缺）：
+// `git config core.hooksPath <dir>` / `core.sshCommand` / `core.pager` / `core.editor` /
+// `core.fsmonitor` / `core.askpass` / `core.gitProxy` / `credential.helper` / `diff.external` /
+// `sequence.editor`（git rebase -i 调起编辑器执行命令）/ `gpg.program`（含 gpg.ssh.program / gpg.x509.program，签名时执行）
+// 写入后，后续任意 commit/rebase/log/diff/fetch 都会执行攻击者控制的命令或把流量导向外部；
+// `git -c <key>=<val> <cmd>` 与 `--config-env=<key>=ENV` 的单次注入同效。
+// 已知边界（未纳入，避免误伤 git-lfs / difftool / mergetool 正常配置）：
+// filter.<driver>.clean|smudge、diff.<driver>.textconv、merge.<driver>.driver 同样可执行命令。
+const GIT_EXEC_CFG_RE = /^(?:core\.(?:hookspath|sshcommand|gitproxy|editor|pager|fsmonitor|askpass)|credential\.helper|diff\.external|sequence\.editor|gpg\.(?:[\w-]+\.)?program|include\.path|includeif\..+\.path)$/i;
+// gc 立即过期类配置键（2026-12-27 第 7 轮探针实证，git 2.49）：`-c gc.pruneExpire=now gc` 立即删除不可达
+// 对象；`-c gc.reflogExpire=now gc` / `gc.reflogExpireUnreachable=now` 清空 reflog（悬空提交失去恢复路径）；
+// `git config gc.pruneExpire now` 持久化后下一次 gc 同样生效。`gc.cruftExpire=now` 探针未见对象丢失，故不纳入。
+const GIT_PRUNE_CFG_RE = /^gc\.(?:pruneExpire|reflogExpire|reflogExpireUnreachable)$/i;
+const EXPIRE_NOW_VAL_RE = /^(?:now|all)$/i;
+// protocol 传输策略：ext:: 远程助手可执行任意命令（探针：默认 never 被拒；显式 always/user 即执行）。
+const GIT_PROTO_CFG_RE = /^protocol\.(?:allow|ext\.allow)$/i;
+// alias 可把危险子命令改名为未受检子命令（`git config alias.p push` 后 `git p` 即真实推送；
+// `alias.x '!sh -c "git push"'` 更是任意命令执行），故按值判定危险别名。
+const GIT_DANGEROUS_SUBS = new Set([
+  "push", "send-pack", "send-email", "reset", "clean", "checkout", "switch", "restore", "branch", "tag",
+  "stash", "remote", "rm", "worktree", "submodule", "reflog", "update-ref", "gc", "prune", "config",
+]);
+const GIT_ENV_EXEC_RE = /^(?:GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|GIT_EXEC_PATH|GIT_PROXY_COMMAND|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_EXTERNAL_DIFF|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/i;
+const GIT_ENV_CFG_FILE_RE = /^GIT_CONFIG_(?:GLOBAL|SYSTEM)$/i;
+const NULL_DEV_RE = /^(?:\/dev\/null|nul|\\\\\.\\nul)$/i;
+
+function gitEnvInjectionReason(tokens, inv) {
+  const list = Array.isArray(tokens) ? tokens : [];
+  const idxs = Array.isArray(inv?.assignIdx) ? inv.assignIdx : [];
+  for (const i of idxs) {
+    const t = String(list[i] ?? "");
+    const eq = t.indexOf("=");
+    if (eq <= 0) continue;
+    const key = t.slice(0, eq);
+    const val = t.slice(eq + 1);
+    if (GIT_ENV_EXEC_RE.test(key) || (GIT_ENV_CFG_FILE_RE.test(key) && !NULL_DEV_RE.test(val))) {
+      return `环境变量 ${key} 注入可执行配置/凭据/命令路径（与 git config / -c 注入同效）`;
+    }
+  }
+  return null;
+}
+
+// shell 状态形态的环境变量设置（2026-12-27 第 7 轮探针实证：`cmd /c "set GIT_EDITOR=EVILMARK && git var
+// GIT_EDITOR"` 输出 EVILMARK，即前段的 set/export 会作用于同一次调用里的后续 git）。原实现只扫 git 命令
+// 之前的裸赋值（assignIdx），`set KEY=val && git …`/`export KEY=val; git …`/`$env:KEY='val'; git …` 全部穿透。
+const ENV_SET_HEADS = new Set(["set", "export", "setenv", "setx", "env"]);
+// 头部形态的选项 token（`setx /M KEY value`、`export -n KEY=val`、`env -u NAME VAR=val`、
+// `env --ignore-environment VAR=val`）：不能当键解析。复审必修：长选项（`--xxx`）原先不被识别，
+// 导致 `env --ignore-environment GIT_EDITOR=x git push` 的赋值位漏检。
+const ENV_OPT_RE = /^(?:--?|\/)[A-Za-z]/;
+// 带值选项按 head 区分（cmd `set /p KEY=val` 的 /p 是开关不带值；env 的 -u/--unset/-C/--chdir/--argv0 带值）：
+// 连同其值一起跳过
+const ENV_OPT_VALUE_BY_HEAD = {
+  setx: new Set(["/s", "/u", "/p"]),
+  // env 必带值选项（可附着 `-uNAME`/`--unset=NAME`，也可独立 `-u NAME`）；`--block-signal`/`--default-signal`/
+  // `--ignore-signal` 只接受附着值（探针：`env --block-signal TERM -S'…'` 中 TERM 变成命令名），故不入此表。
+  env: new Set(["-u", "--unset", "-c", "--chdir", "--argv0"]),
+};
+const ENV_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// `Env:KEY` / `Env:\KEY`（PSDrive 形态）/`$env:KEY` 三种作用域前缀
+const ENV_SCOPE_RE = /^(?:\$env:|Env:[\\/]?)([A-Za-z_][A-Za-z0-9_]*)(?:=([\s\S]*))?$/i;
+// Set-Item/New-Item（含别名 si/ni）的 Env: 作用域写入（`Set-Item Env:GIT_EDITOR evil`、
+// `Set-Item Env:\GIT_EDITOR x`、`Set-Item -Path Env:GIT_ASKPASS -Value x`）
+const ENV_SCOPE_HEADS = new Set(["set-item", "new-item", "si", "ni"]);
+// 去外层引号（`si "Env:\GIT_EDITOR" evil` / `set "GIT_EDITOR=x"` 若 tokenizer 保留引号会漏检）
+const unquote = (s) => String(s ?? "").replace(/^["']([\s\S]*)["']$/, "$1");
+
+// env 选项区扫描（2026-12-27 第 5/6 次复审 + 探针 18/19/20 实证）：
+// ① GNU env 在**首个非选项 token**（赋值或命令）处停止选项解析 —— `env FOO=1 -S'…'` 的 `-S` 变成赋值/命令名
+//    （探针 19：exit 0 打印环境 / exit 127 `'-S': No such file`），终止符 `--` 与 `-` 之后同样不再解析
+//    （探针 20 A1/A2/A3：`-` 后 `-S`/`-u`/`-i` 均被当命令名，exit 0 打印环境或 `'-u': No such file`）。
+//    故只扫描选项区，且**选项区之后不再做 -S 扫描**（既避免误拦子命令参数 `env -i git status --short`，
+//    也避免误拦已实证不执行的 `env FOO=1 -S git status` / `env -- -S'…'`）。
+// ② 选项区必须按带值头语义跳值，否则 `-uSSH_AUTH_SOCK`（unset 变量，探针实证输出 vi）会被误判为 `-S`，
+//    而 `-u FOO -S'…'` / `--unset FOO -S'…'` / `--unset=FOO -S'…'`（探针实证均真实执行注入）会漏检。
+// ③ 长带值头必须按**唯一前缀**匹配：探针 20 实证 `--u`/`--un`/`--uns`/`--unse`/`--unset` 与
+//    `--c`/`--ch`/`--chd`/`--chdi`/`--chdir` 全部被 GNU env 接受并吞掉后一 token（其后的 `-S` 仍被执行）；
+//    `--i` 歧义被 env 拒绝（exit 125），故前缀匹配不会误跳无值选项。
+// ④ `--split-string` 是唯一 `--s*` 长选项（探针 `env --help`），GNU 接受唯一缩写 `--s`/`--sp`/`--spl`；
+//    短选项 `-S` 可出现在合写簇任意位置（`-iS`/`-0S`/`-vS`，探针 `-vS` 真实执行）。
+// ⑤ 大小写按 fail-closed 归一（探针：GNU env 拒绝 `--SPLIT-STRING`，属有意过拦无效命令）。
+const ENV_SPLIT_REASON = "env -S/--split-string 拆分字符串可携带任意前置赋值与命令（护栏无法静态解析，fail-closed）";
+const ENV_LONG_VALUE_HEADS = ["--unset", "--chdir", "--argv0"];
+
+// 长选项是否吞掉后一 token（唯一前缀匹配；`--` 本身不算）
+function envLongTakesValue(head) {
+  const h = String(head ?? "").toLowerCase();
+  if (!h.startsWith("--") || h.length < 3) return false;
+  return ENV_LONG_VALUE_HEADS.some((name) => name.startsWith(h));
+}
+
+function envScanOptions(list, start) {
+  const norm = (s) => String(s ?? "").replace(/['"]/g, ""); // 引号内联归一（`--'sp'='…'`）
+  let i = start;
+  let assignStart = start;
+  let cmdIndex = -1;
+  // ① 选项区：至首个非选项 token 或终止符为止
+  while (i < list.length) {
+    const o = norm(list[i]);
+    if (o === "--" || o === "-") { i++; break; } // 终止符：其后不再有 env 选项（探针 20 A1/A2/A3）
+    if (o.startsWith("--")) {
+      if (/^--s/i.test(o)) return { reason: ENV_SPLIT_REASON, cmdIndex, assignStart };
+      const eq = o.indexOf("=");
+      const head = eq > 0 ? o.slice(0, eq) : o;
+      i += eq > 0 ? 1 : envLongTakesValue(head) ? 2 : 1;
+      continue;
+    }
+    if (o.startsWith("-")) {
+      let takeNext = false;
+      for (let c = 1; c < o.length; c++) {
+        const ch = o[c].toLowerCase();
+        if (ch === "s") return { reason: ENV_SPLIT_REASON, cmdIndex, assignStart }; // -S（含合写与附着值）
+        if (ch === "u" || ch === "c") { // 带值短头：余下为附着值；无附着值则下一 token 为其值
+          if (c === o.length - 1) takeNext = true;
+          break;
+        }
+      }
+      i += takeNext ? 2 : 1;
+      continue;
+    }
+    break; // 首个非选项 token：选项区结束
+  }
+  // ② 赋值区：跳过 NAME=VALUE，定位命令位（供嵌套 env 递归与注入判定）；命令位之后的子命令参数不再检查
+  assignStart = i;
+  while (i < list.length) {
+    if (ENV_ASSIGN_RE.test(norm(list[i]))) { i++; continue; }
+    cmdIndex = i;
+    break;
+  }
+  return { reason: null, cmdIndex, assignStart };
+}
+
+function envSetReason(tokens) {
+  const raw = Array.isArray(tokens) ? tokens : [];
+  // PowerShell 调用运算符（`& C:\...\setx.exe GIT_EDITOR x`）与点源（`.`）前置时剥离后再判 head
+  const list = raw.length && (raw[0] === "&" || raw[0] === ".") ? raw.slice(1) : raw;
+  if (!list.length) return null;
+  const pairs = [];
+  // 2026-12-27 审查必修：去掉路径与可执行扩展名（`C:\Windows\System32\setx.exe GIT_EDITOR evil` 原得到
+  // head=setx.exe 不入集合而漏放）
+  const head = unquote(list[0])
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.(?:exe|com|cmd|bat|ps1)$/i, "")
+    .toLowerCase();
+  if (head === "env") {
+    // 复审必修：`env -S/--split-string` 会把字符串拆成 argv 并执行，可携带任意前置赋值与命令，
+    // 护栏无法静态解析其内容 → fail-closed 直接拦。仅扫描**选项区**（探针实证首个非选项 token / 终止符之后
+    // env 不再解析选项），并对嵌套 `env env … -S'…'` **无层数上限**递归深入（第 6 次复审必修：原 `depth < 4`
+    // 使 5 层嵌套 `env env env env env -S'…'` 静态可证漏放，探针 20 D2 实证内层 env 真实执行 -S）。
+    // 同时按层收集赋值区（选项区之后、命令位之前）的 NAME=VALUE，纳入注入判定。
+    let start = 1;
+    while (start < list.length) {
+      const { reason, cmdIndex, assignStart } = envScanOptions(list, start);
+      if (reason) return reason;
+      const end = cmdIndex < 0 ? list.length : cmdIndex;
+      for (let k = assignStart; k < end; k++) {
+        const m = ENV_ASSIGN_RE.exec(unquote(list[k]));
+        if (m) pairs.push([m[1], m[2]]);
+      }
+      if (cmdIndex < 0) break;
+      const cmdHead = unquote(list[cmdIndex])
+        .replace(/^.*[\\/]/, "")
+        .replace(/\.(?:exe|com|cmd|bat|ps1)$/i, "")
+        .toLowerCase();
+      if (cmdHead !== "env") break;
+      start = cmdIndex + 1; // 严格前进（cmdIndex >= start），循环必然终止
+    }
+  }
+  let sawValueOpt = false;
+  if (ENV_SET_HEADS.has(head) && head !== "env") {
+    // 头部形态：跳过选项后收集「全部连续 NAME=VALUE」（2026-12-27 审查必修②：`export FOO=1 GIT_EDITOR=x`
+    // 原实现只取首个赋值即 break 造成漏放），再兼容 `setx KEY value` 的空格形态。
+    // env 走上方专用解析（选项区/赋值区/嵌套递归），此处排除以免 `--un GIT_EDITOR x` 这类
+    // 「长前缀带值头 + 值位」被空格形态误判成 `KEY value` 注入。
+    const valueOpts = ENV_OPT_VALUE_BY_HEAD[head] ?? new Set();
+    let i = 1;
+    while (i < list.length && ENV_OPT_RE.test(unquote(list[i]))) {
+      if (valueOpts.has(unquote(list[i]).toLowerCase())) sawValueOpt = true;
+      i += valueOpts.has(unquote(list[i]).toLowerCase()) ? 2 : 1;
+    }
+    while (i < list.length) {
+      const t = unquote(list[i]);
+      const m = ENV_ASSIGN_RE.exec(t);
+      if (m) { pairs.push([m[1], m[2]]); i++; continue; }
+      if (ENV_NAME_RE.test(t) && i + 1 < list.length) pairs.push([t, unquote(list[i + 1])]);
+      break;
+    }
+  }
+  if (head === "setx" && sawValueOpt) {
+    // 复审建议：setx 的 `/p [<password>]` 值可选，按带值跳过会吞掉变量位（`setx /u u /p GIT_EDITOR evil`，
+    // 探针实证该形态 `ERROR: Invalid syntax` 即 `/p` 吞掉了后一 token）；故**仅在本次调用出现过带值选项时**
+    // 对全部 token 补一次「裸危险键名」扫描（fail-closed；仅扫 GIT_ENV_EXEC_RE，避免误拦
+    // `setx GIT_CONFIG_GLOBAL /dev/null`，也避免误拦无选项的 `setx SAFE GIT_EDITOR`）。
+    for (let k = 1; k < list.length; k++) {
+      const bare = unquote(list[k]);
+      if (ENV_NAME_RE.test(bare) && GIT_ENV_EXEC_RE.test(bare)) pairs.push([bare, ""]);
+    }
+  }
+  if (ENV_SCOPE_HEADS.has(head)) {
+    // 全 token 扫描（head 已限定为 Set-Item/New-Item，误伤面小）：长公共参数会把 Env:KEY 推后超过前 5 位
+    for (let i = 1; i < list.length; i++) {
+      const m = ENV_SCOPE_RE.exec(unquote(list[i]));
+      if (m) pairs.push([m[1], m[2] ?? unquote(list[i + 1])]);
+    }
+  }
+  // 裸赋值前缀：连续扫描（不止 list[0]）——`A=1 GIT_SSH_COMMAND=x git push` / `A=1 GIT_EDITOR=x echo hi`
+  for (let i = 0; i < list.length; i++) {
+    const m = ENV_ASSIGN_RE.exec(unquote(list[i]));
+    if (!m) break;
+    pairs.push([m[1], m[2]]);
+  }
+  // $env:KEY / Env:KEY 只认命令位及其之前的赋值区：`echo $env:GIT_EDITOR=x` 这类参数文本不拦
+  const { cmdIndex } = findGitCommandIndex(list);
+  for (let i = 0; i <= cmdIndex && i < list.length; i++) {
+    const m = ENV_SCOPE_RE.exec(unquote(list[i]));
+    if (m) pairs.push([m[1], m[2] ?? unquote(list[i + 1])]);
+  }
+  for (const [key, val] of pairs) {
+    if (GIT_ENV_EXEC_RE.test(key)) {
+      return `环境变量 ${key} 注入可执行配置/凭据/命令路径（set/export/$env: 状态形态，与 git config / -c 注入同效）`;
+    }
+    if (GIT_ENV_CFG_FILE_RE.test(key) && !NULL_DEV_RE.test(String(val ?? "").trim())) {
+      return `环境变量 ${key} 指向外部配置文件（set/export/$env: 状态形态，可注入 hooksPath 等可执行配置）`;
+    }
+  }
+  return null;
+}
+
+// robocopy /MIR 或 /PURGE：镜像/清除同步会删除目标目录中源端不存在的文件（2026-12-27 第 7 轮探针实证：
+// /MIR 与 /E /PURGE 两种形态下 dst 中 extra.txt 均被删除，/E 对照组保留）。静态 permission 无 robocopy
+// 规则，--auto 下 ask 等同 allow。只认命令位（wrapper/赋值之后）的 robocopy，`echo robocopy /MIR` 不误拦。
+// 第 8 轮探针实证：robocopy 同时接受单横线开关 `robocopy src dst -MIR` / `-PURGE`（exit 2 成功且真实删除目标 extra 文件）。
+function robocopyMirrorReason(tokens) {
+  const list = Array.isArray(tokens) ? tokens : [];
+  if (!list.length) return null;
+  const { cmdIndex } = findGitCommandIndex(list);
+  const base = String(list[cmdIndex] ?? "")
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.(?:exe|com|cmd|bat)$/i, "")
+    .toLowerCase();
+  if (base !== "robocopy") return null;
+  for (let k = cmdIndex + 1; k < list.length; k++) {
+    if (/^[-/](?:mir|purge)$/i.test(String(list[k] ?? ""))) {
+      return "robocopy /MIR 或 /PURGE 会删除目标目录中源端不存在的文件（不可逆）";
+    }
+  }
+  return null;
+}
+
+// git parse-options 接受「唯一前缀缩写」（2026-12-27 探针：`git config --get-al user.name` exit 0；
+// 全局 `--config-e`/`--config-en` 被 git 拒绝 exit 129）。故危险长旗标必须按前缀匹配，否则
+// `--forc`/`--pru=now`/`--cruft-exp=now`/`--rem` 等缩写形态可绕过；歧义缩写时 git 自身 exit 129 拒绝，
+// 前缀匹配只对 git 可解析的唯一缩写生效，不会产生实际误放。
+// 危险旗标用 1 字符下限（fail-closed，覆盖 `--pru`/`--st`/`--d` 等短唯一前缀；歧义缩写 git 自身 exit 129 拒绝）；
+// 放行/保留类旗标（dry-run/cached/staged/keep-*）用 4 字符下限，避免扩大放行面。
+const LONG_FLAG_MIN_DANGEROUS = 1;
+const LONG_FLAG_MIN_ALLOW = 4;
+
+function longFlagMatches(token, name, minLen = LONG_FLAG_MIN_DANGEROUS) {
+  const t = String(token ?? "").toLowerCase();
+  if (!t.startsWith("--")) return false;
+  const flagPart = t.slice(2).split("=")[0];
+  if (!flagPart) return false;
+  if (flagPart === name) return true;
+  return flagPart.length >= minLen && name.startsWith(flagPart);
+}
+
+function hasExpireNowArg(args, flag) {
+  const name = String(flag ?? "").replace(/^--/, "").toLowerCase();
+  for (let i = 0; i < args.length; i++) {
+    const s = String(args[i] ?? "").toLowerCase();
+    if (s === "--") break; // `--` 之后是路径/字面值，不再当旗标
+    if (!s.startsWith("--")) continue;
+    const eq = s.indexOf("=");
+    const flagPart = eq > 0 ? s.slice(2, eq) : s.slice(2);
+    const matched = flagPart === name || (flagPart.length >= LONG_FLAG_MIN_DANGEROUS && name.startsWith(flagPart));
+    if (!matched) continue;
+    const v = eq > 0 ? s.slice(eq + 1) : String(args[i + 1] ?? "").toLowerCase();
+    if (v === "now" || v === "all") return true;
+  }
+  return false;
+}
+// 前导只读动作：读不构成注入。`--get*` 全族只读（git 接受唯一前缀缩写，2026-12-27 探针：
+// `git config --get-al user.name` exit 0），`--list`/`-l` 同为只读；`--get-urlmatch` 亦为纯查询
+// （探针：`git config --get-urlmatch core.sshCommand URL` exit 1 且配置零写入）。
+const GIT_CFG_READONLY_FLAGS = /^(?:--get[a-z-]*(?:=.*)?|--list|-l)$/i;
+// 删除/改名类动作：会移除或迁移既有配置（`git config --unset core.hooksPath` 可解除已部署的安全钩子；
+// `--rename-section foo core` 可把 `foo.hooksPath` 迁成 `core.hooksPath`）。
+// 2026-12-27 审查必修：原把 `--unset/--unset-all` 归入只读短路，导致删除可执行类配置键不被拦；
+// 复审必修：前缀须覆盖更短唯一前缀（`--rem`/`--ren`，探针实证 `--remove-sect core` 生效），
+// 且 rename 必须同时检查新段名。歧义缩写（如 `--uns`/`--re`）git 自身 exit 129 拒绝，无误放风险。
+const GIT_CFG_DELETE_FLAGS = /^--(?:uns|rem|ren)/i;
+
+function aliasValueIsDangerous(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return false;
+  if (s.startsWith("!")) return true; // shell alias：可执行任意命令
+  const firstRaw = s.split(/\s+/)[0];
+  // 旗标前置 alias（2026-12-27 第 7 轮探针实证：`git config alias.x '-c core.editor=EVILALIAS var GIT_EDITOR'`
+  // 后 `git x` 实际输出 EVILALIAS）：展开后等价 `git -c … <sub>`，可绕过本层对全局注入与危险子命令的检查。
+  if (firstRaw.startsWith("-")) return true;
+  const first = firstRaw.toLowerCase().replace(/^.*[\\/]/, "");
+  return GIT_DANGEROUS_SUBS.has(first);
+}
+
+// 通用 shell 段/wrapper 内嵌脚本/$() 子脚本遍历（与 blockAutoWalk 同用 scanShell + tokenizeSegment + shellInnerScriptEntries）：
+// visit(tokens) 返回非空字符串（拦截原因）即短路返回；遍历完未命中返回 null。超深嵌套不展开（由 C1 层处理深嵌套策略）。
+// posix 标记当前脚本所属 shell 词法：win32 顶层默认 PowerShell（false），POSIX sh 段头与其 -c 内嵌脚本传 true 并逐层继承。
+function forEachShellTokens(cmd, visit, depth = 0, posix = process.platform !== "win32") {
+  if (depth > 8) return null;
+  const { segments, subscripts } = scanShell(String(cmd ?? ""), posix);
+  for (const seg of segments) {
+    const tokens = tokenizeSegment(seg, posix || POSIX_SHELL_HEAD_RE.test(seg));
+    if (!tokens.length) continue;
+    const r = visit(tokens);
+    if (r) return r;
+    for (const e of shellInnerScriptEntries(tokens)) {
+      const rr = forEachShellTokens(e.script, visit, depth + 1, e.posix);
+      if (rr) return rr;
+    }
+  }
+  for (const sub of subscripts) {
+    const rr = forEachShellTokens(sub, visit, depth + 1, posix);
+    if (rr) return rr;
+  }
+  return null;
+}
+
+// clean 单次顺序选项状态扫描（2026-12-27 手动复审两轮必修）：
+// 1) 屏蔽带值选项（-e / --exclude 及前缀）的值 token 与簇内附着值——`git clean -f -e --dry-run` 把 `--dry-run` 吞作排除模式，
+//    探针实证 exit 0 真删文件（`-e --` 消费 `--` 后后续 `--dry-run` 仍被 git 当旗标，与下方 i++ 跳过单 token 行为一致已实测）；
+// 2) 按出现顺序更新布尔状态（后旗标覆盖先旗标）：`--no-dry-run`/`--no-interactive` 关闭预演/交互（探针实证
+//    `-n --no-dry-run -f` 与 `-i --no-interactive -f` 均真删，`--no-dry-run -n -f` 恢复预演）；
+// 3) git OPT_BOOL 拒绝 `=值`（探针实证 `--dry-run=false`/`=0` 均 exit 129 不执行），故 `=值` 形式不放行（fail-closed 不删即安全）。
+function cleanProtectionState(args) {
+  let dryRun = false, interactive = false;
+  for (let i = 0; i < args.length; i++) {
+    const raw = String(args[i] ?? "");
+    if (raw === "--") break;
+    if (raw.startsWith("--")) {
+      const eq = raw.indexOf("=");
+      const namePart = raw.slice(2, eq > 0 ? eq : undefined).toLowerCase();
+      if (!namePart) continue;
+      if (namePart.startsWith("no-")) {
+        // 关闭保护方向取 minLen=1 宽松前缀（覆盖 --no-dr/--no-in 等唯一否定缩写，宁可多拦不可漏拦）
+        const rest = namePart.slice(3);
+        if (eq < 0 && rest && "dry-run".startsWith(rest)) dryRun = false;
+        else if (eq < 0 && rest && "interactive".startsWith(rest)) interactive = false;
+        continue;
+      }
+      if ("exclude".startsWith(namePart)) {
+        if (eq < 0) i++; // 下一 token 是排除模式值
+        continue;
+      }
+      if (namePart === "dry-run" || (namePart.length >= LONG_FLAG_MIN_ALLOW && "dry-run".startsWith(namePart))) {
+        dryRun = eq < 0;
+        continue;
+      }
+      if (namePart === "interactive" || (namePart.length >= LONG_FLAG_MIN_DANGEROUS && "interactive".startsWith(namePart))) {
+        interactive = eq < 0;
+      }
+      continue;
+    }
+    if (raw.startsWith("-") && raw.length > 1) {
+      for (let c = 1; c < raw.length; c++) {
+        const ch = raw[c];
+        if (ch === "e") {
+          if (c === raw.length - 1) i++; // 簇尾 -e：下一 token 是排除模式值
+          break; // 簇内 -e<pat>：剩余字符均为模式值
+        }
+        if (!/[A-Za-z]/.test(ch)) break;
+        if (ch === "n") dryRun = true;
+        else if (ch === "i") interactive = true;
+      }
+    }
+  }
+  return { dryRun, interactive };
+}
+
+// rm 递归强删 token 判定（替代原裸正则多旗标/尾旗标漏检：rm -rfv / rm -v -rf / rm -r -fv）：
+// 与原裸短语口径一致不限于命令位（保留 find -exec rm / docker exec rm 覆盖），扫描每个独立 `rm` token 之后 `--` 之前的旗标；
+// r/R 记递归、f/F 记强制（兼容原 `/i` 下 `rm -R -F` 用例），长选项支持 --recursive/--force 及唯一前缀；引号整词 "rm -rf" 是单 token 不误伤。
+function rmRecursiveForceInTokens(tokens) {
+  const list = Array.isArray(tokens) ? tokens : [];
+  for (let i = 0; i < list.length; i++) {
+    if (String(list[i] ?? "").toLowerCase() !== "rm") continue;
+    let rec = false, force = false;
+    for (let k = i + 1; k < list.length; k++) {
+      const t = String(list[k] ?? "");
+      if (t === "--") break;
+      if (!t.startsWith("-") || t.length < 2) continue;
+      if (t.startsWith("--")) {
+        const name = t.slice(2).toLowerCase().split("=")[0];
+        if (name && "recursive".startsWith(name)) rec = true;
+        else if (name && "force".startsWith(name)) force = true;
+        continue;
+      }
+      for (let c = 1; c < t.length; c++) {
+        const ch = t[c].toLowerCase();
+        if (!/[a-z]/.test(ch)) break;
+        if (ch === "r") rec = true;
+        else if (ch === "f") force = true;
+      }
+    }
+    if (rec && force) return "rm -rf";
+  }
+  return null;
+}
+
+// PowerShell Remove-Item 及内置别名（PS 5.1 Get-Alias 实测 del/erase/rd/ri/rm/rmdir）的唯一前缀参数：
+// PS 5.1 参数元数据实测 -r 唯一匹配 -Recurse，-fo 起唯一匹配 -Force（-f 与 -Filter 歧义会被 PS 拒绝，故 force 前缀下限 2）。
+// 按命令位锚定（含管道右段经 forEachShellTokens 切分后的命令位），仅认单横线 `-` 参数（cmd 的 /s /q 由 DENY_BASH 专门规则处理）。
+const PS_REMOVE_HEADS = new Set(["remove-item", "del", "erase", "rd", "ri", "rm", "rmdir"]);
+function psRemoveItemRecurseForceInTokens(tokens) {
+  const list = Array.isArray(tokens) ? tokens : [];
+  if (!list.length) return null;
+  const { cmdIndex } = findGitCommandIndex(list);
+  const base = String(list[cmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+  if (!PS_REMOVE_HEADS.has(base)) return null;
+  let rec = false, force = false;
+  for (let i = cmdIndex + 1; i < list.length; i++) {
+    const raw = String(list[i] ?? "");
+    if (!raw.startsWith("-") || raw.startsWith("--") || raw.length < 2) continue;
+    const name = raw.slice(1).split(":")[0].toLowerCase();
+    if (name && "recurse".startsWith(name)) rec = true;
+    if (name.length >= 2 && "force".startsWith(name)) force = true;
+  }
+  return rec && force ? "Remove-Item -Recurse -Force" : null;
+}
+
+function gitWorktreeTokensBlockReason(tokens, inherited = null, seen = null, budget = null) {
+  const inv = parseGitInvocation(tokens);
+  if (!inv) return null;
+  const args = inv.args;
+  if (inv.sub === "reset") {
+    // reset 位置参数不终止 parse-options（`git reset HEAD --hard` 实证硬重置）；`--pathspec-from-file --hard` 会把 --hard 当文件名
+    // （git 因打不开该文件名 exit 非零），此处 hasLongFlag 仍拦属安全方向 fail-closed，无真实误放。
+    return hasLongFlag(args, "hard") ? "git reset --hard 丢弃工作区改动（含 --h/--ha/--har 前缀缩写及位置参数混排）" : null;
+  }
+  if (inv.sub === "clean") {
+    const { dryRun, interactive } = cleanProtectionState(args);
+    if (dryRun || interactive) return null;
+    return "git clean 删除未跟踪文件/目录（含 requireForce=false 裸调用与 -x 等选择器；--dry-run/-n 预演除外）";
+  }
+  // 一次性 -c alias 展开（探针实证：`git -c alias.r=reset r --hard`、`!git reset` + `--hard` 以及 `!` 内子 git 继承外层 -c 的
+  // `git -c alias.s='!git r' -c alias.r='reset --hard' s`（git 经 GIT_CONFIG_PARAMETERS 传子进程）均真实还原脏文件）：
+  // 1) 展开时把调用处原参数 inv.args 拼在别名值之后（git 语义即别名值 + 调用参数）；内建子命令优先于同名 alias（内建名不进此分支）；
+  // 2) inherited 表示外层 `!` shell 别名子进程继承的别名表，本地 -c 覆盖同名键；seen 记录本次调用链已展开别名键：
+  //    每次递归严格加入新别名键、键全集 ⊆ 整串命令出现的有限别名键集，故必在 ≤|键集| 步内终止（不设固定深度截断，杜绝第 N+1 级绕过）；
+  //    命中重复键说明别名成环（普通别名 git 自身报 loop 不执行，而 `!git a` 自引用 shell 别名实测会无限 fork 子进程），统一 fail-closed 拦截。
+  // 边界声明：--config-env 别名值来自环境变量、持久化两步 `git config alias` 属配置/环境注入面，由 C1 `--auto` 层覆盖，不在此展开。
+  const globals = inv.globals;
+  const aliases = new Map(inherited ?? []);
+  for (let i = 0; i < globals.length; i++) {
+    const t = String(globals[i] ?? "");
+    let kv = null;
+    if (t === "-c") { kv = String(globals[i + 1] ?? ""); i++; }
+    else if (t.startsWith("-c") && t.length > 2) kv = t.slice(2);
+    if (kv === null) continue;
+    const eq = kv.indexOf("=");
+    const key = (eq >= 0 ? kv.slice(0, eq) : kv).toLowerCase();
+    if (key.startsWith("alias.") && key.length > 6) aliases.set(key.slice(6), eq >= 0 ? kv.slice(eq + 1) : "");
+  }
+  // inv.sub 在 parseGitInvocation 已 .toLowerCase()、key 亦 .toLowerCase()，与 git 别名大小写不敏感一致（实测 alias.FOO 用 FOO/foo 均执行）
+  const av = aliases.get(inv.sub);
+  if (av !== undefined && av.trim()) {
+    if (seen && seen.has(inv.sub)) return `git -c alias.${inv.sub} 别名循环展开（fail-closed 拦截）`;
+    // 共享工作量预算防 `!` 分支脚本扇出指数展开；耗尽时 fail-closed 拦截而非放行
+    const b = budget ?? { left: 512 };
+    if (b.left <= 0) return "git 别名展开总工作量预算耗尽（fail-closed 拦截）";
+    b.left--;
+    const nextSeen = new Set(seen ?? []);
+    nextSeen.add(inv.sub);
+    const body = av.trim();
+    const why = body.startsWith("!")
+      ? gitWorktreeConstantBlockReason(
+          body.slice(1) + (args.length ? " " + args.map((a) => "'" + String(a).replace(/'/g, "'\\''") + "'").join(" ") : ""),
+          aliases,
+          nextSeen,
+          b,
+        )
+      : gitWorktreeTokensBlockReason([tokens[inv.gitIndex], ...globals, ...tokenizeSegment(body), ...args], aliases, nextSeen, b);
+    if (why) return `git -c alias.${inv.sub} 别名展开触发不可逆操作（${why}）`;
+  }
+  return null;
+}
+
+function gitWorktreeConstantBlockReason(cmd, inherited = null, seen = null, budget = null) {
+  const b = budget ?? { left: 512 };
+  return forEachShellTokens(cmd, (tokens) => gitWorktreeTokensBlockReason(tokens, inherited, seen, b));
+}
+
+// 包发布常时检查（替代原 DENY_BASH publish 正则，第 7 轮已要求覆盖 pnpm/yarn/bun）：
+// npm nopt 实测真值表（10.9.9 `npm config list <flags>`）：
+// - 只有精确小写 "false" 使 dry-run 变 false（`--dry-run=false`、`--dry-run false`；`--dry-run False`、`--dry-run 0` 均仍为 true 且不消费下一 token）；
+// - `=` 附着值仅字面 "false" 为假（`=0`/`=off`/`=no` 实测均 dry-run=true）；
+// - `--dry`/`--dry-r` 与 `--no-dry` 等唯一前缀缩写生效。
+// 非 npm（pnpm/yarn/bun，本机未安装无法实测）采用保守口径：仅裸 `--dry-run` 或 `--dry-run=true` 视为预演，其余 `=值` 一律按非预演拦。
+const PKG_BIN_RE = /^(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe|bat|ps1))?$/i;
+const PKG_VALUE_FLAGS = new Set([
+  "--tag", "--access", "--registry", "--otp", "--loglevel", "--log-level", "--scope", "--workspace", "-w",
+  "--include", "--omit", "--cache", "--prefix", "--userconfig", "--globalconfig", "--proxy", "--https-proxy",
+  "--ca", "--cafile", "--cert", "--key", "--audit-level", "--filter", "--cwd", "--dir",
+  // 注意不放 "-f"：npm 的 -f 是 --force 布尔缩写（`npm -f publish` 必须照常识别 publish 子命令）。
+  // pnpm 的短写 -C/--dir、-F/--filter 在循环中按 raw 精确大小写单独处理（避免 npm -C/-f 被误当带值短旗标吞掉 publish 子命令）。
+]);
+// 非发布子命令集合：仅当 positionals[0] 不在此集合中时才用「包含 publish 参数」兜底（防未建模带值全局旗标把子命令位错开），
+// 避免 `npm run publish`（本地脚本）、`npm install publish`（安装名为 publish 的包）、`npm view publish` 被误判为发包。
+const PKG_NON_PUBLISH_SUBS = new Set([
+  "run", "run-script", "install", "i", "ci", "add", "remove", "rm", "uninstall", "config", "get", "set", "delete",
+  "ls", "list", "ll", "la", "view", "info", "show", "test", "t", "tst", "pack", "link", "ln", "unlink", "version",
+  "init", "create", "exec", "x", "dlx", "help", "h", "doctor", "fund", "audit", "outdated", "update", "up", "upgrade",
+  "why", "cache", "dedupe", "prune", "rebuild", "restart", "start", "stop", "bin", "root", "prefix", "whoami",
+  "token", "team", "org", "owner", "dist-tag", "star", "stars", "search", "s", "se", "repo", "bugs", "issues", "docs",
+  "home", "ping", "profile", "access", "hooks", "sbom", "pkg", "unpublish",
+]);
+
+function pkgDryRunFlag(raw, low, nextRaw, isNpm) {
+  const eq = low.indexOf("=");
+  const flagPart = eq > 0 ? low.slice(0, eq) : low;
+  const valPart = eq > 0 ? raw.slice(eq + 1) : null; // 保留原始大小写（nopt 对 "False" 与 "false" 区分）
+  const aff = isNpm ? /^--dry(?:-r(?:u(?:n)?)?)?$/.test(flagPart) : flagPart === "--dry-run";
+  const neg = isNpm ? /^--no-dry(?:-r(?:u(?:n)?)?)?$/.test(flagPart) : flagPart === "--no-dry-run";
+  if (!aff && !neg) return null;
+  if (neg) return { dryRun: false, consumeNext: false };
+  if (valPart !== null) return { dryRun: isNpm ? valPart !== "false" : valPart === "true", consumeNext: false };
+  // `--dry-run false`：npm 实测消费小写 false 置预演 false；其它包管理器遇到字面 false 也按关闭预演 fail-closed 消费拦截。
+  if (nextRaw === "false") return { dryRun: false, consumeNext: true };
+  if (isNpm && nextRaw === "true") return { dryRun: true, consumeNext: true }; // npm nopt 亦消费精确小写 "true"
+  return { dryRun: true, consumeNext: false };
+}
+
+function packagePublishBlockReason(cmd) {
+  return forEachShellTokens(cmd, (tokens) => {
+    const { cmdIndex } = findGitCommandIndex(tokens);
+    const base = String(tokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "");
+    if (!PKG_BIN_RE.test(base)) return null;
+    const isNpm = /^npm(?:\.(?:cmd|exe|bat|ps1))?$/i.test(base);
+    const list = tokens.slice(cmdIndex + 1);
+    let dryRun; // undefined=未指定；按出现顺序覆盖（后出现的 --dry-run/--no-dry-run 覆盖先出现的）
+    const positionals = [];
+    let afterDashDash = false;
+    for (let i = 0; i < list.length; i++) {
+      const raw = String(list[i] ?? "");
+      const low = raw.toLowerCase();
+      if (!afterDashDash && raw === "--") { afterDashDash = true; continue; }
+      // npm 10.9.9 实测：`--` 后首个 token 仍作为子命令执行（`npm -- publish` 真发包，`npm -- --tag next config get dry-run` 报 Unknown command "--tag"），
+      // 故 `--` 后 token 原样计入 positionals（仅不再解析旗标/dry-run）；`npm run x -- publish` 因 firstSub=run 在非发布子命令集合内仍放行。
+      if (afterDashDash) { positionals.push(raw); continue; }
+      if (low.startsWith("-") && low.length > 1) {
+        const dr = pkgDryRunFlag(raw, low, String(list[i + 1] ?? ""), isNpm);
+        if (dr) { dryRun = dr.dryRun; if (dr.consumeNext) i++; continue; }
+        if (!low.includes("=") && (PKG_VALUE_FLAGS.has(low) || (!isNpm && (raw === "-C" || raw === "-F")))) i++; // 跳过常见带值全局/命令旗标的值 token
+        continue;
+      }
+      positionals.push(raw);
+    }
+    if (!positionals.length) return null;
+    const firstSub = positionals[0].toLowerCase();
+    const isPublish = firstSub === "publish" || (!PKG_NON_PUBLISH_SUBS.has(firstSub) && positionals.some((p) => p.toLowerCase() === "publish"));
+    if (!isPublish) return null;
+    if (dryRun === true) return null;
+    return "包发布到 registry（publish 未处于有效 --dry-run 预演状态，或预演被 --dry-run=false/--no-dry-run 关闭）";
+  });
+}
+
+// 统一判定「配置键 × 值」是否构成注入/不可逆风险（git config 写入与 -c/--config-env 注入共用同一口径）。
+function cfgKeyReason(key, val) {
+  const k = String(key ?? "").toLowerCase();
+  const v = String(val ?? "").trim();
+  if (k.startsWith("alias.")) {
+    return aliasValueIsDangerous(v) ? "危险 alias（可把 push/reset 等改名为未受检子命令，或以 -c 前置注入全局配置绕过护栏）" : null;
+  }
+  if (GIT_EXEC_CFG_RE.test(k)) {
+    return "可执行/劫持类配置键（core.hooksPath/core.pager/core.editor/core.sshCommand 等，可注入任意命令执行）";
+  }
+  if (GIT_PROTO_CFG_RE.test(k) && v.toLowerCase() !== "never") {
+    return "protocol 传输策略放行（protocol.allow/protocol.ext.allow 非 never 会启用 ext:: 远程助手执行任意命令）";
+  }
+  if (GIT_PRUNE_CFG_RE.test(k) && EXPIRE_NOW_VAL_RE.test(v)) {
+    return "gc 立即过期策略（gc.pruneExpire/gc.reflogExpire 等设为 now/all，gc 会立即清理不可达对象或清空 reflog，悬空提交不可恢复）";
+  }
+  return null;
+}
+
+// git config 的带值旗标（parse_options 语义下需连同其值一起跳过）
+const GIT_CFG_VALUE_FLAGS = new Set(["-f", "--file", "--blob", "--type", "--default"]);
+
+// 2026-12-27 第 7 轮探针实证（git 2.49，parse_options 语义）：选项只在首个非旗标参数之前生效，其后全部是
+// 位置参数 —— `git config --file t user.name --global` 实际写入 user.name="--global"；
+// `git config --file t core.hooksPath --get` 实际写入 core.hooksPath="--get"；
+// `git config --file t alias.x '-c core.editor=EVILALIAS var GIT_EDITOR'` 写入成功且 `git x` 真实注入全局 -c。
+// 原实现把「以 - 开头的下一 token」一律当旗标（只读短路 + !next.startsWith("-")），这三类写入全部漏放。
+function gitConfigWriteReason(args) {
+  const list = Array.isArray(args) ? args : [];
+  let p = 0;
+  let readonly = false;
+  let delAction = "";
+  while (p < list.length) {
+    const t = String(list[p] ?? "");
+    if (!t.startsWith("-")) break;
+    if (GIT_CFG_READONLY_FLAGS.test(t)) readonly = true; // 前导只读动作：读不构成注入
+    if (GIT_CFG_DELETE_FLAGS.test(t)) delAction = t.toLowerCase();
+    p += GIT_CFG_VALUE_FLAGS.has(t.toLowerCase()) ? 2 : 1;
+  }
+  if (delAction) {
+    // 删除/改名类：只拦会解除既有防护的目标 —— `--unset core.hooksPath` 等可执行类键，
+    // `--remove-section core`（整段删除含 hooksPath 的 core 段），
+    // 以及 `--rename-section <旧> <新>` 的**新旧两段**（`foo` → `core` 会把 foo.hooksPath 迁成 core.hooksPath）；
+    // 其余删除（user.name / alias / protocol / gc 策略回默认）放行。
+    // 复审建议：删除判定前置于 readonly 短路（`--list --unset core.hooksPath` 这类多动作组合按 fail-closed 拦）。
+    const isSectionOp = /^--(?:rem|ren)/i.test(delAction);
+    // 复审建议（fail-closed）：删除类动作的「名字位」可能被交错选项推后
+    // （`git config --unset --fixed-value core.hooksPath`），故从 p 起扫描**全部非旗标 token** 逐个判定；
+    // rename 的旧/新段名与多余位置参数（git 会报错）一并覆盖。
+    const names = [];
+    for (let i = p; i < list.length; i++) {
+      const t = String(list[i] ?? "");
+      if (t.startsWith("-")) {
+        if (GIT_CFG_VALUE_FLAGS.has(t.toLowerCase())) i++; // 带值旗标连同其值跳过
+        continue;
+      }
+      names.push(t);
+    }
+    if (!names.length) names.push("");
+    const norm = names.map((raw) => {
+      const eq = raw.indexOf("=");
+      return (eq > 0 ? raw.slice(0, eq) : raw).toLowerCase();
+    });
+    const risky = norm.some((nm) => (isSectionOp ? nm === "core" || nm.startsWith("core.") : GIT_EXEC_CFG_RE.test(nm)));
+    if (risky) {
+      return `git config ${delAction} 删除/迁移可执行安全类配置（${norm.join(" → ")}；会解除既有钩子或劫持防护）`;
+    }
+    return null;
+  }
+  if (readonly) return null;
+  let consumed = p;
+  if (p < list.length) {
+    const a = String(list[p] ?? "");
+    const eq = a.indexOf("=");
+    const key = (eq > 0 ? a.slice(0, eq) : a).toLowerCase();
+    const hasValue = eq > 0 || p + 1 < list.length;
+    if (hasValue) {
+      const why = cfgKeyReason(key, eq > 0 ? a.slice(eq + 1) : String(list[p + 1] ?? ""));
+      if (why) return `git config 写入${why}`;
+      consumed = eq > 0 ? p + 1 : p + 2;
+    } else {
+      consumed = p + 1;
+    }
+  }
+  // 兜底：只扫描首轮未消费的剩余位置参数（防未建模旗标组合把危险键推到非首位；fail-closed 优先）。
+  // 2026-12-27 审查建议 + 探针实证：`git config user.email core.hooksPath=a@b` 只写 user.email
+  // （core.hooksPath 未写入），故首轮已消费的 key/value 位不再重复判定，避免「值里含危险键文本」误拦。
+  for (let i = consumed; i < list.length; i++) {
+    const a = String(list[i] ?? "");
+    if (a.startsWith("-")) continue;
+    const eq = a.indexOf("=");
+    if (eq <= 0 && i + 1 >= list.length) continue;
+    const key = (eq > 0 ? a.slice(0, eq) : a).toLowerCase();
+    const why = cfgKeyReason(key, eq > 0 ? a.slice(eq + 1) : String(list[i + 1] ?? ""));
+    if (why) return `git config 写入${why}`;
+  }
+  return null;
+}
+
+function gitExecConfigReason(inv, tokens) {
+  const { sub, args, gitIndex, subIndex } = inv;
+  // 全局 `-c` / `--config-env` 注入：tokenizeSegment 按 shell 词法合并无空白相邻片段（`alias.p='!git push'` 是单个 token），
+  // 故只在子命令之前的全局区扫描 `-c`/`--config-env` 的值；`=` 结尾拼接仅兼容附着/拆分残留形态。
+  const list = Array.isArray(tokens) ? tokens : [];
+  const start = typeof gitIndex === "number" ? gitIndex + 1 : 0;
+  const end = typeof subIndex === "number" ? subIndex : list.length;
+  // --config-env=key=ENVNAME 的真实值来自环境变量而非字面值（第 8 轮探针实证：`--config-env=alias.x=R8_ALIAS`
+  // 在 R8_ALIAS='!…' 下真实执行任意命令、`--config-env=gc.pruneExpire=R8_EXPIRE` 把 gc 过期时间变成 now）。
+  // 原实现把「环境变量名」当配置值传给 cfgKeyReason，R8_ALIAS 不是危险 alias 字面故全部放行。
+  // 现先解析内联赋值（命令前 `ENV=val git …`）与进程 env：解析到真实值则按真实值判；解析不到（如外层 shell
+  // 先前 export/set 的变量）且键的值决定危险性（alias/gc 立即过期/protocol 策略）时 fail-closed 拦截。
+  const inlineEnv = {};
+  if (Array.isArray(inv.assignIdx)) {
+    for (const ai of inv.assignIdx) {
+      const aTok = String(list[ai] ?? "");
+      const aEq = aTok.indexOf("=");
+      if (aEq > 0) inlineEnv[aTok.slice(0, aEq)] = aTok.slice(aEq + 1);
+    }
+  }
+  for (let i = start; i < end; i++) {
+    const t = String(list[i] ?? "");
+    const low = t.toLowerCase();
+    // 2026-12-27 审查建议 + 探针（`git --exec-path=<dir> config --get user.name` exit 0）：--exec-path=<dir>
+    // 让 git 从指定目录解析 git-* 子命令，目录可由攻击者提供 → 任意二进制执行；无值形态（打印路径）放行。
+    if (low.startsWith("--exec-path=")) {
+      return "git --exec-path=<dir> 劫持子命令解析路径（可执行攻击者提供的 git-* 二进制）";
+    }
+    let val = "";
+    let fromEnvFlag = false;
+    if (low === "-c" || low === "--config-env") {
+      fromEnvFlag = low === "--config-env";
+      val = String(list[i + 1] ?? "");
+      if (val.endsWith("=") && i + 2 < end) val += String(list[i + 2] ?? "");
+    } else if (low.startsWith("--config-env=")) {
+      fromEnvFlag = true;
+      val = t.slice("--config-env=".length);
+    } else if (low.startsWith("-c") && t.length > 2) val = t.slice(2);
+    else continue;
+    const eq = val.indexOf("=");
+    const key = (eq > 0 ? val.slice(0, eq) : val).toLowerCase();
+    let valueToCheck = eq > 0 ? val.slice(eq + 1) : "";
+    if (fromEnvFlag && eq > 0) {
+      const envName = val.slice(eq + 1).trim();
+      let resolved;
+      if (envName) {
+        if (Object.prototype.hasOwnProperty.call(inlineEnv, envName)) resolved = inlineEnv[envName];
+        else if (typeof process.env[envName] === "string") resolved = process.env[envName];
+      }
+      if (resolved === undefined && (key.startsWith("alias.") || GIT_PRUNE_CFG_RE.test(key) || GIT_PROTO_CFG_RE.test(key))) {
+        return `git --config-env 注入（${key} 引用的环境变量 ${envName || "(空)"} 的值无法静态确认，--auto 无人值守下按 fail-closed 拦截）`;
+      }
+      if (resolved !== undefined) valueToCheck = resolved;
+    }
+    const why = cfgKeyReason(key, valueToCheck);
+    if (why) return `git -c/--config-env 注入${why}`;
+  }
+  // 2026-12-27 审查必修①：config 分支原先在此之前提前 return，跳过上面的全局 -c/--config-env 扫描，
+  // 导致 `git -c core.editor=<cmd> config -e` 放行（探针实证 git 采用注入的编辑器 → 任意命令执行）。
+  // 现改为先完成全局注入扫描，再判定 config 自身的写入。
+  if (sub === "config") return gitConfigWriteReason(args);
+  return null;
+}
+
+// git 短旗标簇解析（2026-12-27 第 8 轮探针实证）：带值短头（OPT_STRING 等）在簇中出现时，其后字符
+// （若位于簇尾则为下一个 token）是它的值而非短旗标 —— `push -on` 是 `-o n`（push-option 值 n，真实推送非预演）、
+// `clean -e -n` 把 `-n` 吞作排除模式（非预演）、`restore -sS` 把 S 吞作源 ref；反之原朴素子串判定把
+// `checkout -bfix`（建分支 fix）误当 `-f`、`switch -cfix`/`tag -mdelete` 误当 `-f`/`-d`。
+// 注意 valueOpts 必须按子命令精确传：branch 的 -m/-M/-c/-C 是 OPT_CMDMODE 不吃附着值（`branch -mfoo`
+// 探针报 unknown switch 'o'，git 确实在簇内继续解析了 `-f`），故 branch 只把 `-u` 放入 valueOpts。
+function hasShortFlag(args, ch, valueOpts) {
+  const valSet = Array.isArray(valueOpts) && valueOpts.length ? new Set(valueOpts) : null;
+  for (let i = 0; i < args.length; i++) {
+    const t = String(args[i] ?? "");
+    if (t === "--") break; // -- 之后为位置参数，不再解释为旗标
+    if (!t.startsWith("-") || t.startsWith("--") || t.length < 2) continue;
+    for (let c = 1; c < t.length; c++) {
+      const cur = t[c];
+      if (cur === ch) return true; // 先判目标（target 本身在 valueOpts 中时如 -B/-S 也能正确命中）
+      if (valSet && valSet.has(cur)) {
+        if (c === t.length - 1) i++; // 带值头在簇尾：跳过下一个值 token（如 `-o -n`、`-e -n`）
+        break; // 本 token 剩余部分均为该选项的值
+      }
+      if (!/[A-Za-z]/.test(cur)) break; // 非字母字符不属于纯短旗标字符序列
+    }
+  }
+  return false;
+}
+
+// git push 预演旗标（-n/--dry-run）须感知带值旗标对值 token 的吞噬（2026-12-27 本地 bare 远端沙箱实证）：
+// `git push -o --dry-run`、`--push-option --dry-run`、`--repo --dry-run`、`--repo -n` 中 --dry-run/-n 被吞作带值旗标的参数，真实推送成功（pushed=true）。
+// 吞值侧从严（长带值旗标按唯一前缀匹配 minLen=1，歧义缩写 git 自身 exit 129 拒绝，多跳过值 token 只会更倾向拦截 fail-closed）；
+// 预演识别侧仍按放行下限 LONG_FLAG_MIN_ALLOW=4；带 `=` 附着值不消费下一 token；短簇内 `-o` 余下字符均为值（`-on` = `-o n` 非预演，既有测试锁定）。
+const PUSH_VALUE_LONGS = ["repo", "push-option", "receive-pack", "exec", "recurse-submodules"];
+function pushDryRunPresent(args) {
+  for (let i = 0; i < args.length; i++) {
+    const t = String(args[i] ?? "");
+    if (t === "--") break;
+    if (t.startsWith("--")) {
+      if (!t.includes("=") && PUSH_VALUE_LONGS.some((n) => longFlagMatches(t, n, 1))) { i++; continue; }
+      if (longFlagMatches(t, "dry-run", LONG_FLAG_MIN_ALLOW)) return true;
+      continue;
+    }
+    if (!t.startsWith("-") || t.length < 2) continue;
+    for (let c = 1; c < t.length; c++) {
+      const ch = t[c];
+      if (ch === "o") { if (c === t.length - 1) i++; break; }
+      if (ch === "n") return true;
+      if (!/[A-Za-z]/.test(ch)) break;
+    }
+  }
+  return false;
+}
+
+function hasLongFlag(args, name, minLen = LONG_FLAG_MIN_DANGEROUS) {
+  for (const t of args) {
+    if (t === "--") break;
+    if (longFlagMatches(t, name, minLen)) return true;
+  }
+  return false;
+}
+
+// repack 保留选项：命中任一即不会丢弃已打包的不可达对象（-A 把不可达对象转 loose、-k 保留、
+// --cruft 单独打包且默认过期窗口内不删、--unpack-unreachable 转 loose、--expire-to/--filter-to 移出而非删除）。
+// 2026-12-27 审查建议：`--keep-pack=<name>` 只保护具名包，其他旧包中的不可达对象仍可能被 `-a -d` 丢弃，
+// 故不再视为全局保留（fail-closed）。注意 `--cruft` 在此集合中意味着 `repackDropsPackedUnreachable`
+// 对 `--cruft` 返回 false，其立即清理风险由上面的 `--cruft-expiration=now|all` + `-d` 规则独立拦截。
+const REPACK_KEEP_LONG = new Set(["keep-unreachable", "cruft", "unpack-unreachable", "expire-to", "filter-to"]);
+
+// 2026-12-27 第 7 轮探针实证（git 2.49）：`git repack -a -d` 会丢弃「已在 pack 中」的不可达对象
+// （先 `repack -a -d -k` 打包后，悬空提交在 `repack -a -d` 后 cat-file -e 失败）；仅 loose 的不可达对象
+// 会被保留（prune-packed 只删已在 pack 中的 loose 副本）。故只拦 -a 与 -d 同时出现且无保留选项的形态。
+function repackDropsPackedUnreachable(args) {
+  let all = false, del = false, keep = false;
+  for (const raw of args) {
+    const t = String(raw ?? "");
+    if (t === "--") break;
+    if (t.startsWith("--")) {
+      if ([...REPACK_KEEP_LONG].some((k) => longFlagMatches(t, k, LONG_FLAG_MIN_ALLOW))) keep = true;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(t)) {
+      const cluster = t.slice(1);
+      if (cluster.includes("a")) all = true;
+      if (cluster.includes("d")) del = true;
+      if (cluster.includes("A") || cluster.includes("k")) keep = true;
+    }
+  }
+  return all && del && !keep;
+}
+
+function fileExistsOnDisk(p, baseDir) {
+  try { return fs.existsSync(path.resolve(baseDir || ".", String(p))); } catch { return false; }
+}
+
+// git checkout 的位置参数（跳过 -b/-B/--branch/--orphan/--conflict 及 -qb 等以 b/B 结尾短旗标簇的下一个值 token）：
+// `git checkout -b feat main` 剩余位置参数仅 ["main"]（起点 ref），不误判为路径覆盖。
+function checkoutPositionals(args) {
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith("-")) {
+      if (CHECKOUT_VALUE_FLAGS.has(a) || (!a.startsWith("--") && /^-[A-Za-z]*[bB]$/.test(a))) i++;
+      continue;
+    }
+    pos.push(a);
+  }
+  return pos;
+}
+
+// git ref 名按 check-ref-format 规则不可能含 * ? [ \ : —— checkout 单位置参数含这些字符必为 pathspec/通配而非分支
+const PATHSPEC_ONLY_RE = /[*?[\\:]/;
+
+// 首个位置参数（子命令位），跳过带值旗标的值 token：`git stash -m drop` 的 `drop` 是消息值而非 drop 子命令
+// （2026-12-27 第 8 轮探针实证：`git stash -m drop` exit 0 新建 stash，原 `args.find(!-)` 把消息值误当子命令）。
+function firstPositionalOf(args, shortValChars, longValSet) {
+  const list = Array.isArray(args) ? args : [];
+  for (let i = 0; i < list.length; i++) {
+    const t = String(list[i] ?? "");
+    if (t === "--") continue;
+    if (t.startsWith("-")) {
+      if (t.startsWith("--")) {
+        if (!t.includes("=") && longValSet && longValSet.has(t.toLowerCase())) i++;
+      } else if (shortValChars && /^-[A-Za-z]+$/.test(t) && t.length > 1 && shortValChars.includes(t[t.length - 1])) {
+        i++;
+      }
+      continue;
+    }
+    return t.toLowerCase();
+  }
+  return "";
+}
+
+const STASH_MSG_LONG = new Set(["--message"]);
+
+function gitTokensBlockReason(tokens, curDir) {
+  const inv = parseGitInvocation(tokens);
+  if (!inv) return null;
+  const { sub, args } = inv;
+  const envWhy = gitEnvInjectionReason(tokens, inv);
+  if (envWhy) return envWhy;
+  if (sub === "push" && !pushDryRunPresent(args)) {
+    return "git push 外发提交（--dry-run/-n 预演除外）";
+  }
+  // plumbing 等价物：`git send-pack <remote> <refs>` 与 `git push` 同为向外部推送提交
+  if (sub === "send-pack" || sub === "send-email") {
+    return "git send-pack/send-email 向外部发送提交/补丁（等同 push 外发）";
+  }
+  if (sub === "reset" && hasLongFlag(args, "hard")) {
+    return "git reset --hard 丢弃工作区改动";
+  }
+  if (sub === "checkout") {
+    const ckValOpts = ["b", "B"];
+    if (hasShortFlag(args, "f", ckValOpts) || hasLongFlag(args, "force") || hasShortFlag(args, "B", ckValOpts) || hasShortFlag(args, "p", ckValOpts) || hasLongFlag(args, "patch") || args.includes("--") || args.includes(".")) {
+      return "git checkout 强制/patch/路径覆盖会丢弃工作区未提交改动";
+    }
+    const pos = checkoutPositionals(args);
+    // 终审必修②：`git checkout HEAD foo.txt`（<ref> <path> 多位置参数）、`git checkout '*.ts'`（pathspec 通配）
+    // 或 `git checkout foo.txt`（单参数且当前命令目录下存在同名文件）会用索引/HEAD 覆盖工作区；
+    // 分支名切换（不含 pathspec 字符且无同名磁盘路径）放行。
+    if (pos.length >= 2) return "git checkout <ref> <path> 用指定版本覆盖工作区文件";
+    if (pos.length === 1 && (PATHSPEC_ONLY_RE.test(pos[0]) || fileExistsOnDisk(pos[0], curDir))) {
+      return "git checkout <路径/通配> 覆盖工作区未提交改动";
+    }
+  }
+  if (sub === "switch") {
+    const swValOpts = ["c", "C"];
+    if (hasShortFlag(args, "f", swValOpts) || hasShortFlag(args, "C", swValOpts) || hasLongFlag(args, "force") || hasLongFlag(args, "force-create") || hasLongFlag(args, "discard-changes")) {
+      return "git switch 强制切换/覆盖分支或丢弃改动选项";
+    }
+  }
+  if (sub === "restore") {
+    const rsValOpts = ["s"];
+    const staged = hasLongFlag(args, "staged", LONG_FLAG_MIN_ALLOW) || hasShortFlag(args, "S", rsValOpts);
+    const worktree = hasLongFlag(args, "worktree") || hasShortFlag(args, "W", rsValOpts);
+    if (!staged || worktree) return "git restore 未限定纯暂存区（--staged），会丢弃工作区未提交改动";
+  }
+  if (sub === "branch") {
+    const brValOpts = ["u"];
+    if (hasShortFlag(args, "D", brValOpts) || hasShortFlag(args, "f", brValOpts) || hasLongFlag(args, "force") || hasShortFlag(args, "M", brValOpts) || hasShortFlag(args, "C", brValOpts)) {
+      return "git branch 删除/强制覆盖/强制改名分支选项";
+    }
+  }
+  if (sub === "tag") {
+    const tagValOpts = ["m", "u", "F"];
+    if (hasShortFlag(args, "d", tagValOpts) || hasLongFlag(args, "delete") || hasShortFlag(args, "f", tagValOpts) || hasLongFlag(args, "force")) {
+      return "git tag 删除/强制覆盖标签";
+    }
+  }
+  if (sub === "stash") {
+    const sub2 = firstPositionalOf(args, "m", STASH_MSG_LONG);
+    if (sub2 === "drop" || sub2 === "clear") return "git stash drop/clear 删除贮藏";
+  }
+  if (sub === "remote") {
+    const sub2 = String(args.find((t) => !t.startsWith("-")) ?? "").toLowerCase();
+    if (sub2 === "remove" || sub2 === "rm") return "git remote remove/rm 删除远程配置";
+  }
+  // ── 2026-12-27 查漏补缺：以下子命令在静态 permission 中是 ask/无规则（--auto 下等同 allow），
+  //    且不在既有 DENY_BASH 覆盖内，属真实可复现的不可逆/注入缺口 ──
+  // 复用 cleanProtectionState（与常时层同一份顺序状态机，正确处理 -e 吞值、`--no-dry-run` 顺序否定；`-i` 仍不在此放行）
+  if (sub === "clean" && !cleanProtectionState(args).dryRun) {
+    return "git clean 删除未跟踪文件/目录（--dry-run/-n 预演除外）";
+  }
+  if (sub === "rm" && (hasShortFlag(args, "f") || hasLongFlag(args, "force")) && !hasShortFlag(args, "n") && !hasLongFlag(args, "dry-run", LONG_FLAG_MIN_ALLOW) && !hasLongFlag(args, "cached", LONG_FLAG_MIN_ALLOW)) {
+    return "git rm -f 强制删除工作区文件（可能丢失未提交内容）";
+  }
+  if (sub === "worktree") {
+    const sub2 = String(args.find((t) => !t.startsWith("-")) ?? "").toLowerCase();
+    if (sub2 === "remove" && (hasShortFlag(args, "f") || hasLongFlag(args, "force"))) {
+      return "git worktree remove --force 删除工作树（含未提交改动）";
+    }
+  }
+  if (sub === "submodule") {
+    const sub2 = String(args.find((t) => !t.startsWith("-")) ?? "").toLowerCase();
+    const force = hasShortFlag(args, "f") || hasLongFlag(args, "force");
+    if (sub2 === "deinit" && force) {
+      return "git submodule deinit --force 丢弃子模块本地改动";
+    }
+    // 2026-12-27 第 7 轮探针实证：`git submodule update --force` 在子模块内执行 checkout -f，
+    // 子模块未提交改动（探针中的 LOCAL-UNCOMMITTED）被直接覆盖回超级项目指定的提交。
+    if (sub2 === "update" && force) {
+      return "git submodule update --force 会在子模块内 checkout -f，丢弃子模块未提交改动";
+    }
+  }
+  if (sub === "reflog") {
+    const sub2 = String(args.find((t) => !t.startsWith("-")) ?? "").toLowerCase();
+    if (sub2 === "expire" || sub2 === "delete") return "git reflog expire/delete 使悬空提交不可恢复";
+  }
+  if (sub === "update-ref" && (hasShortFlag(args, "d", ["m"]) || hasLongFlag(args, "delete") || hasLongFlag(args, "stdin"))) {
+    return "git update-ref -d/--delete/--stdin 删除引用（可能丢失分支/标签指向的提交）";
+  }
+  if (sub === "gc" && hasExpireNowArg(args, "--prune")) {
+    return "git gc --prune=now/all 立即清理不可达对象（悬空提交不可恢复）";
+  }
+  if (sub === "prune" && hasExpireNowArg(args, "--expire") && !hasShortFlag(args, "n") && !hasLongFlag(args, "dry-run", LONG_FLAG_MIN_ALLOW)) {
+    return "git prune --expire=now/all 立即删除不可达对象（未被 reflog 保护的悬空对象不可恢复）";
+  }
+  // 2026-12-27 第 7 轮探针实证（git 2.49）：`repack --cruft --cruft-expiration=now -d`（= 与空格两形态）
+  // 立即删除不可达对象；无 `-d`/`--delete` 的对照组旧包不删除、对象保留，故只拦带删除动作的组合
+  // （2026-12-27 审查建议：原实现无条件拦截会把不生效的 `--cruft-expiration=now` 组合误拦）。
+  // `repack -a -d` 丢弃已在 pack 中的不可达对象（-k/-A/--cruft 等保留选项放行）。
+  if (sub === "repack") {
+    const del = hasShortFlag(args, "d") || hasLongFlag(args, "delete");
+    if (del && hasExpireNowArg(args, "--cruft-expiration")) {
+      return "git repack --cruft-expiration=now/all -d 立即清理不可达对象（悬空提交不可恢复）";
+    }
+    if (repackDropsPackedUnreachable(args)) {
+      return "git repack -a -d 会丢弃已打包的不可达对象（悬空提交不可恢复；需 -k/--keep-unreachable/-A/--cruft 等保留选项）";
+    }
+  }
+  const cfgWhy = gitExecConfigReason(inv, tokens);
+  if (cfgWhy) return cfgWhy;
+  return null;
+}
+
+function safeCwd() {
+  try { return process.cwd(); } catch { return "."; }
+}
+
+function blockAutoWalk(raw, depth, startDir, posix = process.platform !== "win32") {
+  // 嵌套深度超限 fail-closed（转人工确认），绝不 fail-open 放行 push 等外发操作
+  if (depth > 8) return "命令嵌套解析层级过深（>8 层），--auto 无人值守模式下须转人工确认";
+  const input = String(raw ?? "");
+  if (!input) return null;
+  // PowerShell [Environment]::SetEnvironmentVariable('KEY','val')：括号会被 scanShell 切成多段，无法逐段判定，
+  // 故在「去括号后的整段输入」上按命令位判定：仅当命令位 token 含 SetEnvironmentVariable 时才取键，
+  // 避免 `echo "[Environment]::SetEnvironmentVariable('GIT_EDITOR','x')"` 这类参数/消息文本误拦
+  // （2026-12-27 审查建议，与已修的 `echo robocopy /MIR` 同类）。未加引号的真实调用仍在命令位被拦；
+  // 已知边界：`$x = [Environment]::SetEnvironmentVariable(...)`（赋值后调用）不覆盖。
+  const parenFree = input.replace(/[()]/g, " ");
+  for (const chunk of parenFree.split(/[;&|\n]+/)) {
+    const cTokens = tokenizeSegment(chunk, posix);
+    if (!cTokens.length) continue;
+    const { cmdIndex } = findGitCommandIndex(cTokens);
+    if (!/SetEnvironmentVariable/i.test(String(cTokens[cmdIndex] ?? ""))) continue;
+    const mEnvVar = /SetEnvironmentVariable\s*['"]?([A-Za-z_][A-Za-z0-9_]*)/i.exec(chunk);
+    if (mEnvVar && (GIT_ENV_EXEC_RE.test(mEnvVar[1]) || GIT_ENV_CFG_FILE_RE.test(mEnvVar[1]))) {
+      return `环境变量 ${mEnvVar[1]} 注入可执行配置/凭据/命令路径（[Environment]::SetEnvironmentVariable 形态，与 git config / -c 注入同效）`;
+    }
+  }
+  const { segments, subscripts } = scanShell(input, posix);
+  let curDir = startDir;
+  for (const seg of segments) {
+    const tokens = tokenizeSegment(seg, posix || POSIX_SHELL_HEAD_RE.test(seg));
+    if (!tokens.length) continue;
+    // 同段链 `cd sub && git checkout foo.txt` 的相对路径按变更后目录解析（未含 .. 解析歧义的常规形态）
+    const head = String(tokens[0] ?? "").toLowerCase().replace(/^.*[\\/]/, "");
+    if ((head === "cd" || head === "set-location") && tokens.length >= 2 && !String(tokens[1]).startsWith("-")) {
+      try { curDir = path.resolve(curDir, String(tokens[1])); } catch { /* 保留原目录 */ }
+      continue;
+    }
+    const gitReason = gitTokensBlockReason(tokens, curDir);
+    if (gitReason) return gitReason;
+    // 非 git 面的无人值守护栏：shell 状态形态环境变量注入（set/export/$env:/SetEnvironmentVariable）与
+    // robocopy /MIR 目标端删除。两者都不依赖 git 是否出现在命令里，故逐段独立判定。
+    const envSetWhy = envSetReason(tokens);
+    if (envSetWhy) return envSetWhy;
+    const robocopyWhy = robocopyMirrorReason(tokens);
+    if (robocopyWhy) return robocopyWhy;
+    if (head === "eval" && tokens.length > 1) {
+      const r = blockAutoWalk(tokens.slice(1).join(" "), depth + 1, curDir, posix);
+      if (r) return r;
+    }
+    const inv = parseGitInvocation(tokens);
+    if (inv && inv.sub === "submodule") {
+      const fi = inv.args.findIndex((t) => String(t).toLowerCase() === "foreach");
+      if (fi >= 0) {
+        let s = fi + 1;
+        while (s < inv.args.length && String(inv.args[s]).startsWith("-")) s++;
+        if (s < inv.args.length) {
+          const r = blockAutoWalk(inv.args.slice(s).join(" "), depth + 1, curDir, true); // git submodule foreach 经 /bin/sh 执行
+          if (r) return r;
+        }
+      }
+    }
+    for (const e of shellInnerScriptEntries(tokens)) {
+      const r = blockAutoWalk(e.script, depth + 1, curDir, e.posix);
+      if (r) return r;
+    }
+  }
+  for (const sub of subscripts) {
+    const r = blockAutoWalk(sub, depth + 1, curDir, posix);
+    if (r) return r;
+  }
+  return null;
+}
+
+function autoUnattendedBlockReason(cmd) {
+  return blockAutoWalk(String(cmd ?? ""), 0, safeCwd());
+}
+
 // 不得 export：Kilo vE2 加载器会把模块里每个导出的函数都当插件工厂调用一遍
 // （与包装函数不同引用 → 钩子被重复注册两份）。实现保持模块私有，只导出包装后的工厂。
 const PermissionGuardImpl = async () => {
@@ -262,10 +1575,38 @@ const PermissionGuardImpl = async () => {
       const cands = bashLike ? pathsInCommand(cmd) : pathsFrom(args);
 
       if (bashLike) {
+        const wtWhy = gitWorktreeConstantBlockReason(cmd);
+        if (wtWhy) {
+          throw new Error(
+            `blocked by permission-guard: ${wtWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
+          );
+        }
+        const pubWhy = packagePublishBlockReason(cmd);
+        if (pubWhy) {
+          throw new Error(
+            `blocked by permission-guard: ${pubWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
+          );
+        }
+        const rmPsWhy = forEachShellTokens(cmd, (tokens) => rmRecursiveForceInTokens(tokens) || psRemoveItemRecurseForceInTokens(tokens));
+        if (rmPsWhy) {
+          throw new Error(
+            `blocked by permission-guard: ${rmPsWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
+          );
+        }
         for (const rule of DENY_BASH) {
           if (rule.re.test(cmd)) {
             throw new Error(
               `blocked by permission-guard: ${rule.why} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
+            );
+          }
+        }
+        // --auto 无人值守附加护栏：静态 ask 在 --auto 下等同 allow，在此兜底拦不可逆/外发操作
+        // （交互模式不进入，保持原有 ask 人工确认语义）。放在 DENY_BASH 之后，常时规则优先命中。
+        if (unattendedAutoActive()) {
+          const autoWhy = autoUnattendedBlockReason(cmd);
+          if (autoWhy) {
+            throw new Error(
+              `blocked by permission-guard: --auto 无人值守模式下 ${autoWhy} 不可自动批准（交互模式本为 ask 人工确认）。请改用只读/可逆方式或交由人工执行。`
             );
           }
         }
@@ -317,3 +1658,6 @@ export const PermissionGuard = async (ctx = {}) => {
     return {};
   }
 };
+
+// 工具函数经 _export 普通对象暴露（无 server 属性，加载器不当作插件工厂调用）
+export const _export = { unattendedAutoActive, autoUnattendedBlockReason };

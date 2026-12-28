@@ -219,12 +219,22 @@ const qgDisabled = () => {
 // ── 进程级（环境属性，跨会话共享）────────────────────────────
 let projectRoot;
 try { projectRoot = process.cwd(); } catch { projectRoot = "."; }
-const probe = { tsc: null, ruff: null, eslint: null }; // null=未探测，true/false=可用性
-const eslintConfigCache = new Map(); // dir(canonical) -> boolean，进程级缓存（与 probe 同构）
-let tscInFlight = null; // 并发编辑单飞：共享同一次 tsc 全量输出
+// 进程级缓存一律按「状态名@规范化根」分桶：多项目/多窗口共享同一 Kilo 宿主进程时，
+// A 项目的探测结果/单飞 Promise/增量缓存不得套用到 B 项目（否则 B 会静默复用 A 的 tsc 输出与 tsbuildinfo）。
+const probeByRoot = new Map(); // stateKeyOf("probe:<tool>", root) -> boolean（缺项=未探测）
+const eslintConfigCache = new Map(); // dir(canonical) -> boolean，进程级缓存
+const tscInFlightByRoot = new Map(); // stateKeyOf("tsc-inflight", dir) -> Promise（并发编辑单飞，按根隔离）
 const DIAG_DEBOUNCE_MS = 5_000; // 编辑后防抖：5s 无新动作才真正跑诊断（编辑路径零阻塞）
 const FLUSH_BUDGET_MS = 30_000; // 交付冲刷总预算：超时带陈旧标注返回，防交付节点分钟级阻塞
-let tscIncrementalOk = null; // null=未探测；false=项目 TS 过老/写失败，永久降级全量
+const tscIncrementalOkByRoot = new Map(); // stateKeyOf("tsc-incremental", dir) -> null|true|false
+const tsbuildInfoPathByRoot = new Map(); // stateKeyOf("tsbuildinfo", dir) -> string
+
+// 进程级状态分桶键（纯函数，经 _export 暴露给离线测试）：状态名 + path.resolve 规范化根
+function stateKeyOf(name, root) {
+  let r = String(root ?? "");
+  try { r = path.resolve(r); } catch { /* 保持原值 */ }
+  return `${String(name ?? "")}@${r}`;
+}
 
 // ── 会话级状态（sessionID 分桶）──────────────────────────────
 const sessions = new Map(); // sessionID -> { commands, reads, lastTodos, edited, fileChecks }
@@ -756,10 +766,14 @@ function rememberRead(s, tool, args) {
 }
 
 // ── 层 2 硬门禁判定素材 ─────────────────────────────────────
-// 只对代码后缀生效：文档/配置编辑没有「跑测试」的自然义务，硬拦即误报
+// 只对代码后缀生效：文档/配置/样式编辑没有「跑测试」的自然义务，硬拦即误报。
+// 脚本后缀（ps1/psm1/sh/bash/zsh/bat/cmd）是可执行代码（改错可致部署/构建失败），同样纳入层 2 新鲜度
+// 与层 0 代码编辑口径（修复 2026-12-27 复核缺口：原层 0 已收窄为「仅代码编辑触发」，而 CODE_EXT 漏脚本后缀，
+// 导致只改 install.ps1/deploy.sh 的会话既不触发层 0 验收清单提醒也不触发层 2 验证提醒）。
 const CODE_EXT = new Set([
   "ts", "tsx", "js", "jsx", "mjs", "cjs", "cts", "mts", "py", "java", "kt", "kts",
   "go", "rs", "cs", "cpp", "cc", "c", "h", "hpp", "vue", "svelte", "rb", "php", "swift", "scala", "sql",
+  "ps1", "psm1", "sh", "bash", "zsh", "bat", "cmd",
 ]);
 
 function isCodeFile(f) {
@@ -1034,16 +1048,16 @@ function persistProjectMarker(file, line, okLog) {
   });
 }
 
-async function persistResidualFixup(fixSection) {
+async function persistResidualFixup(fixSection, root = projectRoot) {
   try {
-    const memRoot = memoryRootFor(projectRoot);
+    const memRoot = memoryRootFor(root);
     if (!memRoot) {
       // ⑤ 排查线索（此前静默）：记忆根定位失败 ≠ 正常情况——原生记忆未启用/manifest 缺失
       console.error(`${TAG} 残余项沉淀跳过：未定位到本项目记忆根（原生记忆未启用或 manifest 不含本路径）`);
       return false;
     }
     const file = path.join(memRoot, "project.md");
-    const line = residualFixupLine(fixSection, projectRoot);
+    const line = residualFixupLine(fixSection, root);
     if (!line) {
       console.error(`${TAG} 残余项沉淀跳过：fixSection 单行化后为空`);
       return false;
@@ -1059,9 +1073,9 @@ async function persistResidualFixup(fixSection) {
 
 // 沉淀安全包装（终审必须修复项）：persistResidualFixup 内部虽全 try-catch，防御性隔离
 // await 点——任何意外抛错都不得跳过调用方的降级入账与 reviewPending 清理（false=未沉淀）
-async function persistResidualSafe(fixSection) {
+async function persistResidualSafe(fixSection, root = projectRoot) {
   try {
-    return await persistResidualFixup(fixSection);
+    return await persistResidualFixup(fixSection, root);
   } catch (e) {
     console.error(TAG, "persistResidualFixup 意外抛错（已隔离）:", e?.message ?? e);
     return false;
@@ -1070,9 +1084,9 @@ async function persistResidualSafe(fixSection) {
 
 // 沉淀入口薄包装（F 修复）：固定写进 Open Questions 段的一行式留痕（unreviewedMarkerLine）。
 // 与 persistResidualSafe 同隔离语义——沉淀失败绝不影响交付主流程（false=未沉淀）。
-async function persistLineSafe(line) {
+async function persistLineSafe(line, root = projectRoot) {
   try {
-    const memRoot = memoryRootFor(projectRoot);
+    const memRoot = memoryRootFor(root);
     if (!memRoot) return false;
     const file = path.join(memRoot, "project.md");
     const ok = await persistProjectMarker(file, line, null);
@@ -1466,12 +1480,12 @@ function hasRealFixPending(s) {
 // 连续审查失败（不可解析/执行异常）达到上限后的收口：不再静默放行。
 // 置 reviewPending 让 before 钩子阻断交付，直到用户显式 review-accepted 或人工补审；
 // dualReviewed 仍置位，避免同一素材继续自动重烧。
-async function requireUnreviewedAcceptance(s, fb, bv, why = "审查连续失败，未能获得可解析裁决") {
+async function requireUnreviewedAcceptance(s, fb, bv, why = "审查连续失败，未能获得可解析裁决", root = projectRoot) {
   // 单模型不可路由等分支会由 FAIL pending 转为 unreviewed pending。覆盖前先持久化旧的
   // 具体必修项，避免通用“未审”文案抹掉真正需要跟进的 X/Y 残余。
   const previousFix = hasRealFixPending(s) ? pendingFixText(s) : "";
   if (previousFix) {
-    const persisted = await persistResidualSafe(previousFix);
+    const persisted = await persistResidualSafe(previousFix, root);
     recordDegradation(
       s,
       `未审收口覆盖前轮 FAIL，原必须修复项已保留${persisted ? "（已沉淀项目记忆 Open Questions）" : "（沉淀失败，人工须记录）"}`,
@@ -1488,7 +1502,7 @@ async function requireUnreviewedAcceptance(s, fb, bv, why = "审查连续失败�
   // 人工 dual_review 补审（清 pending + 重置失败计数）。
   s.reviewPending = { kind: "unreviewed", editVersion: s.editVersion, codeEditV: bv, verdictLine: why, fixSection };
   const marker = unreviewedMarkerLine(why);
-  const marked = await persistLineSafe(marker);
+  const marked = await persistLineSafe(marker, root);
   const prefix = Number(s?.reviewFailedCount) > 0 ? reviewFailPrefix(s) : "";
   recordDegradation(
     s,
@@ -1523,7 +1537,7 @@ function reviewStale(s, expectedGen) {
   return true;
 }
 
-async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV, expectedGen = null) {
+async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV, expectedGen = null, root = projectRoot) {
   if (reviewStale(s, expectedGen)) return;
   const v = parseReviewVerdict(verdict);
   const fb = (t) => reviewFeedback(TAG, output, t);
@@ -1553,7 +1567,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
     s.reviewFailedCount = (s.reviewFailedCount ?? 0) + 1;
     s.reviewLastOutcome = "fail"; // 终审必修①：终态显式标记（reviewEntryDue 消费），与 failedAt 同点写
     const blocked = s.reviewFailedCount >= MAX_REVIEW_FAILURES;
-    if (blocked && !reviewStale(s, expectedGen)) await requireUnreviewedAcceptance(s, fb, bv);
+    if (blocked && !reviewStale(s, expectedGen)) await requireUnreviewedAcceptance(s, fb, bv, undefined, root);
     if (reviewStale(s, expectedGen)) return;
     // 不可判的具体成因分开记账：连续不可判达上限后人工须看到是「模型没下结论」还是「输出了半截」
     const why = v.undecided
@@ -1580,7 +1594,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
         ? (prevFull ? mergeFixEntries(prevFull, newFull) : newFull)
         : (prevFull || "审查未通过，但未提供具体的「必须修复项」；请人工复核裁决输出。");
       // ⑤ 残余项沉淀进项目记忆 Open Questions（fail-open，关闭即忘 → 持久可见）
-      const persisted = await persistResidualSafe(residualFull);
+      const persisted = await persistResidualSafe(residualFull, root);
       if (reviewStale(s, expectedGen)) return;
       recordDegradation(s, `审查 ${s.reviewRounds} 轮未过按上限放行${persisted ? "（残余项已沉淀项目记忆 Open Questions）" : "（残余项沉淀失败，人工须记录）"}`, residualFull);
       // F 修复：轮次上限放行也是「有未闭环残余的放行」——记失败版本，新编辑后可再试；
@@ -1591,7 +1605,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
       s.reviewLastOutcome = "fail"; // 终审必修①：达限放行也是失败收口（新编辑后可再试，count 闸接管）
       if (s.reviewFailedCount >= MAX_REVIEW_FAILURES) {
         const marker = unreviewedMarkerLine();
-        const marked = await persistLineSafe(marker);
+        const marked = await persistLineSafe(marker, root);
         if (reviewStale(s, expectedGen)) return;
         recordDegradation(s, "审查重试连续失败，已达上限放行（残余项留痕）", `${reviewFailPrefix(s)}unreviewed 留痕${marked ? "已沉淀项目记忆 Open Questions" : "沉淀失败（人工须记录）"}`);
         if (!marked) fb(`\n${TAG} 📌 ${marker}`);
@@ -1649,7 +1663,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
   }
 }
 
-async function settleReviewError(s, e, output, bindCodeEditV, expectedGen = null) {
+async function settleReviewError(s, e, output, bindCodeEditV, expectedGen = null, root = projectRoot) {
   if (reviewStale(s, expectedGen)) return;
   const fb = (t) => reviewFeedback(TAG, output, t);
   const bv = typeof bindCodeEditV === "number" ? bindCodeEditV : (s.codeEditV ?? 0);
@@ -1676,7 +1690,7 @@ async function settleReviewError(s, e, output, bindCodeEditV, expectedGen = null
   s.reviewLastOutcome = "fail"; // 终审必修①：执行异常终态与 inconclusive 同口径（两字段同点原子共写）
   if (s.reviewFailedCount >= MAX_REVIEW_FAILURES) {
     // 连续执行异常同样停止静默放行：阻断到显式接受或人工补审。
-    if (!reviewStale(s, expectedGen)) await requireUnreviewedAcceptance(s, fb, bv);
+    if (!reviewStale(s, expectedGen)) await requireUnreviewedAcceptance(s, fb, bv, undefined, root);
     if (reviewStale(s, expectedGen)) return;
   }
 }
@@ -2249,6 +2263,16 @@ function codeEditsOf(s) {
   return [...(s?.edited ?? [])].filter(isCodeFile);
 }
 
+// 层0 未建验收清单提醒触发条件（2026-12-27 B3 收窄）：仅在主会话有代码文件编辑时触发。
+// 纯文档/非代码文件编辑（README/.md 等 isCodeFile=false）与仅委派（含只读 explore 子代理）
+// 不触发；有代码编辑仍每会话最多催一次（noListNudged 语义不变）。
+// 已知残余（MoA 2026-12-27 裁定接受）：代码改动全部由子代理完成且主会话 s.edited 无代码
+// 文件时不触发——s.delegated 只记委派文本无文件证据，且按契约不作门禁依据。
+function noListEligibleOf(s, ownLen) {
+  const ownCount = typeof ownLen === "number" ? ownLen : (Array.isArray(s?.lastTodos) ? s.lastTodos.length : 0);
+  return ownCount === 0 && codeEditsOf(s).length > 0 && !s?.noListNudged;
+}
+
 // ── 层 2 dist 新鲜度（待办④：推广 install.ps1 的检查到交付节点）────────────
 // 会话编辑过 provider/<pkg>/src × dist/index.js 不比 src 新 → 测试跑的是旧行为
 // （即使 exit 0 也是假信心），install -Check 还会拦下发。交付节点先行拦下要求重建。
@@ -2492,12 +2516,12 @@ function isDelegateCall(tool) {
 // 优先用项目 node_modules 的 JS 入口 + process.execPath 直跑（无 shell、无网络）；
 // 找不到才回退 npx（Windows 经 cmd.exe /d /s /c）。
 const NPX_LOCAL_ENTRY = { tsc: ["typescript", "bin/tsc"], eslint: ["eslint", "bin/eslint.js"] };
-function npxInvocation(args, cwd) {
+function npxInvocation(args, cwd, fallbackRoot = cwd) {
   const list = Array.isArray(args) ? args : [];
   const tool = String(list[0] ?? "");
   const entry = NPX_LOCAL_ENTRY[tool];
   if (entry) {
-    for (const base of [cwd, projectRoot]) {
+    for (const base of [cwd, fallbackRoot]) {
       if (!base) continue;
       const script = path.join(base, "node_modules", entry[0], entry[1]);
       try {
@@ -2511,21 +2535,23 @@ function npxInvocation(args, cwd) {
   }
   return { cmd: "npx", args: [...list], local: false };
 }
-function runNpx(args, timeoutMs, cwd) {
-  const inv = npxInvocation(args, cwd);
+function runNpx(args, timeoutMs, cwd, fallbackRoot = cwd) {
+  const inv = npxInvocation(args, cwd, fallbackRoot);
   return runCmd(inv.cmd, inv.args, timeoutMs, cwd);
 }
 
 // 工具可用性一次性探测：缺失/离线环境永久跳过，不再每轮编辑烧满超时
-async function probeTool(name) {
-  if (probe[name] !== null) return probe[name];
+async function probeTool(name, root = projectRoot) {
+  const key = stateKeyOf(`probe:${name}`, root);
+  if (probeByRoot.has(key)) return probeByRoot.get(key);
   // 修复 G：eslint 走 npx eslint --version（与 tsc 同走 npx），其余直跑 <tool> --version
   const { err } = name === "tsc" || name === "eslint"
-    ? await runNpx([name, "--version"], 8_000, projectRoot)
-    : await runCmd(name, ["--version"], 8_000, projectRoot);
-  probe[name] = !err;
-  if (!probe[name]) console.error(`${TAG} ${name} 不可用（探测失败），静态检查跳过该工具`);
-  return probe[name];
+    ? await runNpx([name, "--version"], 8_000, root, root)
+    : await runCmd(name, ["--version"], 8_000, root);
+  const ok = !err;
+  probeByRoot.set(key, ok);
+  if (!ok) console.error(`${TAG} ${name} 不可用（探测失败），静态检查跳过该工具`);
+  return ok;
 }
 
 function tsconfigMtimeOf(dir) {
@@ -2578,47 +2604,53 @@ function fileMtime(file) {
 
 // 单飞：并发到达的多个编辑共享同一次 tsc 运行（--incremental 暖机秒级，失败自动降级全量）
 // tsbuildinfo 放 Kilo 数据目录按项目哈希隔离——不写进用户项目（不污染仓库/不进 git status）
-let tsbuildInfoPath = null;
 function tsbuildInfoFor(dir) {
-  if (tsbuildInfoPath !== null) return tsbuildInfoPath;
+  const key = stateKeyOf("tsbuildinfo", dir);
+  if (tsbuildInfoPathByRoot.has(key)) return tsbuildInfoPathByRoot.get(key);
+  let p = "";
   try {
     const h = createHash("sha1").update(fs.realpathSync(dir)).digest("hex").slice(0, 12);
     const d = path.join(DATA_DIR, "tsc-cache");
     fs.mkdirSync(d, { recursive: true });
-    tsbuildInfoPath = path.join(d, `${h}.tsbuildinfo`);
+    p = path.join(d, `${h}.tsbuildinfo`);
   } catch {
-    tsbuildInfoPath = ""; // 拿不到数据目录 → 不传 --incremental（全量）
+    p = ""; // 拿不到数据目录 → 不传 --incremental（全量）
   }
-  return tsbuildInfoPath;
+  tsbuildInfoPathByRoot.set(key, p);
+  return p;
 }
 
 function runTscOnce(dir) {
-  if (!tscInFlight) {
+  const flightKey = stateKeyOf("tsc-inflight", dir);
+  const incKey = stateKeyOf("tsc-incremental", dir);
+  if (!tscInFlightByRoot.has(flightKey)) {
     const args = ["tsc", "--noEmit", "--pretty", "false"];
-    const tsb = tscIncrementalOk !== false ? tsbuildInfoFor(dir) : "";
+    const incOk = tscIncrementalOkByRoot.has(incKey) ? tscIncrementalOkByRoot.get(incKey) : null;
+    const tsb = incOk !== false ? tsbuildInfoFor(dir) : "";
     if (tsb) args.push("--incremental", `--tsBuildInfoFile`, tsb);
-    tscInFlight = runNpx(args, 20_000, dir)
+    const p = runNpx(args, 20_000, dir)
       .then((r) => {
         // 首次带增量参数运行：TS 过老报未知选项 → 永久降级全量，本次立即重跑出真诊断
-        if (tsb && tscIncrementalOk === null && /unknown option|TS5023|TS6046/i.test(r.out)) {
-          tscIncrementalOk = false;
+        if (tsb && incOk === null && /unknown option|TS5023|TS6046/i.test(r.out)) {
+          tscIncrementalOkByRoot.set(incKey, false);
           console.error(`${TAG} tsc 不支持 --incremental，降级全量检查`);
           try { fs.rmSync(tsb, { force: true }); } catch { }
           return runNpx(["tsc", "--noEmit", "--pretty", "false"], 20_000, dir);
         }
-        if (tsb && tscIncrementalOk === null) tscIncrementalOk = true;
+        if (tsb && incOk === null) tscIncrementalOkByRoot.set(incKey, true);
         return r;
       })
-      .finally(() => { tscInFlight = null; });
+      .finally(() => { tscInFlightByRoot.delete(flightKey); });
+    tscInFlightByRoot.set(flightKey, p);
   }
-  return tscInFlight;
+  return tscInFlightByRoot.get(flightKey);
 }
 
 async function tsDiagnose(file, dir, s) {
   // 先查 tsconfig（纯本地 stat）再探 tsc：非 TS 项目不触发 npx 冷启动探测，
   // 也不记「tsc 不可用」降级账本（2026-12-25 查漏 B2：旧序导致无 tsconfig 仓每文件误报缺位）。
   if (tsconfigMtimeOf(dir) === null) return [];
-  if (!(await probeTool("tsc"))) {
+  if (!(await probeTool("tsc", dir))) {
     recordDegradation(s, "静态检查缺位（tsc 不可用）", "工具探测失败，TS 诊断静默跳过——交付前建议人工 tsc --noEmit 复核");
     return [];
   }
@@ -2649,7 +2681,7 @@ async function tsDiagnose(file, dir, s) {
 }
 
 async function ruffDiagnose(file, dir, s) {
-  if (!(await probeTool("ruff"))) {
+  if (!(await probeTool("ruff", dir))) {
     recordDegradation(s, "静态检查缺位（ruff 不可用）", "工具探测失败，Python 诊断静默跳过——交付前建议人工 ruff check 复核");
     return [];
   }
@@ -2675,7 +2707,7 @@ async function ruffDiagnose(file, dir, s) {
 // 否则每个有真实 lint 问题的文件都记一条降级，污染审计账本（狼来了效应）。
 async function eslintDiagnose(file, dir, s) {
   if (!eslintConfigIn(dir)) return []; // 无 eslint 配置 → 不跑（JS 无配置是常态，不算降级）
-  if (!(await probeTool("eslint"))) {
+  if (!(await probeTool("eslint", dir))) {
     recordDegradation(s, "静态检查缺位（eslint 不可用）", "工具探测失败，JS 诊断静默跳过——交付前建议人工 eslint 复核");
     return [];
   }
@@ -2720,13 +2752,13 @@ function isDiagnosable(f) {
 // 编辑 → 登记待诊文件 + 5s 防抖 → 后台单飞跑诊断 → 结果进 s.diagNotes（stderr 可观测）
 // → 交付节点（todowrite 全 completed）flushDiags 强制等待冲刷回注。质量兜底不丢，
 //  成本从「每次编辑都阻塞」变成「交付时集中付一次」。
-function scheduleDiags(s) {
+function scheduleDiags(s, root = projectRoot) {
   if (s.pendingDiags.size === 0) return;
   if (s.diagTimer) clearTimeout(s.diagTimer);
   s.diagTimer = setTimeout(() => {
     s.diagTimer = null;
     if (qgDisabled()) return; // 防抖窗内 KILO_QG_DISABLE=1：禁用的诊断不得在定时器里补跑
-    void runDiags(s);
+    void runDiags(s, undefined, root);
   }, DIAG_DEBOUNCE_MS);
   // 定时器只需让事件循环等到它触发：unref 防止 Kilo 关闭时被挂起进程拖住
   try { s.diagTimer.unref?.(); } catch { }
@@ -2734,7 +2766,7 @@ function scheduleDiags(s) {
 
 // hasBudget：可选墙钟预算判定（交付冲刷传入；后台防抖路径不传 = 不限）。
 // 预算耗尽时剩余文件放回 pendingDiags（下次防抖/冲刷重试），不丢也不无限拖交付。
-async function runDiags(s, hasBudget) {
+async function runDiags(s, hasBudget, root = projectRoot) {
   if (s.diagBusy) return; // 上一次还在跑：文件已入 pendingDiags，下轮防抖会再跑
   s.diagBusy = true;
   const files = [...s.pendingDiags];
@@ -2745,7 +2777,7 @@ async function runDiags(s, hasBudget) {
         for (let j = i; j < files.length; j++) s.pendingDiags.add(files[j]);
         break;
       }
-      const diags = await staticDiagnose(files[i], projectRoot, s);
+      const diags = await staticDiagnose(files[i], root, s);
       if (diags && diags.length > 0) s.diagNotes.set(files[i], diags);
     }
     if (files.length > 0) {
@@ -2781,14 +2813,14 @@ function recordFlushGap(s, kind, detail) {
 //     （防防抖单飞下交付节点分钟级阻塞）；
 //   - 最多两轮：等待期间又发生代码编辑 → 诊断不覆盖末次编辑 → 补跑一轮兜新鲜度；
 //     两轮后仍不覆盖（持续编辑中）→ 陈旧标注返回，不无限追。
-async function flushDiags(s) {
+async function flushDiags(s, root = projectRoot) {
   const t0 = Date.now();
   const hasBudget = () => Date.now() - t0 < FLUSH_BUDGET_MS;
   let stale = false;
   for (let pass = 0; pass < 2 && hasBudget(); pass++) {
     const v0 = s.codeEditV ?? 0;
     if (s.diagTimer) { clearTimeout(s.diagTimer); s.diagTimer = null; }
-    if (s.pendingDiags.size > 0 && !s.diagBusy && hasBudget()) await runDiags(s, hasBudget);
+    if (s.pendingDiags.size > 0 && !s.diagBusy && hasBudget()) await runDiags(s, hasBudget, root);
     // 正在后台跑的轮次：等它落地（预算内）
     while (s.diagBusy && hasBudget()) await new Promise((r) => setTimeout(r, 200));
     if (s.diagBusy) { stale = true; break; } // 预算耗尽而后台仍在跑：不再死等
@@ -3136,13 +3168,15 @@ async function reviewSubject(root, s, editedList, userAsks = [], out = null) {
   if (reviewFiles.length > 0) {
     try {
       // git diff HEAD -- <path...> 只输出给定路径的改动；路径不存在/已删除 git 静默跳过
-      const { out } = await runCmd(
+      const { err, out } = await runCmd(
         "git",
         ["-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff", "HEAD", "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--unified=3", "--no-color", "--", ...reviewFiles],
         10_000,
         root,
       );
-      diffText = String(out ?? "").replace(/\r\n/g, "\n");
+      // runCmd 非零退出/超时不 reject（err 非空、stderr 拼在 out）：失败时的 out 是 fatal/stderr 文本或部分输出，
+      // 绝不能当作 diff 注入素材（>50 字符的 fatal 会触发 diffIncluded=true，冠以「对应 git diff」标题误导审查席）。
+      diffText = err ? "" : String(out ?? "").replace(/\r\n/g, "\n");
     } catch { /* 非 git 环境：走降级 */ }
   }
   // 锚点先于 diff 组装（十八轮查漏）：diff 在旧顺序中排最前，超大 diff 会吃光 21K 正文
@@ -3471,7 +3505,7 @@ function exitNudgeFingerprint(todos, children) {
 // v2：undone（父自身未落定项）与 children（子聚合项）任一存在即可能注入；
 // 自身落定但 children 非空 → reason=child-unsettled。isChild 分支在接线层已提前返回，
 // 此处保留作纵深防御（豁免优先级不变）。
-// v3 层0 兜底（2026-10-13 需求覆盖专项 P2）：noList（有文件改动/委派痕迹但从未立清单）
+// v3 层0 兜底（2026-10-13 需求覆盖专项 P2；2026-12-27 B3 收窄为仅代码文件改动含脚本后缀）：noList（有代码文件改动但从未立清单）
 // → reason=no-checklist 一次性注入。此类会话对既有门禁全盲（层1/2/出口全挂在 todowrite 上），
 // 是「小任务随手做完但漏一项」的最大入口。独立 cap（noListNudged，1 次/会话），
 // 不占 hasOwn/kids 的指纹/封顶矩阵（互不烧额度）；豁免链（no-work/child/aborted/askingUser）
@@ -3531,7 +3565,7 @@ function exitNudgeText(undone, n, reason, total, children, now = Date.now(), ask
   }
   if (reason === "no-checklist") {
     return (
-      `[quality-gate 层0兜底] 本回合有文件改动/委派执行痕迹，但从未建立验收清单——遗漏最常见的入口就是「没立清单直接干」。\n` +
+      `[quality-gate 层0兜底] 本回合有代码文件改动，但从未建立验收清单——遗漏最常见的入口就是「没立清单直接干」。\n` +
       `请立即重读本回合用户的原始请求，逐项核对每项是否已交付：\n` +
       (askLines.length > 0 ? `用户原话（最近 ${askLines.length} 条）：\n${askLines.join("\n")}\n` : "") +
       `有漏项 → 补做并在收口前补立验收清单；确认全覆盖 → 在交付说明中逐条列出「请求项 → 交付证据」对照；确在等用户决策 → 明确回「等待用户：<所问事项>」，不得无声收口。\n` +
@@ -3600,9 +3634,9 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         s.childReg = "";
       }
       const kids = pendingChildrenOf(s);
-      // 层0 兜底触发条件（P2，2026-10-13）：从未立清单（own 为空）+ 有文件改动/委派痕迹
-      // + 未注入过。纯调研/问答会话（只跑命令未改文件、未委派）不触发——低风险口径改完即交付。
-      const noList = own.length === 0 && ((s.edited?.size ?? 0) > 0 || (s.delegated?.length ?? 0) > 0) && !s.noListNudged;
+      // 层0 兜底触发条件（2026-12-27 B3 收窄）：从未立清单（own 为空）+ 主会话有代码文件
+      // 编辑 + 未注入过。纯文档编辑/仅委派/纯调研问答不触发——低风险口径改完即交付。
+      const noList = noListEligibleOf(s, own.length);
       // 不建清单/全 cancelled 也不能绕过层2：验证缺口按 codeEditV 独立提醒一次。
       const verificationNeeded = verificationDue(s);
       const verificationPending = verificationNeeded && s.verifyNudgeV !== (s.codeEditV ?? 0);
@@ -3797,7 +3831,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         const provEdits = providerEditsOf(codeEdits);
         const stalePkgs = [];
         for (const pkg of provEdits.keys()) {
-          const st = distStaleOf(projectRoot, pkg, provEdits.get(pkg));
+          const st = distStaleOf(directory || projectRoot, pkg, provEdits.get(pkg));
           if (st.error) recordDegradation(s, "dist 新鲜度探测异常（按新鲜放行）", `provider/${pkg}：${st.error}`);
           if (st.stale) stalePkgs.push(pkg);
         }
@@ -4037,7 +4071,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             }
             if (isDiagnosable(file)) { // 只有可诊断后缀入队：文档/其他后缀不空转防抖队列
               s.pendingDiags.add(file); // 刚写过 mtime 必变，mtime 缓存必失效 → 一律入队防抖
-              scheduleDiags(s);
+              scheduleDiags(s, directory || projectRoot);
             }
           }
           return;
@@ -4091,7 +4125,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             probeStaleDeploy(s);
             flushP = (async () => {
               try {
-                return await flushDiags(s);
+                return await flushDiags(s, directory || projectRoot);
               } catch (e) {
                 console.error(TAG, "flush diags failed:", e?.message ?? e);
                 recordDegradation(s, "交付冲刷异常（诊断可能缺失）", String(e?.message ?? e).slice(0, 120));
@@ -4102,7 +4136,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
           if (allDone && codeEdits.length > 0 && (hasVerified(s) || hasSkipMarker(s))) {
             const { names, dropped } = moduleBasenamesOf(codeEdits);
             testRefDropped = dropped;
-            testRefP = hasTestRefFor(projectRoot, names).catch((e) => {
+            testRefP = hasTestRefFor(directory || projectRoot, names).catch((e) => {
               console.error(TAG, "test-ref check failed:", e?.message ?? e); // fail-open：断言异常不拦交付
               return null;
             });
@@ -4182,7 +4216,9 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
               const snapEditV = s.editVersion ?? 0;
               const snapCodeEditV = s.codeEditV ?? 0;
               const subjectOut = {};
-              const subj = await reviewSubject(projectRoot, s, editedList, userAsks, subjectOut);
+              // 根路径必须用本工厂闭包参数 directory 而非模块级 projectRoot：多项目/多窗口共享同一 Kilo 宿主进程时，
+              // 后初始化项目的工厂会覆盖模块级 projectRoot，导致跨项目过滤光 s.edited 而误走「git diff 不可得」降级。
+              const subj = await reviewSubject(directory || projectRoot, s, editedList, userAsks, subjectOut);
               subjectTookMs = Date.now() - subjectT0;
               return {
                 subject: subj,
@@ -4325,7 +4361,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             let reviewerFp = "";
             try {
               drExport = (await import("./dual-review"))._export;
-              reviewerFp = await drExport.reviewerFingerprint(undefined, singleInfo.pin);
+              reviewerFp = await drExport.reviewerFingerprint(undefined, singleInfo.pin, singleInfo.pin ? "" : mainNormalized);
             } catch (e) {
               reviewerFp = `fp-unavailable-${Date.now()}`;
               console.error(TAG, "审查器指纹不可得（缓存本次不复用）:", e?.message ?? e);
@@ -4345,6 +4381,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 (t) => appendToResult(output, t),
                 startAttemptV,
                 singleInfo.unknown ? "会话模型隔离状态不可判定（本地 session API 不可用）" : "单模型选定模型无法经 openllamas 网关路由",
+                directory || projectRoot,
               );
             } else {
             // 单模型可路由或普通会话：照常消费/启动审查（下方保持原有缩进以减少 diff）。
@@ -4457,15 +4494,15 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                   // 单线程 JS 下「校验→结算」间唯一让渡点是 settle 内 await（persist 系），与
                   // 收割/新轮的竞态写入只产生收敛态（新轮结算随后覆写），无双烧路径。
                   try {
-                    if (r.ok) await settleReviewOutcome(s, r.v, subjectKey, null, startedV, gen);
-                    else await settleReviewError(s, r.e, null, startedV, gen);
+                    if (r.ok) await settleReviewOutcome(s, r.v, subjectKey, null, startedV, gen, directory || projectRoot);
+                    else await settleReviewError(s, r.e, null, startedV, gen, directory || projectRoot);
                   } catch (e3) {
                     recordDegradation(s, "审查结算异常（降级账本仍已入账）", String(e3?.message ?? e3).slice(0, 120));
                   }
                   return r;
                 })().catch(async (e4) => {
                   // 非预期异常也必须落定失败状态，不能只有 promise 结果而没有门禁账本。
-                  await settleReviewError(s, e4, null, startedV, gen).catch((e5) => {
+                  await settleReviewError(s, e4, null, startedV, gen, directory || projectRoot).catch((e5) => {
                     recordDegradation(s, "审查异常结算失败", String(e5?.message ?? e5).slice(0, 120));
                   });
                   return { ok: false, e: e4 };
@@ -4492,6 +4529,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                       (t) => appendToResult(output, t),
                       startedV,
                       "层 3 审查超过共享 780s 等待预算，未获得裁决",
+                      directory || projectRoot,
                     );
                   }
                 } else {
@@ -4510,7 +4548,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 }
               } catch (e) {
                 console.error(TAG, "auto dual review start failed:", e?.message ?? e);
-                await settleReviewError(s, e, output, startAttemptV, startGen);
+                await settleReviewError(s, e, output, startAttemptV, startGen, directory || projectRoot);
               }
             }
             }
@@ -4631,6 +4669,7 @@ export const _export = {
   hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, diagCoversLastEdit,
   hasRanVerify, // 层 2 绕过修复（2026-10-16）回归面
   settleReviewOutcome, settleReviewError, consumedFailNeedsRerun, // 层 3 异步化结算（2026-10-16）回归面
+  stateKeyOf, // 进程级状态按根分桶键（跨项目串扰修复回归面）
   shouldRestartAfterConsume, reapStaleInflight, reviewWaitRemainingMs, waitForReview, // 在途审查共享截止与等待回归面
   providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, consumeDegradationSummary,
   packDiffBudget, reviewCacheKeyOf,
@@ -4647,6 +4686,7 @@ export const _export = {
   setFileCheck, addHighRisk, // 有界化辅助（体检 2026-10-07）：上限驱逐语义离线回归
   rememberCommand, MAX_FILE_CHECKS, MAX_HIGH_RISK, // Start-Sleep 记账接线 + 上限常量断言
   outputShowsFailure, backgroundVerifyUpdate, npxInvocation, // 2026-12-25 查漏：exit 未知失败标记 + background_process 记账 + Windows npx 回归面
+  noListEligibleOf, // B3（2026-12-27）：层0 未建清单提醒仅代码编辑触发判定
   VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, SLEEP_CMD_RE,
 };
 

@@ -11,6 +11,7 @@
 // 隐私:不读用户/assistant 正文,只读 step-finish 统计、错误元信息与审查裁决摘要。
 // 依赖 node:sqlite(Node ≥22.6;低版本 Node(如 14)跑不动——见 environment.test_runner_node22_cygpath)。
 // 稳定性口径:用户主动 stop(MessageAbortedError)与 APIError 分列,abort 不计扣分(可能是用户取消而非模型病)。
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -190,8 +191,104 @@ function usage() {
     "  --current MODEL 当前执行模型(缺省读配置 agent[default_agent||code].model;用于 taskTypes picks.keepCurrent)",
     "  --json         输出单个 JSON 对象(供 agent 读取)",
     "  --compact      输出紧凑路由摘要 JSON(供 agent 按需路由;不含大段口径说明/逐模型明细)",
+    "  --no-cache     禁用输入指纹磁盘缓存(默认 db/wal/events 指纹未变且 300s 内直接复用结果)",
     "  --help         显示本帮助",
   ].join("\n");
+}
+
+// ── 输入指纹磁盘缓存（2026-12-27 A4）────────────────────────────
+// 冷跑瓶颈在 features/verdicts 必须读 3.24GB part.data 溢出页（~12-15s 磁盘 I/O，SQL 无法绕开）；
+// steps/errors 已改 json_each 走会话索引。指纹缓存让窗口内重复评分在输入未变时毫秒级命中：
+// key 含 kilo.db / -wal / failover-events 主文件与轮转文件(.1-.3，与 eventFilesToRead 读取范围一致)的 (size, mtimeMs)
+// + 参数 + 当前模型配置解析结果 + UDF 模式 + 评分脚本与 probe-config 的内容 SHA-256（实现更新即换 key，
+// 不会输出跨版本旧报告——终审必修③）；任一输入文件写入即换 key 立即失效，300s TTL 只作兜底（滑窗 nowMs 老化）。
+// 命中直接输出缓存字符串（含当时的 nowMs/generatedAt，语义为「该报告生成时刻」），未命中重算后
+// 原子替换写回。读取前校验文件大小 ≤ CACHE_MAX_BYTES；所有缓存读/写异常一律静默回退直算，不影响 stdout 与退出码。
+const CACHE_TTL_MS = 300_000;
+const CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const CACHE_VERSION = 3;
+let cacheTmpSeq = 0;
+
+function statSigOf(file) {
+  try {
+    const st = fs.statSync(file);
+    return [st.size, st.mtimeMs];
+  } catch {
+    return null;
+  }
+}
+
+// 实现文件（评分脚本自身 + 唯一本地静态依赖 lib/probe-config.mjs）按内容 SHA-256 绑定版本，
+// 而非 size+mtime：即使同字节数且保留 mtime 替换脚本，key 也立即改变（终审必修⑦）。
+// 两文件合计约百余 KB，哈希 <2ms 且进程内只算一次；DB/WAL/events 是 GB 级数据文件，按设计用 stat 指纹。
+let implContentHashMemo = null;
+function implContentHash() {
+  if (implContentHashMemo) return implContentHashMemo;
+  const selfPath = fileURLToPath(import.meta.url);
+  const probePath = path.join(path.dirname(selfPath), "lib", "probe-config.mjs");
+  try {
+    const h = crypto.createHash("sha256");
+    h.update(fs.readFileSync(selfPath));
+    h.update("\0");
+    h.update(fs.readFileSync(probePath));
+    implContentHashMemo = h.digest("hex");
+  } catch {
+    implContentHashMemo = `stat-fallback:${statSigOf(selfPath)}:${statSigOf(probePath)}`;
+  }
+  return implContentHashMemo;
+}
+
+function cacheFingerprintOf(opts, currentInfo) {
+  // 路径键材料用原始传入字符串而非 path.resolve：result.db/result.events 原样回显原始参数（--json 输出含该字段），
+  // 若键里做 path.resolve 归一，则 `--db C:/a/kilo.db` 与 `--db C:/a/./kilo.db`（或正/反斜杠写法）会共享同一缓存键，
+  // 后跑者命中前者的缓存从而回显错误的 result.db/events 字符串。原始字符串粒度严格不粗于 path.resolve，不会引入新碰撞。
+  const material = JSON.stringify({
+    v: CACHE_VERSION,
+    impl: implContentHash(),
+    dbPath: String(opts.dbPath ?? ""),
+    db: statSigOf(opts.dbPath),
+    wal: statSigOf(`${opts.dbPath}-wal`),
+    events: [0, 1, 2, 3].map((n) => {
+      const f = n === 0 ? opts.eventsPath : `${opts.eventsPath}.${n}`;
+      return [String(f ?? ""), statSigOf(f)];
+    }),
+    args: {
+      days: opts.days, tauDays: opts.tauDays, minSteps: opts.minSteps,
+      minVerdicts: opts.minVerdicts, sessionsLimit: opts.sessionsLimit,
+    },
+    currentModelArg: opts.currentModelArg ?? null,
+    currentResolved: { model: currentInfo?.model ?? null, status: currentInfo?.status ?? null },
+    noUdf: !!opts.noUdf,
+  });
+  return crypto.createHash("sha256").update(material).digest("hex");
+}
+
+function readScoreCache(file, key, nowMs) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size <= 0 || st.size > CACHE_MAX_BYTES) return null;
+    const entry = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!entry || entry.v !== CACHE_VERSION || entry.key !== key) return null;
+    const age = nowMs - Number(entry.createdAt);
+    if (!Number.isFinite(age) || age < -60_000 || age > CACHE_TTL_MS) return null;
+    if (typeof entry.compactText !== "string" || typeof entry.jsonText !== "string" || typeof entry.tableText !== "string") return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function writeScoreCache(file, payload) {
+  const tmp = `${file}.${process.pid}.${++cacheTmpSeq}.tmp`;
+  try {
+    const text = JSON.stringify(payload);
+    if (Buffer.byteLength(text, "utf8") > CACHE_MAX_BYTES) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, text, "utf8");
+    fs.renameSync(tmp, file);
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+  }
 }
 
 class CliError extends Error {}
@@ -1169,6 +1266,7 @@ async function main() {
   let currentModelArg = null;
   let jsonOut = false;
   let compactOut = false;
+  let noCache = false;
   const argv = process.argv.slice(2);
   let i = 0;
   while (i < argv.length) {
@@ -1188,6 +1286,7 @@ async function main() {
     else if (arg === "--current") currentModelArg = val();
     else if (arg === "--json") jsonOut = true;
     else if (arg === "--compact") compactOut = true;
+    else if (arg === "--no-cache") noCache = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(usage());
       return;
@@ -1217,6 +1316,21 @@ async function main() {
   if (!fs.existsSync(dbPath)) fail(`数据库不存在:${dbPath}`);
 
   const nowMs = Date.now();
+  const cacheEnabled = !noCache && process.env.KILO_MODEL_SCORE_NO_CACHE !== "1";
+  const cacheFile = process.env.KILO_MODEL_SCORE_CACHE_FILE || path.join(os.tmpdir(), "kilo-model-score-cache-v1.json");
+  const cacheKey = cacheEnabled
+    ? cacheFingerprintOf(
+        { dbPath, eventsPath, days, tauDays, minSteps, minVerdicts, sessionsLimit, currentModelArg, noUdf: process.env.KILO_MODEL_SCORE_NO_UDF === "1" },
+        resolveCurrentModel(currentModelArg),
+      )
+    : "";
+  if (cacheEnabled) {
+    const hit = readScoreCache(cacheFile, cacheKey, nowMs);
+    if (hit) {
+      console.log(compactOut ? hit.compactText : jsonOut ? hit.jsonText : hit.tableText);
+      return;
+    }
+  }
   const sinceMs = nowMs - days * 86400000;
   const stepRows = [];
   const errorRows = [];
@@ -1323,8 +1437,13 @@ async function main() {
     taskTypeUnknownAgent = sessionMeta.filter((s) => !String(s.agent ?? "").trim()).length;
     const totalRowCount = () => stepRows.length + errorRows.length + verdictRows.length;
     sessionLoop: for (const ids of chunk(sessions, 400)) {
+      if (!ids.length) continue; // 空块防护（正常 chunk 不产生空块；防御性保留）
       // 每个查询都限制为 remaining+1:即使首个 400 会话块也不能突破总行数硬上限。
       // 不在 chunk 首直接判截断:恰好等于上限且后续无数据时不应误报 rowsCapped。
+      // steps/errors 用 IN (SELECT value FROM json_each(?)) 替代 400 个位置参数 IN (?,?,...)：
+      // 实测后者使 SQLite 放弃会话索引全扫 part（6.3GB 库秒级~十秒级），json_each 驱动走
+      // part_session_step_finish_idx / message_session_time_created_id_idx（约 1s/0.5s），
+      // 结果集、per-chunk ORDER BY/LIMIT 与截断语义完全不变。
       const ph = ids.map(() => "?").join(",");
       const steps = db
         .prepare(
@@ -1336,11 +1455,11 @@ async function main() {
                   json_extract(m.data,'$.modelID') AS model,
                   json_extract(m.data,'$.agent') AS agent
            FROM part p LEFT JOIN message m ON m.id = p.message_id
-           WHERE p.session_id IN (${ph}) AND json_valid(p.data)
+           WHERE p.session_id IN (SELECT value FROM json_each(?)) AND json_valid(p.data)
               AND json_extract(p.data,'$.type')='step-finish' AND p.time_created >= ?
            ORDER BY p.time_created DESC LIMIT ?`,
         )
-        .all(...ids, sinceMs, Math.max(1, MAX_TOTAL_ROWS - totalRowCount() + 1));
+        .all(JSON.stringify(ids), sinceMs, Math.max(1, MAX_TOTAL_ROWS - totalRowCount() + 1));
       const cappedSteps = capRowsToBudget(steps, totalRowCount(), MAX_TOTAL_ROWS);
       for (const r of cappedSteps.rows) stepRows.push(r);
       if (cappedSteps.capped) {
@@ -1353,11 +1472,11 @@ async function main() {
                   session_id AS sid,
                   json_extract(data,'$.modelID') AS model,
                   json_extract(data,'$.error.name') AS name
-           FROM message WHERE session_id IN (${ph}) AND json_valid(data)
+           FROM message WHERE session_id IN (SELECT value FROM json_each(?)) AND json_valid(data)
               AND json_extract(data,'$.error') IS NOT NULL AND time_created >= ?
            ORDER BY time_created DESC LIMIT ?`,
         )
-        .all(...ids, sinceMs, Math.max(1, MAX_TOTAL_ROWS - totalRowCount() + 1));
+        .all(JSON.stringify(ids), sinceMs, Math.max(1, MAX_TOTAL_ROWS - totalRowCount() + 1));
       const cappedErrors = capRowsToBudget(errs, totalRowCount(), MAX_TOTAL_ROWS);
       for (const r of cappedErrors.rows) errorRows.push(r);
       if (cappedErrors.capped) {
@@ -1544,51 +1663,48 @@ async function main() {
     note: "composite=0.35速度+0.25稳定+0.4质量;仅三维齐备(可择优)才给 composite 与择优资格,缺维标「质量/速度待观察」,composite=null(跨维度不可比)。稳定扣分权重:hard=10/askfail=6/integrity=4/retry=3/cancelled=2/cooldown=1,按 EWMA(tau)随事件年龄衰减,APIError 另计×4并按 EWMA(tau) 随事件年龄衰减,MessageAbortedError(用户主动停)不扣分仅留痕;分母 max(20,步数/2);stability.routeWeight(hard+cooldown,通道路由/冷却类)与 stability.modelWeight(askfail/integrity/retry/cancelled)按归因分列且 routeWeight+modelWeight=failWeight,默认稳定分仍取 failWeight+apiErrorWeight(分列仅供复核,不改择优)。速度 EWMA 分母仅含有效 elapsed 行(缺 elapsed 不再被算快);EWMA 高于 p50=中位快长尾慢;速度分以窗口内「步数达标且有 EWMA」的最快模型为 100 基线(该基线可能是质量缺失模型),故速度分随窗口成分漂移、跨窗口不可直接比较,输出 speedBaseline 与每模型 speed.baselineMs/baselineModel 供复核(speedBaseline 另含 eligibleModels/medianEwmaMs 作基线敏感性参考,不改变默认线性速度分);每模型步耗时采样上限 20000(环形)、三类行合计上限 200000(逐查询 LIMIT remaining+1,超限截断)。质量=EWMA裁决率(通过1/有条件0.55/不通过0),min-verdicts 只认 quality.effective(非降级有效票),total 含降级仅展示;effectiveBreakdown/degradedBreakdown 分列有效票与降级票的通过/有条件/不通过计数(满足 total=effective+degraded 且 effective=effectiveBreakdown 之和),rateEwma={weightSum,weightedValueSum} 使 rate=weightedValueSum/weightSum 可复核;quality.independent={effective,breakdown,rate,rateEwma} 只统计非降级且非作者自审的独立票,scores.qualityIndependent 同门槛但不入 composite/择优(默认口径不变),供跨模型比较复核;无裁决节的链路故障判定用结构锚点(`dual_review:` 行首注记中的两路/单路失败、无法裁决、席位失败、断路器跳过,或插件独有的 `X失败（已试 N 个模型）` 标记)归 unable(审查基础设施故障)而非 unparsed(格式漂移)——正文引用「边界失败/正向失败」等词不会误判;同源/降级复核与作者自审同样只认行首标注行(`> 降级复核：`/`> 同源复核：`、`> 会话执行模型同模（作者自审）`),正文提及不触发;unable(审查基础设施故障)、同源/降级复核(非独立异源票)与解析失败均只计数不进均值;裁决行剥离前导符号后识别、优先于正文注记;作者自审遵 dual-review 设计仅计数不降权(仍计入有效票)。模型键小写归一。归因偏差:承担主工作且是自动门禁审查对象的模型,首轮 cond/fail 偏高属正常;样本稀疏时排序无统计意义。picks.noise=true(分差≤5)表示统计不可区分,维持既有分工不切换;岗位择优要求该岗位步数≥min-steps;coverage.sessionsCapped/rowsCapped=true 表示窗口数据被上限截断,outputAnomalies=输出非字符串计数,badTsRows=坏时间戳行计数,quality.unparsed=解析失败/未知票计数;failover 按 .3→.1→主文件读取,仅相邻文件重叠时间窗做多重集去重,eventFiles/eventRows/eventDuplicates/eventBadLines/eventUnclassified/eventReadErrors 分别记录文件数/有效事件/跨文件重复/坏行/未识别且非白名单忽略的动作/读取失败,eventRowsCapped/reviewSeatDropped 表示事件行/审查席记录达到 200000 上限后的截断与丢弃计数;kind=hx-client 的 moa/dual_review 直连遥测(只有 model 无 from)不计入执行稳定性,单独汇总为 reviewSeats(按模型×动作×错误枚举,@variant 后缀单列,inLedger=false 表示该名字不在执行账本里,多为测试夹具污染)、reviewSeatsByBase(把同一 baseModel 的 variant 行合并聚合,避免同模型失败被拆散显得更健康);失败事件缺 from/model 时计入 coverage.eventsWithoutModel,不塞进 unknown 假模型,eventsWithoutModelByAction 按动作拆分该计数(诊断无归属失败来源);from 为空串时回退 o.model;coverage.eventsWithoutLedger 列出「出现在 failover 事件但账本零步数」的模型名(测试夹具/历史残留,不参与评分,列出以便发现污染);reviewSeats 与 failover 事件同样按相邻轮转文件重叠窗去重,coverage.reviewSeatDuplicates 记录其重复行数;failoverTakeovers 按 from→to 汇总带 to 的接管事件(如 channel_fallback;仅观测,失败仍按 from 归因),接管后的执行步已计入 to 账本;coverage.eventsWithoutLedger 对账本做 exact/base(@variant) 双命中匹配。新增字段均为 additive+nullable,schemaVersion 保持 1,严格消费者应忽略未知键并容忍 null。",
   };
 
-  if (compactOut) {
-    const compactTaskTypes = {};
-    for (const type of TASK_TYPES) {
-      const t = taskTypes[type] ?? {};
-      const tp = t.picks;
-      compactTaskTypes[type] = {
-        pickStatus: t.pickStatus ?? null,
-        sessions: t.sessions ?? 0,
-        steps: t.steps ?? 0,
-        best: tp?.best ?? null,
-        spreadVsCurrent: tp?.spreadVsCurrent ?? null,
-        noise: tp?.noise ?? null,
-        currentEvidence: tp?.currentEvidence ?? null,
-        keepCurrent: tp?.keepCurrent ?? null,
-        keepCurrentReason: tp?.keepCurrentReason ?? null,
-        switchAllowed: tp?.switchAllowed ?? false,
-        trialSuggested: tp?.trialSuggested ?? false,
-      };
-    }
-    const compactPicks = {};
-    for (const [role, p] of Object.entries(picks ?? {})) {
-      compactPicks[role] = {
-        best: p.best,
-        runnerUp: p.runnerUp ?? null,
-        spread: p.spread ?? null,
-        noise: p.noise === true,
-      };
-    }
-    const compact = {
-      schemaVersion: 1,
-      windowDays: days,
-      currentModel,
-      currentModelRef,
-      currentModelStatus: currentInfo.status,
-      truncated: datasetTruncated,
-      picks: compactPicks,
-      taskTypes: compactTaskTypes,
+  // 三种输出字符串一次构造（纯字符串拼装开销 <5ms），按 CLI 模式输出其一并写入缓存；
+  // 同时传 --json --compact 时 compact 胜出（与历史分支顺序一致）。缓存不含 --json/--compact 开关，
+  // 同一缓存条目可服务后续任意输出模式；jsonText 内 generatedAt 为该报告实际生成时刻。
+  const compactTaskTypes = {};
+  for (const type of TASK_TYPES) {
+    const t = taskTypes[type] ?? {};
+    const tp = t.picks;
+    compactTaskTypes[type] = {
+      pickStatus: t.pickStatus ?? null,
+      sessions: t.sessions ?? 0,
+      steps: t.steps ?? 0,
+      best: tp?.best ?? null,
+      spreadVsCurrent: tp?.spreadVsCurrent ?? null,
+      noise: tp?.noise ?? null,
+      currentEvidence: tp?.currentEvidence ?? null,
+      keepCurrent: tp?.keepCurrent ?? null,
+      keepCurrentReason: tp?.keepCurrentReason ?? null,
+      switchAllowed: tp?.switchAllowed ?? false,
+      trialSuggested: tp?.trialSuggested ?? false,
     };
-    console.log(JSON.stringify(compact));
-    return;
   }
-  if (jsonOut) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
+  const compactPicks = {};
+  for (const [role, p] of Object.entries(picks ?? {})) {
+    compactPicks[role] = {
+      best: p.best,
+      runnerUp: p.runnerUp ?? null,
+      spread: p.spread ?? null,
+      noise: p.noise === true,
+    };
   }
+  const compact = {
+    schemaVersion: 1,
+    windowDays: days,
+    currentModel,
+    currentModelRef,
+    currentModelStatus: currentInfo.status,
+    truncated: datasetTruncated,
+    picks: compactPicks,
+    taskTypes: compactTaskTypes,
+  };
+  const compactText = JSON.stringify(compact);
+  const jsonText = JSON.stringify(result, null, 2);
   const fmtMs = (n) => (n == null ? "-" : `${Math.round(n)}ms`);
   const rows = models.map((m) => [
     m.model,
@@ -1631,25 +1747,25 @@ async function main() {
     return `  ${type} [${t.pickStatus}] sessions=${t.sessions} steps=${t.steps} picks=${JSON.stringify(t.picks)}`;
   });
   const takeoverLine = failoverTakeovers.length ? ["", `failover 接管(from→to,仅观测): ${failoverTakeovers.map((t) => `${t.from}→${t.to}×${t.count}`).join(", ")}`] : [];
-  console.log(
-    [
-      `模型表现评定(最近 ${days} 天,tau=${tauDays}d)`,
-      line(header),
-      ...rows.map(line),
-      "",
-      baselineLine,
-      `当前模型基准: ${currentModel ?? "-"}`,
-      "择优:",
-      JSON.stringify(picks),
-      "任务类型择优(只读建议,首周期 advisory-only):",
-      ...taskTypeLines,
-      ...takeoverLine,
-      ...seatLines,
-      ...seatBaseLines,
-      ...phantomNote,
-      ...noModelLine,
-    ].join("\n"),
-  );
+  const tableText = [
+    `模型表现评定(最近 ${days} 天,tau=${tauDays}d)`,
+    line(header),
+    ...rows.map(line),
+    "",
+    baselineLine,
+    `当前模型基准: ${currentModel ?? "-"}`,
+    "择优:",
+    JSON.stringify(picks),
+    "任务类型择优(只读建议,首周期 advisory-only):",
+    ...taskTypeLines,
+    ...takeoverLine,
+    ...seatLines,
+    ...seatBaseLines,
+    ...phantomNote,
+    ...noModelLine,
+  ].join("\n");
+  console.log(compactOut ? compactText : jsonOut ? jsonText : tableText);
+  if (cacheEnabled) writeScoreCache(cacheFile, { v: CACHE_VERSION, key: cacheKey, createdAt: nowMs, compactText, jsonText, tableText });
 }
 
 // 入口守卫:被 test-model-score import 时不得执行 main();仅直接 `node model-score.mjs` 时运行。

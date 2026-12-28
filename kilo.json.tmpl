@@ -92,7 +92,7 @@
       "mode": "subagent",
       "model": "openllamas/kimi-k3.1-pro",
       "variant": "high",
-      "description": "独立验证视角（异源模型复核高风险改动，只读不改动，具备图像理解能力）。仅在认证/权限/支付/数据迁移/公共契约等高风险改动时按需调用。禁止用 task 的 model/provider/variant 覆盖成与主执行同族的模型；failover 造成同族降级时，结论必须标注「降级复核」，不计为独立异源票。若主执行实际模型与 verify 同族（kimi），须 per-call 改钉异源（文本任务 glm-5.4@high、视觉任务 minimax-m4@high），否则同样标注「降级复核」。",
+      "description": "独立验证视角（异源复核高风险改动，只读，具备视觉能力）。仅在认证/权限/支付/迁移/公共契约等高风险改动按需调用。禁止用 task 覆盖成与主执行同族模型；主执行与 verify 同族（kimi）时 per-call 改钉 glm-5.4@high（文本）/ minimax-m4@high（视觉）属预设例外。failover 致同族降级须标「降级复核」，不计独立异源票。",
       "permission": {
         "edit": "deny",
         "task": "deny",
@@ -240,7 +240,8 @@
     "prompt": "根据 staged diff 生成中文 commit message。\n\n要求：\n1. 先分析 diff 内容，识别：修改了哪些文件、什么函数/逻辑、数据流如何变化\n2. type(scope): 标题 ≤50字，无句号\n3. 正文用 bullet 列出具体变更点（每点说明改了什么文件和什么逻辑）\n4. 如果修复了 bug，说明修复了什么问题；如果新增功能，说明新增了什么能力\n5. 仅输出 commit message，不要解释\n\ntype: feat/fix/refactor/perf/test/docs/chore/style\nscope: 核心模块名（如 auth, api, ui, db）",
   },
 
-  // 规则最后匹配者生效：兜底 "*" 必须最前；--auto 下 ask 等同 allow，想拦必须 deny。
+  // 规则最后匹配者生效：兜底 "*" 必须最前；--auto 下 ask 自动批准（等同 allow），deny 始终拒绝。
+  // deny 与 plugin/permission-guard.ts 动态拦截（常时规则及 --auto 无人值守附加护栏）不受 --auto 影响，始终生效。
   "permission": {
     "bash": {
       "*": "ask",
@@ -477,7 +478,8 @@
             "风险边界与替代简化：失败模式、安全与回归风险、边界条件，以及更简或更优的替代路径",
           ],
         },
-        // 正/反并行审查，聚合席终审；boundary 为可选第三视角（空串关闭）。
+        // 正/反并行审查，聚合席终审；boundary 为可选第三视角（空串关闭）：脱离正反 allSettled，
+        // 正/反落定后宽限 boundary_grace_ms 未回按缺席先行裁决（宽限内回则照常入裁决）。
         // 反席首选为纯文本、带图时恒被跳过：视觉 fallback 首选 qwen3.8-flash（与边界席同模，
         // 输出标「同源复核」；第二后备 m3.1-flash 亦具视觉；核心正/反保持 minimax vs glm 异源）。
         // 所有 fallback 不含主执行 deepseek；正/边界/裁决 fallback 受 R9h 限制仅可用非主席候选 m3.1。
@@ -495,7 +497,8 @@
           "boundary": "qwen3.8-flash",
           "boundary_fallbacks": ["minimax-m3.1-flash"],
           "boundary_effort": "medium",
-          "boundary_timeout_ms": 150000,
+          "boundary_timeout_ms": 120000,
+          "boundary_grace_ms": 15000,
         },
       },
       // variants 必须显式声明，否则选择器没有思考强度选项；

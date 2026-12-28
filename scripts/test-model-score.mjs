@@ -1046,7 +1046,7 @@ try {
   const cfgDir = path.join(tmp, "config");
   fs.mkdirSync(cfgDir);
   fs.writeFileSync(path.join(cfgDir, "kilo.json"), JSON.stringify({ default_agent: "code", agent: { code: { model: "openllamas/fast-a@high" } }, provider: { openllamas: { options: { baseURL: "https://score.example/v1" } } } }));
-  const baseEnv = { ...process.env, KILO_CONFIG_DIR: cfgDir };
+  const baseEnv = { ...process.env, KILO_CONFIG_DIR: cfgDir, KILO_MODEL_SCORE_NO_CACHE: "1" };
   const scriptPath = path.join(HERE, "model-score.mjs");
   const runCli = (args) => spawnSync(process.execPath, [scriptPath, ...args], { encoding: "utf8", env: baseEnv });
   const insMsg = db.prepare("INSERT INTO message VALUES (?,?,?,?)");
@@ -1456,6 +1456,113 @@ try {
   const errCompact = runCli(["--db", dbPath, "--events", errEvPath, "--days", "2", "--compact"]);
   assert.equal(errCompact.status, 0, `事件读失败 compact 退出码异常: ${errCompact.stderr}`);
   assert.equal(JSON.parse(errCompact.stdout).truncated, true, "事件读失败必须标 truncated");
+
+  // ── A4（2026-12-27）：输入指纹磁盘缓存（命中逐字节一致 / 跨格式复用 / 绕过开关 / 输入变化失效）──
+  assert.ok(runCli(["--help"]).stdout.includes("--no-cache"), "--help 须列出 --no-cache");
+  {
+    const cacheFile = path.join(tmp, "cache-nested", "score-cache.json"); // 父目录尚不存在，验证自动建目录
+    const cacheEnv = { ...baseEnv, KILO_MODEL_SCORE_CACHE_FILE: cacheFile };
+    delete cacheEnv.KILO_MODEL_SCORE_NO_CACHE;
+    const baseArgs = ["--db", dbPath, "--events", evPath, "--days", "2"];
+    const runCached = (args, env = cacheEnv) => spawnSync(process.execPath, [scriptPath, ...args], { encoding: "utf8", env });
+
+    const r1 = runCached([...baseArgs, "--json"]);
+    assert.equal(r1.status, 0, `首次缓存写异常: ${r1.stderr}`);
+    assert.ok(fs.existsSync(cacheFile), "首次运行应生成缓存文件");
+    const r2 = runCached([...baseArgs, "--json"]);
+    assert.equal(r2.status, 0, `第二次读取异常: ${r2.stderr}`);
+    assert.equal(r2.stdout, r1.stdout, "缓存命中时 --json stdout 应与首次逐字节一致（含 generatedAt）");
+
+    // 同一缓存条目跨 --compact / 默认表格 / --json --compact 复用（无需重算）
+    const rCompact = runCached([...baseArgs, "--compact"]);
+    assert.equal(rCompact.status, 0, `compact 读取异常: ${rCompact.stderr}`);
+    assert.equal(JSON.parse(rCompact.stdout).windowDays, 2);
+    const rBoth = runCached([...baseArgs, "--json", "--compact"]);
+    assert.equal(rBoth.stdout, rCompact.stdout, "同时传 --json --compact 时 compact 胜出（缓存命中同样成立）");
+    const rTable = runCached(baseArgs);
+    assert.equal(rTable.status, 0);
+    assert.ok(rTable.stdout.startsWith("模型表现评定("), "默认表格模式命中缓存也输出表格");
+
+    // 投毒缓存以区分「命中缓存」与「重算」：命中输出毒串，--no-cache / env 开关既不读也不写缓存
+    const poisoned = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    poisoned.jsonText = "POISONED_JSON_CACHE";
+    poisoned.compactText = "POISONED_COMPACT_CACHE";
+    fs.writeFileSync(cacheFile, JSON.stringify(poisoned), "utf8");
+    const hitPoison = runCached([...baseArgs, "--json"]);
+    assert.equal(hitPoison.stdout.trim(), "POISONED_JSON_CACHE", "未变输入须命中磁盘缓存而非重算");
+    const flagBypass = runCached([...baseArgs, "--json", "--no-cache"]);
+    assert.equal(flagBypass.status, 0, `--no-cache 退出码异常: ${flagBypass.stderr}`);
+    assert.notEqual(flagBypass.stdout.trim(), "POISONED_JSON_CACHE", "--no-cache 必须绕过缓存读取");
+    assert.equal(JSON.parse(flagBypass.stdout).schemaVersion, 1);
+    assert.equal(JSON.parse(fs.readFileSync(cacheFile, "utf8")).jsonText, "POISONED_JSON_CACHE", "--no-cache 不得回写缓存");
+    const envBypass = runCached([...baseArgs, "--compact"], { ...cacheEnv, KILO_MODEL_SCORE_NO_CACHE: "1" });
+    assert.equal(envBypass.status, 0);
+    assert.notEqual(envBypass.stdout.trim(), "POISONED_COMPACT_CACHE", "KILO_MODEL_SCORE_NO_CACHE=1 必须绕过缓存读取");
+
+    // 损坏 JSON / 跨版本 entry.v 不符：静默回退重算并覆盖为当前版本有效缓存（不崩溃、不吐毒串）
+    fs.writeFileSync(cacheFile, "{corrupted-json", "utf8");
+    const afterCorrupt = runCached([...baseArgs, "--json"]);
+    assert.equal(afterCorrupt.status, 0, `损坏缓存回退重算退出码异常: ${afterCorrupt.stderr}`);
+    assert.equal(JSON.parse(afterCorrupt.stdout).schemaVersion, 1);
+    const vOld = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    assert.notEqual(vOld.v, 1, "当前缓存版本须已升级（非旧 v1）");
+    fs.writeFileSync(cacheFile, JSON.stringify({ ...vOld, v: 1, jsonText: "STALE_VERSION_CACHE" }), "utf8");
+    const afterOldVer = runCached([...baseArgs, "--json"]);
+    assert.equal(afterOldVer.status, 0);
+    assert.notEqual(afterOldVer.stdout.trim(), "STALE_VERSION_CACHE", "旧版本 v 缓存不得命中");
+
+    // DB 文件变动 → stat 指纹变化 → 缓存立即失效；且 json_each 查询结果与无缓存基线一致（除 generatedAt）
+    fs.rmSync(cacheFile, { force: true });
+    const a1 = runCached([...baseArgs, "--json"]);
+    assert.equal(a1.status, 0);
+    assert.ok(fs.existsSync(cacheFile));
+    const dbw = new DatabaseSync(dbPath);
+    dbw.prepare("INSERT INTO part VALUES (?,?,?,?,?)").run(`p-cache-${Date.now()}`, msgFast, "s1", now + 50, JSON.stringify({ type: "step-finish", tokens: { input: 10, cache: { read: 0 } }, time: { elapsed: 1000 } }));
+    dbw.close();
+    const a2 = runCached([...baseArgs, "--json"]);
+    assert.equal(a2.status, 0);
+    assert.notEqual(a2.stdout, a1.stdout, "DB 内容变化必须使旧缓存失效");
+    const baseline = runCli([...baseArgs, "--json"]);
+    assert.equal(baseline.status, 0);
+    // EWMA 衰减权重随各自 Date.now() 的 nowMs 毫秒级漂移（跨两次独立进程不可按浮点恒等比），
+    // 改为比对不受时间衰减影响的离散行数/计数/覆盖/状态字段——json_each 须取回完全相同的行集合。
+    const discreteOf = (o) => ({
+      coverage: o.coverage,
+      picksBest: Object.fromEntries(Object.entries(o.picks).map(([k, p]) => [k, p.best])),
+      models: o.models.map((m) => ({
+        model: m.model, steps: m.steps, p50: m.speed.p50Ms, p90: m.speed.p90Ms,
+        status: m.status, qTotal: m.quality.total, qPass: m.quality.pass, qCond: m.quality.cond, qFail: m.quality.fail,
+      })),
+      taskTypes: Object.fromEntries(Object.entries(o.taskTypes).map(([k, v]) => [k, { sessions: v.sessions, steps: v.steps, status: v.pickStatus }])),
+    });
+    assert.deepEqual(discreteOf(JSON.parse(a2.stdout)), discreteOf(JSON.parse(baseline.stdout)), "json_each 查询取回的行/计数须与无缓存基线完全一致");
+
+    // 路径写法缓存键回归（2026-12-27 查漏补缺）：result.db/result.events 原样回显 --db/--events 原始字符串；
+    // 两个 path.resolve 相同（同一文件）但原始字符串不同的写法不得共享缓存键（否则后跑者回显前者的路径字符串）。
+    fs.rmSync(cacheFile, { force: true });
+    const absRun = runCached([...baseArgs, "--json"]);
+    assert.equal(absRun.status, 0, `绝对路径缓存写入异常: ${absRun.stderr}`);
+    assert.equal(JSON.parse(absRun.stdout).db, dbPath);
+    const absEntry = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    absEntry.jsonText = "POISON_PATH_SPELLING_CACHE";
+    fs.writeFileSync(cacheFile, JSON.stringify(absEntry), "utf8");
+    const altDb = `${tmp}${path.sep}.${path.sep}${path.basename(dbPath)}`;
+    const altEv = `${tmp}${path.sep}.${path.sep}${path.basename(evPath)}`;
+    assert.ok(altDb !== dbPath && path.resolve(altDb) === path.resolve(dbPath), "回归夹具须满足原始字符串不同但 path.resolve 相同");
+    const altRun = runCached(["--db", altDb, "--events", altEv, "--days", "2", "--json"]);
+    assert.equal(altRun.status, 0, `等价路径异写法运行异常: ${altRun.stderr}`);
+    assert.notEqual(altRun.stdout.trim(), "POISON_PATH_SPELLING_CACHE", "path.resolve 相同但原始路径字符串不同不得命中旧缓存");
+    const jAlt = JSON.parse(altRun.stdout);
+    assert.equal(jAlt.db, altDb, "缓存/输出回显的 db 字段必须是本次调用的原始 --db 字符串");
+    assert.equal(jAlt.events, altEv, "缓存/输出回显的 events 字段必须是本次调用的原始 --events 字符串");
+    // 原始字符串完全相同的再次调用仍应命中缓存（不误伤正常缓存复用）
+    jAlt.db = "SENTINEL_SAME_RAW";
+    const sameEntry = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    sameEntry.jsonText = JSON.stringify(jAlt);
+    fs.writeFileSync(cacheFile, JSON.stringify(sameEntry), "utf8");
+    const hitSame = runCached(["--db", altDb, "--events", altEv, "--days", "2", "--json"]);
+    assert.equal(JSON.parse(hitSame.stdout).db, "SENTINEL_SAME_RAW", "原始路径字符串相同时缓存命中复用正常生效");
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
