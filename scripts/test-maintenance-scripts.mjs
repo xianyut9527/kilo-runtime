@@ -220,7 +220,37 @@ t("vacuum-boot sqlite3 探测含 Git usr/bin 标准路径",
 
 t("-VacuumNow 未找到 sqlite3 时省略可选参数（保留 ABORT 证据，不在 binder 阶段崩）",
   /if \(\$sqlite\) \{ \$vacuumArgs \+= @\('-SqlitePath', \$sqlite\) \}/.test(kmSrc) &&
-  /& powershell\.exe @vacuumArgs/.test(kmSrc));
+  /\$psExe = Resolve-PsHostExe\s*\n\s*& \$psExe @vacuumArgs/.test(kmSrc));
+
+// 2026-12-29：宿主解释器统一解析（pwsh 7 下不再回退 5.1）+ repo-root.txt 跨改名定位锚点。
+const kmNorm = kmSrc.replace(/\r\n/g, "\n");
+t("快捷方式/计划任务/-VacuumNow 全部使用 Resolve-PsHostExe，不再硬编码 powershell.exe 调用",
+  /function Install-StartupShortcut \{\s*\$ps = Resolve-PsHostExe/.test(kmNorm) &&
+  /\$ps = Resolve-PsHostExe/.test(bootstrapFn) &&
+  !/\(Get-Command powershell\.exe\)/.test(kmSrc) &&
+  (registerBranch.match(/New-ScheduledTaskAction -Execute \$psExe/g) || []).length === 2 &&
+  !/New-ScheduledTaskAction -Execute 'powershell\.exe'/.test(kmSrc));
+t("Save-RepoRootEvidence 定义后立即在所有入口分支前调用（覆盖 -Status/-InstallStartup 等早退）",
+  /function Save-RepoRootEvidence \{[\s\S]*?\n\}\nSave-RepoRootEvidence/.test(kmNorm) &&
+  kmNorm.indexOf("Save-RepoRootEvidence\n") > 0 &&
+  kmNorm.indexOf("Save-RepoRootEvidence\n") < kmNorm.indexOf("if ($Status)"));
+{
+  const instNorm = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  const anchorIdx = instNorm.indexOf("# ---------- 心跳自动补跑定位锚点");
+  const anchorBlockStart = instNorm.indexOf("if (-not $DryRun -and -not $Check) {", anchorIdx);
+  const healIdx = instNorm.indexOf("# ---------- 登录自启快捷方式自愈");
+  const blockStart = instNorm.indexOf("if (-not $DryRun -and -not $Check) {", healIdx);
+  const healBlock = instNorm.slice(blockStart, instNorm.indexOf("if ($Check -and", blockStart));
+  const anchorBlock = instNorm.slice(anchorBlockStart, healIdx);
+  t("install.ps1 在真实下发分支（-not $DryRun -and -not $Check）内写 repo-root.txt（锚点块独立于自启自愈块）",
+    anchorIdx > 0 && anchorBlockStart > anchorIdx && healIdx > anchorBlockStart &&
+    anchorBlock.indexOf("repo-root.txt") > 0 && !anchorBlock.includes("$startupDir =") &&
+    !healBlock.includes("repo-root.txt"));
+  t("install.ps1 自启修复用 $psExe 且绝不调用 Register-ScheduledTask / -Register",
+    /& \$psExe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \$maintScript -InstallStartup/.test(healBlock) &&
+    !/Register-ScheduledTask|-Register/.test(healBlock) &&
+    healBlock.indexOf("$psExe") < healBlock.indexOf("kilo-maintenance.lnk"));
+}
 
 t("登录自启/自愈快捷方式先最小化再 Hidden（不再以 Normal 窗口启动）",
   (kmSrc.match(/\$lnk\.WindowStyle = 7/g) || []).length === 2 &&
@@ -378,6 +408,9 @@ console.log("== 6) -Status null-safe（缺 unresolvedSince）==");
   const maint = path.join(home, ".local", "state", "kilo", "maintenance");
   fs.mkdirSync(maint, { recursive: true });
   fs.writeFileSync(path.join(maint, "vacuum-needed.flag"), "reason=legacy flag without unresolvedSince\n");
+  fs.writeFileSync(path.join(maint, "heartbeat-autoheal.json"), JSON.stringify({
+    lastAttemptAt: 1767000000000, pid: null, lastError: "boom-marker", nextRetryAt: 1767000900000,
+  }) + "\n");
   const harness = path.join(home, "status.ps1");
   fs.writeFileSync(harness, `param([string]$FakeHome)
 Remove-Variable HOME -Force -ErrorAction SilentlyContinue
@@ -394,6 +427,13 @@ exit $LASTEXITCODE
       r.status === 0 && !/Cannot index into a null array/.test(out) && /\[BOOT\]/.test(out),
       `status=${r.status} out=${out.slice(-300)}`);
     t("缺 unresolvedSince 时显示 '?' 占位", /\[\s*BOOT\s*\][^\n]*\?/.test(out));
+    const rootFile = path.join(maint, "repo-root.txt");
+    t("-Status 沙箱内写入 repo-root.txt 且指向当前仓库根（不碰真实 $HOME）",
+      fs.existsSync(rootFile) && fs.readFileSync(rootFile, "utf8").trim() === ROOT);
+    t("-Status 展示仓库锚点（含当前仓库根）与心跳自动补跑标记（含 lastError），[AUTO] 行覆盖新增两项",
+      out.includes(ROOT) && out.includes("boom-marker")
+      && (out.match(/\[AUTO\]/g) || []).length >= 5,
+      `out=${out.slice(-500)}`);
   } finally { rm(home); }
 }
 
@@ -413,6 +453,365 @@ console.log("== 7) run.lock 环境错误 ==");
       r.status === 1 && /ABORT maintenance lock error/.test(log) && !/SKIP maintenance lock busy/.test(log),
       `status=${r.status} log=${log.trim().split(/\r?\n/).slice(-1)[0] || ""}`);
   } finally { rm(home); }
+}
+
+// ── 8) PS AST 语法解析 + Resolve-PsHostExe / Save-RepoRootEvidence 行为沙箱 ──
+console.log("== 8) 维护宿主解释器解析与 repo-root 写入行为 ==");
+{
+  const files = [KM, VB, path.join(ROOT, "install.ps1")];
+  const parseCheck = spawnSync(PS, ["-NoLogo", "-NoProfile", "-Command",
+    `$files = @(${files.map(psQuote).join(",")}); $bad = 0; foreach ($f in $files) { $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$errs); if ($errs.Count -gt 0) { $bad++; $errs | ForEach-Object { Write-Error $_.Message } } }; exit $bad`],
+    { encoding: "utf8", timeout: 60000 });
+  t("kilo-maintenance.ps1 / vacuum-boot.ps1 / install.ps1 语法解析零错误",
+    parseCheck.status === 0, (parseCheck.stdout || "") + (parseCheck.stderr || ""));
+
+  const km8 = kmSrc.replace(/\r\n/g, "\n");
+  const inst8 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  t("状态根口径：ps1 仅接受本地盘符绝对路径，空白/相对/UNC 回退 $HOME（与心跳 isLocalAbsolutePath 同口径）",
+    km8.includes("$StateHome = $HOME") && /\$stateHomeRaw -match '\^\[A-Za-z\]:/.test(km8)
+    && !km8.includes("$StateHome = if ($env:KILO_MAINT_STATE_HOME)"));
+  t("状态根口径：install.ps1 同样只在本地盘符绝对路径时采用，否则回退 $HOME",
+    inst8.includes("$stateHome = $HOME") && /\$stateHomeRaw -match '\^\[A-Za-z\]:/.test(inst8)
+    && !inst8.includes("$stateHome = if ($env:KILO_MAINT_STATE_HOME)"));
+  t("Test-Due：未来时间戳超出 5 分钟容差即视为到期（与心跳 AUTO_HEAL_FUTURE_TOLERANCE_MS 同口径），避免 -AutoIfDue 永不执行",
+    /function Test-Due \{[\s\S]{0,600}?\$age\.TotalMinutes -lt -5\) \{ return \$true \}/.test(km8));
+  t("状态根口径：ps1 / install.ps1 拒绝纯盘根（含 C:\\ / C:// 等连续斜杠等价形态，不把 .local 写到盘根）",
+    /-notmatch '\^\[A-Za-z\]:\[\\\\\/\]\*\$'/.test(km8) && /-notmatch '\^\[A-Za-z\]:\[\\\\\/\]\*\$'/.test(inst8));
+  t("Save-RepoRootEvidence：值相同不重写（只读入口不无谓改 mtime）",
+    /function Save-RepoRootEvidence \{[\s\S]{0,900}?\$cur\.Trim\(\) -eq \$want\) \{ return \}/.test(km8));
+
+  const extractFn = (src, name) => {
+    const norm = src.replace(/\r\n/g, "\n");
+    const start = norm.indexOf(`function ${name} {`);
+    if (start < 0) return "";
+    const end = norm.indexOf("\n}\n", start);
+    return end > start ? norm.slice(start, end + 3) : "";
+  };
+  const dir = tmp("kilo-ps-host-");
+  try {
+    const fakeRepo = path.join(dir, "renamed repo root");
+    const logDir = path.join(dir, "state", "maintenance"); // 故意不存在：验证自动建目录 + 原子写入
+    const harness = path.join(dir, "probe.ps1");
+    fs.writeFileSync(harness, `${extractFn(kmSrc, "Resolve-PsHostExe")}\n${extractFn(kmSrc, "Save-RepoRootEvidence")}\n
+$RepoDir = ${psQuote(fakeRepo)}
+$LogDir = ${psQuote(logDir)}
+Save-RepoRootEvidence
+$exe = Resolve-PsHostExe
+Write-Output ("EXE=" + $exe)
+Write-Output ("LEAF=" + (Split-Path -Leaf $exe))
+`);
+    const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harness],
+      { encoding: "utf8", timeout: 60000 });
+    const rootFile = path.join(logDir, "repo-root.txt");
+    const markerOk = fs.existsSync(rootFile) && fs.readFileSync(rootFile, "utf8").trim() === fakeRepo
+      && !fs.readdirSync(logDir).some((n) => n.includes(".tmp-"));
+    const out = String(r.stdout || "");
+    const exe = (out.match(/^EXE=(.+)$/m) || [])[1]?.trim() || "";
+    t("Resolve-PsHostExe 返回真实存在的 pwsh.exe / powershell.exe 路径",
+      r.status === 0 && exe.length > 0 && fs.existsSync(exe) && /^(pwsh|powershell)\.exe$/i.test(path.basename(exe)),
+      `out=${out.slice(-200)}`);
+    t("Save-RepoRootEvidence 自动建目录、原子写入且不留 .tmp 文件",
+      r.status === 0 && markerOk);
+
+    // 值相同不重写：把 mtime 拨到 5 天前，第二次调用若重写 mtime 必然前移（与时钟粒度无关）
+    const past = new Date(Date.now() - 5 * 86400 * 1000);
+    fs.utimesSync(rootFile, past, past);
+    const mtime1 = fs.statSync(rootFile).mtimeMs;
+    const harness2 = path.join(dir, "probe2.ps1");
+    fs.writeFileSync(harness2, `${extractFn(kmSrc, "Save-RepoRootEvidence")}\n
+$RepoDir = ${psQuote(fakeRepo)}
+$LogDir = ${psQuote(logDir)}
+Save-RepoRootEvidence
+`);
+    const r2 = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harness2],
+      { encoding: "utf8", timeout: 60000 });
+    const mtime2 = fs.statSync(rootFile).mtimeMs;
+    t("Save-RepoRootEvidence 值相同不重写（mtime 保持不变、无 .tmp 残留）",
+      r2.status === 0 && mtime2 === mtime1
+      && fs.readFileSync(rootFile, "utf8").trim() === fakeRepo
+      && !fs.readdirSync(logDir).some((n) => n.includes(".tmp-")),
+      `mtime1=${mtime1} mtime2=${mtime2}`);
+    const fakeRepo2 = path.join(dir, "moved repo root");
+    const harness3 = path.join(dir, "probe3.ps1");
+    fs.writeFileSync(harness3, `${extractFn(kmSrc, "Save-RepoRootEvidence")}\n
+$RepoDir = ${psQuote(fakeRepo2)}
+$LogDir = ${psQuote(logDir)}
+Save-RepoRootEvidence
+`);
+    const r3 = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harness3],
+      { encoding: "utf8", timeout: 60000 });
+    t("仓库路径变化时照常原子覆盖（改名自愈不失效）",
+      r3.status === 0 && fs.readFileSync(rootFile, "utf8").trim() === fakeRepo2
+      && fs.statSync(rootFile).mtimeMs > mtime1);
+  } finally { rm(dir); }
+}
+
+// ── 8b) 锚点写入前的本地性守卫 + 失实提示修复（2026-12-29 交付门禁复审）──
+console.log("== 8b) 锚点本地性守卫与失实提示修复 ==");
+{
+  const kmB = fs.readFileSync(KM, "utf8").replace(/\r\n/g, "\n");
+  const instB = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  const fnStart = kmB.indexOf("function Save-RepoRootEvidence {");
+  const fnEnd = fnStart >= 0 ? kmB.indexOf("\n}\n", fnStart) : -1;
+  const fnB = fnStart >= 0 && fnEnd > fnStart ? kmB.slice(fnStart, fnEnd + 3) : "";
+  t("ps1 Save-RepoRootEvidence：非本地绝对路径（UNC/设备前缀/相对）跳过写入并如实告警",
+    fnB.includes("-match '^[/\\\\]{2}'") && fnB.includes("不是本地绝对路径") && fnB.includes("自动补跑可能失效"));
+  t("install.ps1：非本地仓库路径跳过写锚点并如实告警（不写心跳必然拒绝的锚点）",
+    instB.includes("$repoRootForAnchor = $ScriptDir.TrimEnd") && instB.includes("$anchorOk")
+    && instB.includes("不是本地绝对路径") && instB.includes("自动补跑可能失效"));
+  t("install.ps1：锚点写失败提示不再声称「心跳可回退模块相对路径定位」（生产部署目录无该脚本）",
+    !instB.includes("心跳可回退模块相对路径定位") && instB.includes("模块相对路径」回退在生产不成立"));
+  t("install.ps1：锚点守卫与心跳 win32 口径一致（POSIX 单斜杠根仅非 Windows 宿主接受；宿主判定不依赖 $env:OS）",
+    instB.includes("$isWinHost") && instB.includes("(-not $isWinHost)") && /StartsWith\('\/'\)/.test(instB)
+    && instB.includes("$IsWindows") && instB.includes("DirectorySeparatorChar")
+    && !instB.includes("$isWinHost = ($env:OS"));
+  t("install.ps1：锚点写入已拆为独立顶层块（与登录自启自愈块解耦，各自 -not $DryRun -and -not $Check 守卫）",
+    instB.split("if (-not $DryRun -and -not $Check) {").length - 1 === 2
+    && instB.includes("心跳自动补跑定位锚点（独立顶层块"));
+
+  const dir = tmp("kilo-anchor-guard-");
+  try {
+    const logDir = path.join(dir, "state", "maintenance");
+    const harness = path.join(dir, "unc.ps1");
+    fs.writeFileSync(harness, `${fnB}\n
+$RepoDir = '\\\\server\\share\\repo'
+$LogDir = ${psQuote(logDir)}
+Save-RepoRootEvidence
+Write-Output ("ANCHOR_EXISTS=" + (Test-Path -LiteralPath (Join-Path $LogDir 'repo-root.txt')))
+`);
+    const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harness],
+      { encoding: "utf8", timeout: 60000 });
+    const out = String(r.stdout || "") + String(r.stderr || "");
+    t("ps1 行为：UNC 仓库路径 → 不写锚点、无 .tmp 残留、输出告警（rc=0 不抛错）",
+      r.status === 0 && /ANCHOR_EXISTS=False/.test(out) && /不是本地绝对路径/.test(out)
+      && !(fs.existsSync(logDir) && fs.readdirSync(logDir).some((n) => n.includes(".tmp-"))),
+      `status=${r.status} out=${out.slice(-300)}`);
+  } finally { rm(dir); }
+
+  // 宿主判定回归（异源复核必修）：PowerShell Core 下 $env:OS 可能缺失/被清空 → 不得因此把 Windows 宿主
+  // 误判成 POSIX 宿主而写入心跳必然拒绝的 /foo 形锚点；本地盘符仓库路径仍须照常写入。
+  const dirW = tmp("kilo-anchor-winhost-");
+  try {
+    const stateHome = path.join(dirW, "state-home");
+    const anchorFile = path.join(stateHome, ".local", "state", "kilo", "maintenance", "repo-root.txt");
+    const anchorIdx = instB.indexOf("# ---------- 心跳自动补跑定位锚点");
+    const healIdx = instB.indexOf("# ---------- 登录自启快捷方式自愈");
+    const anchorSrc = anchorIdx > 0 && healIdx > anchorIdx ? instB.slice(anchorIdx, healIdx) : "";
+    const build = () => "param([string]$ScriptDir)\n$DryRun = $false\n$Check = $false\n"
+      + "$env:KILO_MAINT_STATE_HOME = " + psQuote(stateHome) + "\n"
+      + "Remove-Item Env:OS -ErrorAction SilentlyContinue\n"
+      + anchorSrc + "\n"
+      + "Write-Output (\"ANCHOR_EXISTS=\" + (Test-Path -LiteralPath " + psQuote(anchorFile) + "))\n";
+    const hPosix = path.join(dirW, "posix.ps1");
+    fs.writeFileSync(hPosix, build());
+    const rPosix = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hPosix, "-ScriptDir", "/foo/bar"],
+      { encoding: "utf8", timeout: 60000 });
+    const outPosix = String(rPosix.stdout || "") + String(rPosix.stderr || "");
+    t("install.ps1 行为：清空 Env:OS 的 Windows 宿主 + POSIX 形仓库路径 → 不写锚点并如实告警（不写心跳必拒锚点）",
+      rPosix.status === 0 && /ANCHOR_EXISTS=False/.test(outPosix) && /不是本地绝对路径/.test(outPosix)
+      && !fs.existsSync(anchorFile),
+      `status=${rPosix.status} out=${outPosix.slice(-300)}`);
+    const hLocal = path.join(dirW, "local.ps1");
+    fs.writeFileSync(hLocal, build());
+    const localRepo = path.join(dirW, "repo");
+    const rLocal = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hLocal, "-ScriptDir", localRepo],
+      { encoding: "utf8", timeout: 60000 });
+    t("install.ps1 行为：清空 Env:OS 的 Windows 宿主 + 本地盘符仓库路径 → 照常写锚点（守卫不过度拦截）",
+      rLocal.status === 0 && fs.existsSync(anchorFile) && fs.readFileSync(anchorFile, "utf8").trim() === localRepo,
+      `status=${rLocal.status}`);
+  } finally { rm(dirW); }
+}
+
+// ── 8c) 查漏补缺：非零维护失败落 error.log + Save-RepoRootEvidence win32 POSIX 根守卫（2026-12-29）──
+console.log("== 8c) 维护失败 error.log 留痕与 ps1 锚点宿主口径 ==");
+{
+  const kmC = fs.readFileSync(KM, "utf8").replace(/\r\n/g, "\n");
+  t("静态：CleanupOnly / RunOnce / AutoIfDue 三处非零失败分支均调用 Add-MaintErrorLog（exit 1 不走 trap）",
+    kmC.includes("CleanupOnly 维护失败（rc=$rc）") && kmC.includes("RunOnce 维护失败") && kmC.includes("AutoIfDue 维护失败")
+    && /if \(\$failed\.Count -gt 0\) \{[\s\S]*?Add-MaintErrorLog[\s\S]*?\n    \}/.test(kmC));
+
+  const sliceFn = (name) => {
+    const s = kmC.indexOf(`function ${name} {`);
+    const e = s >= 0 ? kmC.indexOf("\n}\n", s) : -1;
+    return s >= 0 && e > s ? kmC.slice(s, e + 3) : "";
+  };
+  const saveFn = sliceFn("Save-RepoRootEvidence");
+  const addErrFn = sliceFn("Add-MaintErrorLog");
+  const autoS = kmC.indexOf("if ($AutoIfDue) {");
+  const autoE = autoS >= 0 ? kmC.indexOf("\n}\n", autoS) : -1;
+  const autoBlock = autoS >= 0 && autoE > autoS ? kmC.slice(autoS, autoE + 3) : "";
+  t("切片完整：Save-RepoRootEvidence / Add-MaintErrorLog / -AutoIfDue 分支均非空",
+    saveFn.length > 100 && addErrFn.length > 100 && autoBlock.includes("Test-Due") && autoBlock.includes("exit 1"));
+
+  const dir = tmp("kilo-errlog-anchor-");
+  try {
+    // 1) Save-RepoRootEvidence 行为：Desktop PS 5.1（无 $IsWindows，PSEdition=Desktop）且清空 Env:OS
+    const mkAnchorHarness = (name) => {
+      const logDir = path.join(dir, `${name}-logs`);
+      const file = path.join(dir, `${name}.ps1`);
+      fs.writeFileSync(file, `param([string]$RepoRoot)\n${saveFn}\nRemove-Item Env:OS -ErrorAction SilentlyContinue\n$RepoDir = $RepoRoot\n$LogDir = ${psQuote(logDir)}\nSave-RepoRootEvidence\nWrite-Output ("ANCHOR_EXISTS=" + (Test-Path -LiteralPath (Join-Path $LogDir 'repo-root.txt')))\n`);
+      return { file, logDir };
+    };
+    const hPosix = mkAnchorHarness("posix");
+    const rPosix = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hPosix.file, "-RepoRoot", "/foo/bar"], { encoding: "utf8", timeout: 60000 });
+    const outPosix = String(rPosix.stdout || "") + String(rPosix.stderr || "");
+    t("ps1 行为：PS 5.1 + 清空 Env:OS + /foo 形仓库路径 → 不写锚点并告警（不写心跳必拒锚点）",
+      rPosix.status === 0 && /ANCHOR_EXISTS=False/.test(outPosix) && /不是本地绝对路径/.test(outPosix)
+      && /自动补跑可能失效/.test(outPosix) && !/运行维护|手动.{0,4}维护|跑\s*(scripts|pwsh|powershell)/.test(outPosix)
+      && !fs.existsSync(path.join(hPosix.logDir, "repo-root.txt")), `status=${rPosix.status} out=${outPosix.slice(-300)}`);
+    const hLocal = mkAnchorHarness("local");
+    const localRepo = path.join(dir, "local repo");
+    const rLocal = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hLocal.file, "-RepoRoot", localRepo], { encoding: "utf8", timeout: 60000 });
+    t("ps1 行为：本地盘符仓库路径 → 照常原子写锚点（守卫不过度拦截）",
+      rLocal.status === 0 && fs.existsSync(path.join(hLocal.logDir, "repo-root.txt"))
+      && fs.readFileSync(path.join(hLocal.logDir, "repo-root.txt"), "utf8").trim() === localRepo,
+      `status=${rLocal.status}`);
+
+    // 2) -AutoIfDue 失败/成功行为：桩替换真实清理与 DB 函数（绝不触碰真实磁盘/DB），只验证退出码与 error.log 留痕
+    const runAuto = (name, cleanRc, dbRc) => {
+      const logDir = path.join(dir, `${name}-logs`);
+      const file = path.join(dir, `${name}.ps1`);
+      const harness = [
+        `$AutoIfDue = $true`, `$LogDir = ${psQuote(logDir)}`,
+        addErrFn,
+        `function Test-Due { param($Last, [int]$EveryDays) return $true }`,
+        `function Invoke-Cleanup { return ${cleanRc} }`,
+        `function Invoke-DbMaintain { return ${dbRc} }`,
+        `function Read-MaintState { return [pscustomobject]@{ lastCleanup = (Get-Date).AddDays(-3); lastDb = (Get-Date).AddDays(-3) } }`,
+        `function Write-MaintState { param($State) }`,
+        `function Invoke-StateDirHygiene { }`,
+        `function Invoke-OrphanReap { }`,
+        `function Ensure-VacuumBootstrap { }`,
+        autoBlock,
+        "exit 99",
+      ].join("\n");
+      fs.writeFileSync(file, harness, "utf8");
+      const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file], { encoding: "utf8", timeout: 60000 });
+      const errFile = path.join(logDir, "error.log");
+      return { status: r.status, errExists: fs.existsSync(errFile), errText: fs.existsSync(errFile) ? fs.readFileSync(errFile, "utf8") : "" };
+    };
+    const failOne = runAuto("auto-fail-clean", 1, 0);
+    const passBoth = runAuto("auto-pass", 0, 0);
+    const failBoth = runAuto("auto-fail-both", 1, 1);
+    t("-AutoIfDue 单侧失败 → exit 1 + error.log 写入失败项且成功项不误记；两侧均失败 → exit 1 + 两项都入 error.log",
+      failOne.status === 1 && failOne.errExists && /AutoIfDue 维护失败：cleanup/.test(failOne.errText) && !/失败：cleanup \+ db/.test(failOne.errText)
+      && failBoth.status === 1 && /失败：cleanup \+ db/.test(failBoth.errText),
+      `failOne=${failOne.status}/${failOne.errText.slice(0, 120)} failBoth=${failBoth.status}/${failBoth.errText.slice(0, 120)}`);
+    t("-AutoIfDue 双侧成功 → exit 0 且不写 error.log（无误报）",
+      passBoth.status === 0 && !passBoth.errExists, `status=${passBoth.status} err=${passBoth.errText.slice(0, 120)}`);
+  } finally { rm(dir); }
+}
+
+// ── 9) 状态根口径行为：空白 / 相对路径回退 $HOME，不按 cwd 解析（2026-12-29 异源复核修复）──
+console.log("== 9) KILO_MAINT_STATE_HOME 空白/相对路径回退 $HOME ==");
+{
+  const cwdDir = tmp("kilo-maint statehome-cwd ");
+  const home = tmp("kilo-maint statehome-home ");
+  const harness = path.join(cwdDir, "status.ps1");
+  fs.writeFileSync(harness, `param([string]$FakeHome)
+Remove-Variable HOME -Force -ErrorAction SilentlyContinue
+$HOME = $FakeHome
+& ${psQuote(psPath(KM))} -Status
+exit $LASTEXITCODE
+`);
+  try {
+    for (const [label, raw] of [["空白", "   "], ["相对路径", "relative-state-home"]]) {
+      const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harness, "-FakeHome", home],
+        { encoding: "utf8", timeout: 60000, cwd: cwdDir, env: { ...process.env, KILO_MAINT_STATE_HOME: raw } });
+      const anchor = path.join(home, ".local", "state", "kilo", "maintenance", "repo-root.txt");
+      const stray = path.join(cwdDir, raw, ".local", "state", "kilo", "maintenance", "repo-root.txt");
+      t(`KILO_MAINT_STATE_HOME=${label} → 锚点落 $HOME、cwd 无相对解析产物（rc=${r.status}）`,
+        r.status === 0 && fs.existsSync(anchor) && fs.readFileSync(anchor, "utf8").trim() === ROOT
+        && !fs.existsSync(stray) && !fs.existsSync(path.join(cwdDir, ".local")),
+        `out=${((r.stdout || "") + (r.stderr || "")).slice(-200)}`);
+      fs.rmSync(anchor, { force: true });
+    }
+  } finally { rm(cwdDir); rm(home); }
+}
+
+// ── 10) 第 7 轮查漏：Write-MaintState 原子无 BOM；vacuum-boot 状态根口径 ──
+console.log("== 10) Write-MaintState 原子无 BOM 与 vacuum-boot KILO_MAINT_STATE_HOME ==");
+{
+  const km10 = fs.readFileSync(KM, "utf8").replace(/\r\n/g, "\n");
+  const vb10 = fs.readFileSync(VB, "utf8").replace(/\r\n/g, "\n");
+  const sliceFn = (src, name) => {
+    const s = src.indexOf(`function ${name} {`);
+    const e = s >= 0 ? src.indexOf("\n}\n", s) : -1;
+    return s >= 0 && e > s ? src.slice(s, e + 3) : "";
+  };
+  const writeFn = sliceFn(km10, "Write-MaintState");
+  t("静态：Write-MaintState 用 tmp+Move-Item 原子写、UTF8Encoding(false) 无 BOM、失败清理 tmp",
+    writeFn.includes("$tmp = \"$StateFile.tmp-$PID\"")
+    && writeFn.includes("[System.Text.UTF8Encoding]::new($false)")
+    && writeFn.includes("Move-Item -LiteralPath $tmp -Destination $StateFile -Force")
+    && writeFn.includes("Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue")
+    && !/Set-Content[^\n]*\$StateFile/.test(writeFn));
+  t("静态：vacuum-boot.ps1 尊重 KILO_MAINT_STATE_HOME（同口径校验/回退，状态根不含 DbFile）",
+    vb10.includes("$StateHome = $Home_") && vb10.includes("$env:KILO_MAINT_STATE_HOME")
+    && vb10.includes("$stateHomeRaw -match '^[A-Za-z]:[\\\\/]'")
+    && vb10.includes("$MaintDir = Join-Path $StateHome '.local\\state\\kilo\\maintenance'")
+    && vb10.includes("$DbFile   = Join-Path $Home_ '.local\\share\\kilo\\kilo.db'"));
+
+  // 行为（PS 5.1 真实执行）：无 BOM、可被 Node JSON.parse、无 tmp 残留、覆盖写入
+  if (!writeFn) {
+    t("Write-MaintState 切片非空", false);
+  } else {
+    const home = tmp("kilo-writestate ");
+    const logDir = path.join(home, ".local", "state", "kilo", "maintenance");
+    const stateFile = path.join(logDir, "state.json");
+    const harness = path.join(home, "write-state.ps1");
+    fs.writeFileSync(harness, `$LogDir = ${psQuote(logDir)}
+$StateFile = ${psQuote(stateFile)}
+${writeFn}
+Write-MaintState ([pscustomobject]@{ lastCleanup = [datetime]'2026-12-29T01:02:03.1234567+08:00'; lastDb = $null })
+Write-MaintState ([pscustomobject]@{ lastCleanup = [datetime]'2026-12-29T01:02:03.1234567+08:00'; lastDb = [datetime]'2026-12-29T02:03:04.7654321+08:00' })
+`);
+    try {
+      const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harness],
+        { encoding: "utf8", timeout: 60000 });
+      const buf = fs.existsSync(stateFile) ? fs.readFileSync(stateFile) : Buffer.alloc(0);
+      const hasBom = buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
+      let parsed = null;
+      try { parsed = JSON.parse(buf.toString("utf8")); } catch { parsed = null; }
+      const leftovers = fs.existsSync(logDir) ? fs.readdirSync(logDir).filter((n) => n.includes(".tmp-")) : [];
+      t("Write-MaintState 行为（PS 5.1）：无 BOM + 合法 JSON + 覆盖后 lastDb 生效 + 无 .tmp 残留",
+        r.status === 0 && buf.length > 0 && !hasBom && parsed !== null
+        && parsed.lastDb === "2026-12-29T02:03:04.7654321+08:00"
+        && /^2026-12-29T01:02:03\.1234567\+08:00$/.test(parsed.lastCleanup)
+        && typeof parsed.updatedAt === "string" && leftovers.length === 0,
+        `status=${r.status} bom=${hasBom} parsed=${buf.toString("utf8").slice(0, 200)} leftovers=${leftovers.join(",")}`);
+    } finally { rm(home); }
+  }
+
+  // 行为：vacuum-boot 无 -HomeDir 时用 KILO_MAINT_STATE_HOME 状态根（无 flag 秒退写日志）
+  const stateHome = tmp("kilo-vb-statehome ");
+  const fakeHome = tmp("kilo-vb-fakehome ");
+  try {
+    const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", VB, "-Trigger", "login"],
+      { encoding: "utf8", timeout: 60000,
+        env: { ...process.env, USERPROFILE: fakeHome, KILO_MAINT_STATE_HOME: stateHome } });
+    const stateLog = path.join(stateHome, ".local", "state", "kilo", "maintenance", "vacuum-boot.log");
+    const homeLog = path.join(fakeHome, ".local", "state", "kilo", "maintenance", "vacuum-boot.log");
+    t("vacuum-boot 行为：KILO_MAINT_STATE_HOME 有效 → 日志落状态根、不落 USERPROFILE（无 flag 秒退）",
+      r.status === 0 && fs.existsSync(stateLog) && /SKIP no flag/.test(fs.readFileSync(stateLog, "utf8"))
+      && !fs.existsSync(homeLog),
+      `status=${r.status} stateLog=${fs.existsSync(stateLog)} homeLog=${fs.existsSync(homeLog)}`);
+  } finally { rm(stateHome); rm(fakeHome); }
+
+  const stateHome2 = tmp("kilo-vb-statehome2 ");
+  const fakeHome2 = tmp("kilo-vb-fakehome2 ");
+  const cwd2 = tmp("kilo-vb-cwd2 ");
+  try {
+    const r = spawnSync(PS, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", VB, "-Trigger", "login"],
+      { encoding: "utf8", timeout: 60000, cwd: cwd2,
+        env: { ...process.env, USERPROFILE: fakeHome2, KILO_MAINT_STATE_HOME: "relative-state-home" } });
+    const homeLog = path.join(fakeHome2, ".local", "state", "kilo", "maintenance", "vacuum-boot.log");
+    const stateLog = path.join(stateHome2, ".local", "state", "kilo", "maintenance", "vacuum-boot.log");
+    t("vacuum-boot 行为：KILO_MAINT_STATE_HOME 相对路径 → 回退 USERPROFILE，不按 cwd 解析",
+      r.status === 0 && fs.existsSync(homeLog) && !fs.existsSync(stateLog)
+      && !fs.existsSync(path.join(cwd2, "relative-state-home")),
+      `status=${r.status} homeLog=${fs.existsSync(homeLog)} cwdStray=${fs.existsSync(path.join(cwd2, "relative-state-home"))}`);
+  } finally { rm(stateHome2); rm(fakeHome2); rm(cwd2); }
 }
 
 console.log(`\n${pass} passed, ${fail} failed${failed.length ? `；失败：${failed.join(" | ")}` : ""}`);

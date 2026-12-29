@@ -1,0 +1,6 @@
+{
+  "typescript": "5.9.3",
+  "typesNode": "22.20.8",
+  "maxErrors": 103,
+  "note": "2026-12-29 首次全量 tsc --noEmit 实测 103 个错误，主体为 lib/*.ts 与 plugin/*.ts 的 unknown/{} 推断（JS-in-TS 宽松写法），非本轮新增缺陷；口径只减不增，清零后改 0 即强制零错误。依赖不入库（根 package.json 与 node_modules 被 .gitignore 忽略），版本在此钉扎并由 scripts/test-typecheck.mjs 校验。"
+}

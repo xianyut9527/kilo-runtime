@@ -55,7 +55,18 @@ if ($Trigger -eq 'boot' -and -not $HomeDir -and $Home_ -match '(?i)[\\/](system3
     Write-Warning 'ABORT 遗留 SYSTEM 开机任务未传 -HomeDir，无法定位安装用户维护目录；该任务已废止，提权后 -Register/-Unregister 清理它'
     exit 1
 }
-$MaintDir = Join-Path $Home_ '.local\state\kilo\maintenance'
+# 维护状态根覆盖（2026-12-29 第 7 轮查漏）：与心跳 / kilo-maintenance.ps1 / install.ps1 /
+# db-maintain.sh 同口径——KILO_MAINT_STATE_HOME 仅覆盖状态根（flag/日志/disabled 哨兵），
+# 不覆盖 DbFile 与 -HomeDir 显式注入（测试/遗留 SYSTEM 诊断以 -HomeDir 为准）。空白 / 相对 /
+# UNC / 设备前缀 / 纯盘根一律回退 $HOME。旧版忽略该变量：ps1/db-maintain 把 flag 写进状态根
+# 而本脚本读真实 $HOME → 登录自愈永远找不到 flag/db-stats/哨兵，自动引导静默失效。
+$StateHome = $Home_
+if (-not $HomeDir -and $env:KILO_MAINT_STATE_HOME) {
+    $stateHomeRaw = "$($env:KILO_MAINT_STATE_HOME)".Trim()
+    if ($stateHomeRaw -match '^[A-Za-z]:[\\/]' -and $stateHomeRaw -notmatch '^[A-Za-z]:[\\/]*$') { $StateHome = $stateHomeRaw }
+    else { Write-Warning "[BOOT] WARN: KILO_MAINT_STATE_HOME 需为本地绝对路径且非盘根（如 C:\...），实际 '$stateHomeRaw' → 回退 `$HOME" }
+}
+$MaintDir = Join-Path $StateHome '.local\state\kilo\maintenance'
 $Log      = Join-Path $MaintDir 'vacuum-boot.log'
 $FlagFile = Join-Path $MaintDir 'vacuum-needed.flag'
 $DbFile   = Join-Path $Home_ '.local\share\kilo\kilo.db'

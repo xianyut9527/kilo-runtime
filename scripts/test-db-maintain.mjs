@@ -14,6 +14,9 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DBMT = path.join(here, "..", "db-maintain.sh");
+// 宿主机若设置 KILO_MAINT_STATE_HOME，会覆盖各沙箱用例的 HOME 状态根（测试隔离红线）：
+// 除 8b) 显式注入外，一律清空后由 run() 的 env 合并。
+delete process.env.KILO_MAINT_STATE_HOME;
 
 // Windows PATH 的 bash 常指向 WSL（未装发行版时只会打印乱码），优先解析 Git Bash；
 // 与 scripts/kilo-maintenance.ps1 的 Resolve-Bash 同口径，KILO_BASH 可显式覆盖。
@@ -972,6 +975,36 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const out3 = (r3.stdout || "") + (r3.stderr || "");
   t("标准输入调用（$0 不可 stat）仍读出库大小 0.01 GB",
     r3.status === 0 && /文件: .*\(0\.01 GB/.test(out3), `status=${r3.status} ${firstLine(/文件:[^\n]*/, out3)}`);
+
+  console.log("== 8b) KILO_MAINT_STATE_HOME 状态根口径（与 ps1 / 心跳 / vacuum-boot 对齐）==");
+  const statsIn = (home) => path.join(home, ".local", "state", "kilo", "maintenance", "db-stats.txt");
+  const baseEnv = { STUB_PC: "2000", STUB_FC: "100", STUB_AV: "2" };
+  const override = path.join(sand, "state-override");
+  const homeOverride = path.join(sand, "home-override");
+  const rOv = run(["--days", "30"], { ...baseEnv, KILO_MAINT_STATE_HOME: override, HOME: homeOverride, USERPROFILE: homeOverride });
+  t("有效绝对路径：db-stats.txt 落状态根，不落 HOME（win32 路径经 Git Bash 可用）",
+    rOv.status === 0 && fs.existsSync(statsIn(override)) && !fs.existsSync(statsIn(homeOverride)),
+    `status=${rOv.status} stats=${fs.existsSync(statsIn(override))} homeStats=${fs.existsSync(statsIn(homeOverride))} out=${rOv.out.slice(-300)}`);
+
+  const fallback = (label, raw, expectWarn) => {
+    const home = path.join(sand, `home-fb-${label}`);
+    const r = run(["--days", "30"], { ...baseEnv, KILO_MAINT_STATE_HOME: raw, HOME: home, USERPROFILE: home });
+    t(`非法值(${label})回退 HOME 并在 stderr 告警`, r.status === 0 && fs.existsSync(statsIn(home))
+      && (!expectWarn || /KILO_MAINT_STATE_HOME 需为本地绝对路径且非盘根/.test(r.out))
+      && !/^FAIL: /m.test(r.out),
+      `status=${r.status} homeStats=${fs.existsSync(statsIn(home))} out=${r.out.slice(-300)}`);
+  };
+  fallback("relative", "relative-state-home", true);
+  fallback("unc", "//server/share", true);
+  fallback("blank", "   ", true);
+  if (process.platform === "win32") fallback("drive-root", "C:\\", true);
+  const overrideFwd = path.join(sand, "state-override-fwd");
+  const homeFwd = path.join(sand, "home-override-fwd");
+  const rFwd = run(["--days", "30"], { ...baseEnv, KILO_MAINT_STATE_HOME: overrideFwd.replace(/\\/g, "/"), HOME: homeFwd, USERPROFILE: homeFwd });
+  t("正斜杠绝对路径同样生效（不误判为非法）",
+    rFwd.status === 0 && fs.existsSync(statsIn(overrideFwd)) && !fs.existsSync(statsIn(homeFwd))
+    && !/回退 \$HOME/.test(rFwd.out),
+    `status=${rFwd.status} stats=${fs.existsSync(statsIn(overrideFwd))} out=${rFwd.out.slice(-300)}`);
 }
 
 fs.rmSync(sand, { recursive: true, force: true });

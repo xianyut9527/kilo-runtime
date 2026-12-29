@@ -299,6 +299,7 @@ node provider/hx-failover/test-reasoning-gate.mjs
 | `./install.sh` 提示 Permission denied（macOS/Linux） | 克隆或解压丢了可执行位：`chmod +x install.sh`，或直接用 `bash install.sh` |
 | 安装报 provider dist 指纹不匹配 | 产物与源码未同步：`cd provider/hx-failover && npm install && npm run build` 后重试；确认产物可用时加 `--force` |
 | 门禁或权限守护疑似误拦，需要临时停用排障 | 仅排障时在宿主进程环境设置 `KILO_QG_DISABLE=1`（quality-gate 全部提醒/审查/诊断钩子；编辑版本仍轻量记账）或 `KILO_PERMISSION_GUARD_DISABLE=1`（permission-guard）；仅精确值 `1` 生效，删除变量并重启宿主即恢复，勿常态开启 |
+| Windows 维护超期未跑、心跳提示自启或快捷方式缺失 | Kilo 运行期间维护心跳会自动分离执行 `-AutoIfDue` 补跑（state 缺失或清理/DB ≥24h 未更新且距上次补跑 ≥6h（启动失败或维护脚本非零退出失败均按失败后 15min 重试，脚本非零退出同时写 `error.log`）；脚本路径先读维护状态目录 `repo-root.txt` 锚点，再回退插件同仓 `scripts/`；`KILO_MAINT_STATE_HOME` 在心跳/ps1/`db-maintain.sh`/`vacuum-boot.ps1`/`install.ps1` 间同口径生效；state/`db-stats.txt` 时间戳晚于当前时钟超 5min 判异常（不当健康/回收依据），24h–7d 到期未补跑且脚本缺失或上次失败会在告警与 `-Status`（`[AUTO]` 锚点/自动补跑标记）可见；尊重 `vacuum-bootstrap.disabled` 哨兵，设 `KILO_MAINT_AUTOHEAL_DISABLE=1` 可单独关闭该自动补跑，精确值 `1` 生效）。需要 Kilo 未运行时也自启维护再执行 `scripts\kilo-maintenance.ps1 -InstallStartup` |
 
 ### 数据与隐私
 

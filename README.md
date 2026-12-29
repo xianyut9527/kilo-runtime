@@ -151,6 +151,7 @@ Kilo GUI / VS Code 扩展 / CLI ──▶ OpenLlamas 网关 ──▶ 模型
 - **需要排查故障切换**：查看 `~/.local/share/kilo/failover-events.jsonl`，其中不记录对话正文。
 - **准备修改 provider**：先读完整指南的开发章节；仅执行 `npm run build` 的位置不对会构建失败。
 - **门禁或权限守护疑似误拦**：仅排障时在宿主进程环境设置 `KILO_QG_DISABLE=1` 或 `KILO_PERMISSION_GUARD_DISABLE=1`（仅精确值 `1` 生效），排障后删除并重启宿主，勿常态开启。
+- **Windows 维护超期或自启缺失**：运行中的 Kilo 由维护心跳自动补跑 `scripts\kilo-maintenance.ps1 -AutoIfDue`（state 缺失或清理/DB 距今 ≥24h 且过 6h 冷却期（解释器启动失败或脚本非零退出失败均按失败后 15min 重试，不白等 6h；脚本非零退出同步写入 `error.log`）；脚本位置按维护状态目录 `repo-root.txt` 锚点优先、回退插件同仓 `scripts/` 定位；`KILO_MAINT_STATE_HOME` 在心跳/ps1/`db-maintain.sh`/`vacuum-boot.ps1`/`install.ps1` 间同口径生效；state/`db-stats.txt` 时间戳晚于当前时钟超 5min 视为异常（不当健康/回收依据），24h–7d 到期未补跑且脚本缺失或上次失败会在告警与 `-Status`（`[AUTO]` 锚点/自动补跑标记）可见；设 `KILO_MAINT_AUTOHEAL_DISABLE=1` 或 `vacuum-bootstrap.disabled` 哨兵则不触发）。需要 Kilo 未运行时也在登录时维护，执行 `scripts\kilo-maintenance.ps1 -InstallStartup`；`install.ps1` 不会替用户新增或注册计划任务。
 
 ## 继续阅读
 

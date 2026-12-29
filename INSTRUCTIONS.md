@@ -4,6 +4,8 @@
 - 主 agent 持有完整上下文并自主决策；子代理按需调用，不是流程节点。低算力起步，不确定时再升级。
 - **并行 task 扇出 ≤3**；更多审查视角分批，或优先 `dual_review`（内部正反并行+裁决，不占扇出）。不要自组无裁决、无成本上限的并行审查面板。
 - 预计 **>2 分钟的 task 必须 `background:true`**；前台仅用于短侦察。被中止后用原 `task_id` 续跑，禁止盲目重派。
+- **子代理步数契约**：`explore` ≤15 步、`general` ≤35 步内必须回结构化中间结论（发现 / `file:line` / 未决项），深查由父代理用原 `task_id` 续跑；实测 explore 均 29.4 步、general 均 59.4 步，预算多耗在重复读取上。
+- **explore 委派模板**：只用 `glob`/`grep`/`read` 与单条只读 `bash`——禁管道 `|`、禁分号串联、禁 `git`、禁版本探测（`node -v`/`npm -v`）；实测 112 次 explore 权限拒绝中管道 67、分号 21、版本探测 20、git 4。要跑脚本/装依赖时改由父 agent 执行。
 - `Failed to deliver background task result` 通常只是结果注入父会话失败；先用原 `task_id` 取结果，并查 failover-events/父会话错误，不重派。
 - `Compaction exhausted`：直接开新会话，按「目标/已改文件/验证结果/剩余事项」恢复，不 resume 耗尽会话。`Compaction did not run` 可 `/compact` 一次，仍失败再开新会话。
 - **同一任务需要第二次自动压缩时，不再续用原会话**：先输出上述四字段交接并开新会话。大文件分段读、长输出落盘后摘要，避免内联大 diff；`skill` 工具默认已关闭，需要技能时先列 `~/.agents/skills/` 目录，命中后用 `read` 读对应 `<name>/SKILL.md`，只加载命中的技能、不批量加载。
@@ -11,6 +13,7 @@
 ## 性能与本地优先
 - 合并无依赖操作，独立检索并行；禁止碎片式侦察/汇报。等待后台任务用 `background_process`（monitor 等待输出）或 bash 阻塞命令并加大 `timeout`（内置工具说明提到的 `schedule_wakeup` 默认已禁用，勿调用）；**禁止裸 `Start-Sleep`/轮询**。
 - 少用 npx，优先 `node_modules/.bin` 或 `node script.mjs`。长输出先落盘再提取，不整段灌入上下文。
+- **同一文件同一会话最多 `read` 1 次**：需要更多用 `offset`/`limit` 只读新增区间，先 `grep` 定位行号再读区间，引用 `file:line` 不重读全文；实测 7d 4084 次 read 中 64.5% 是同文件重复读（`quality-gate.ts` 单会话 118 次）。
 - 文件、图片、日志、PDF、批量数据先由确定性工具去重、归一、裁剪/压缩、过滤、聚合，只上送当前决策必需的定稿与证据；禁止重复全量上送和无修正重试，细节判断保留原图/原分辨率局部证据。
 - 多图先按 EXIF/OCR 在临时派生图归一方向，哈希仅去完全重复；不同视角不删。缩略图只筛选，小字/印章/像素回原图。每图一次主解析并复用结果，子代理和审查只带各自必需证据，不重复读图/旋转试错。
 
@@ -42,6 +45,7 @@
 
 ## 验证与三层交付门禁
 - 低风险文档/格式改完即交付；中风险跑相关测试或构建；高风险测试+impact，必要时异源 verify。每个含代码编辑的 todo 完成前先跑对应验证，不攒到交付。
+- **验证命令只认裸形态**（遮蔽形态一律不计入「跑赢」）：`node scripts/test-<x>.mjs`、`node scripts/run-all-tests.mjs`、`$env:KILO_TEST_ONLY='<label>'; node scripts/run-all-tests.mjs`、或 `& "<node绝对路径>" scripts/test-<x>.mjs`。**禁止**在验证命令上接 `| Select-Object`、`> file`、`; echo $LASTEXITCODE`、`|| true`；要控制输出量就整条裸跑（超长输出由工具自动落盘），再用 `read` 读落盘文件。
 - **层1**：todo completed 须有 bash/编辑/检索痕迹；无证据须补做或说明，不空口声明。
 - **层2**：代码编辑后，末次代码版本必须真实测试/构建/静态检查 exit 0；去掉 `|| true` 等遮蔽。确无法验证时执行 `echo "verify-skipped: <原因>"`，标记仅当前代码版本有效，交付说明引用原因；不建todo或全cancel也不豁免。
 - **临时探针人工点测不新增豁免**，复用上述标记：`echo "verify-skipped: 临时探针人工点测；files=<相对路径>；checks=<实际人工步骤与观察>；result=通过"`。只用于临时调试探针，交付引用该证据；普通产品代码不得用人工点测替代自动测试，既有“确无法验证”逃生门语义不变。

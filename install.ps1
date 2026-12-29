@@ -636,12 +636,67 @@ if (-not $DryRun -and -not $Check -and $script:reloadWhat.Count -gt 0) {
     Write-Host "[INSTALL] 提示：本次更新了 $($script:reloadWhat -join '、')。Kilo 不热加载这些模块——运行中的 Kilo/VS Code 窗口仍执行旧逻辑，重载窗口后新版才生效（quality-gate ⑥ 检测亦会在交付节点告警）。"
 }
 
+# ---------- 心跳自动补跑定位锚点（独立顶层块，2026-12-29 交付门禁复审建议）----------
+# 写入仓库根目录到维护状态目录（不在 $TargetDir 内，不触发 -Check 多余文件检测）。仓库改名/移动后
+# 重跑下发即刷新；DryRun / Check 绝不写盘。刻意与下方「登录自启快捷方式自愈」块解耦：生产部署目录
+# 不含 scripts/kilo-maintenance.ps1，锚点是心跳自动补跑的唯一生效路径，不能被自愈块的前置条件牵连跳过。
+if (-not $DryRun -and -not $Check) {
+    try {
+        # 与 kilo-maintenance.ps1 / 心跳 maintPathsFor 同口径：仅接受本地绝对路径（盘符根）；
+        # 空白 / 相对路径 / UNC 一律回退 $HOME，否则锚点写到心跳读不到的位置 → 自动补跑永久失效。
+        $stateHome = $HOME
+        if ($env:KILO_MAINT_STATE_HOME) {
+            $stateHomeRaw = "$($env:KILO_MAINT_STATE_HOME)".Trim()
+            if ($stateHomeRaw -match '^[A-Za-z]:[\\/]' -and $stateHomeRaw -notmatch '^[A-Za-z]:[\\/]*$') { $stateHome = $stateHomeRaw }
+            else { Write-Warning "[INSTALL] WARN: KILO_MAINT_STATE_HOME 需为本地绝对路径且非盘根（如 C:\...），实际 '$stateHomeRaw' → 回退 `$HOME" }
+        }
+        # 锚点只有被心跳消费才有意义：心跳 isLocalAbsolutePath 在 win32 只接受盘符绝对路径（^[A-Za-z]:[\/]，
+        # POSIX 单斜杠根仅在 POSIX 宿主被接受），并拒绝 UNC / 设备前缀（\\?\ / \\.\）/ 相对路径。
+        # 写入一个心跳必然拒绝的锚点只会掩盖自动补跑失效 → 不写并如实告警。
+        # 宿主判定不得依赖 $env:OS（PowerShell Core 下该变量可能缺失/被清空 → 误判成 POSIX 宿主，
+        # 会把心跳必然拒绝的 /foo 形锚点写进去）：优先 $IsWindows（Core），其次 Desktop 版即 Windows，
+        # 兜底 .NET 目录分隔符。
+        $isWinHost = if ($null -ne $IsWindows) { [bool]$IsWindows } elseif ($PSVersionTable.PSEdition -eq 'Desktop') { $true } else { [System.IO.Path]::DirectorySeparatorChar -eq '\' }
+        $repoRootForAnchor = $ScriptDir.TrimEnd('\', '/')
+        $anchorOk = ($repoRootForAnchor -notmatch '^[/\\]{2}') -and
+                    (($repoRootForAnchor -match '^[A-Za-z]:[\\/]') -or ((-not $isWinHost) -and $repoRootForAnchor.StartsWith('/')))
+        if (-not $anchorOk) {
+            Write-Warning "[INSTALL] WARN: 仓库路径 '$repoRootForAnchor' 不是本地绝对路径（UNC / 设备前缀 / 相对路径 / 盘根仓库 / win32 下的 POSIX 根），心跳会拒绝该锚点 → 跳过写入；自动补跑可能失效，请在本地盘仓库重跑 install.ps1"
+        } else {
+            $maintStateDir = Join-Path $stateHome '.local\state\kilo\maintenance'
+            if (-not (Test-Path -LiteralPath $maintStateDir)) { $null = New-Item -ItemType Directory -Path $maintStateDir -Force -ErrorAction Stop }
+            $rootFile = Join-Path $maintStateDir 'repo-root.txt'
+            # 原子写 + 值相同不重写（与 kilo-maintenance.ps1 Save-RepoRootEvidence 同口径）：
+            # 直接 WriteAllText 中途失败会截断既有锚点；重复下发无谓改 mtime 放大并发读窗口。
+            $curRoot = $null
+            if (Test-Path -LiteralPath $rootFile) {
+                try { $curRoot = Get-Content -LiteralPath $rootFile -Raw -ErrorAction Stop } catch { $curRoot = $null }
+            }
+            if ($null -eq $curRoot -or $curRoot.Trim() -ne $repoRootForAnchor) {
+                $tmpRoot = "$rootFile.tmp-$PID"
+                try {
+                    [System.IO.File]::WriteAllText($tmpRoot, ($repoRootForAnchor + "`n"), [System.Text.UTF8Encoding]::new($false))
+                    Move-Item -LiteralPath $tmpRoot -Destination $rootFile -Force -ErrorAction Stop
+                } catch {
+                    Remove-Item -LiteralPath $tmpRoot -Force -ErrorAction SilentlyContinue
+                    throw
+                }
+            }
+        }
+    } catch { Write-Warning "[INSTALL] WARN: repo-root.txt 写入失败——生产部署目录不含 scripts/kilo-maintenance.ps1，心跳的「模块相对路径」回退在生产不成立，自动补跑可能失效；请修复写入后重跑 install.ps1：$($_.Exception.Message)" }
+}
+
 # ---------- 登录自启快捷方式自愈（2026-09-27 事故回归防护）----------
 # 事故：仓库目录改名（kilo_config → kilo-runtime）后，Startup 里的 kilo-maintenance.lnk 仍指向
 # 旧路径的 kilo-maintenance.ps1——快捷方式文件存在、目标脚本已不存在，于是每次登录都静默失败，
 # 自动维护停了 11 天而无人察觉。此处在下发后检测该失效态并以当前真实路径重建（仅当快捷方式已
 # 存在才修复，不替用户新增自启——安装自启仍是 -InstallStartup 的显式选择）。
 if (-not $DryRun -and -not $Check) {
+    $psExe = $null
+    try { $psExe = (Get-Process -Id $PID -ErrorAction Stop).Path } catch { }
+    if (-not $psExe) { $psExe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source }
+    if (-not $psExe) { $psExe = 'powershell.exe' }
+
     $startupDir = [Environment]::GetFolderPath('Startup')
     $startupLnk = Join-Path $startupDir 'kilo-maintenance.lnk'
     $maintScript = Join-Path (Join-Path $ScriptDir 'scripts') 'kilo-maintenance.ps1'
@@ -671,7 +726,7 @@ if (-not $DryRun -and -not $Check) {
             $ErrorActionPreference = 'Continue'
             $healRc = 1
             try {
-                $healOut = & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $maintScript -InstallStartup 2>&1
+                $healOut = & $psExe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $maintScript -InstallStartup 2>&1
                 $healRc = $LASTEXITCODE
             }
             finally { $ErrorActionPreference = $prevEap }
@@ -683,12 +738,12 @@ if (-not $DryRun -and -not $Check) {
     }
     else {
         # 快捷方式完全不存在（2026-10-08 体检缺口）：自愈分支只管「已存在但失效」，
-        # 从未安装过则静默——自动维护（临时文件清理 + DB 瘦身）就一直没人跑。
-        # 不自动安装（安装自启是用户显式选择，-InstallStartup 语义）；只指路。
+        # 从未安装过不自动创建 lnk（登录自启安装仍是显式选择）；Kilo 运行期间由维护心跳
+        # 自动补跑到期维护，不再把「lnk 缺失 = 维护永不执行」写进告警。
         if (Test-Path -LiteralPath $maintScript) {
             Write-Host ''
-            Write-Warning "[INSTALL] 登录自启未安装——维护任务（临时文件清理 + kilo.db 瘦身）不会自动执行。"
-            Write-Host "[INSTALL] 一次性安装：powershell -NoProfile -ExecutionPolicy Bypass -File `"$maintScript`" -InstallStartup"
+            Write-Warning "[INSTALL] 登录自启未安装——Kilo 运行期间由维护心跳自动补跑到期维护；如需未运行时也于登录触发可安装自启。"
+            Write-Host "[INSTALL] 可选安装登录自启：& `"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$maintScript`" -InstallStartup"
         }
     }
 }

@@ -744,7 +744,7 @@ function rememberEdit(s, p) {
   if (typeof p !== "string" || !p) return;
   s.edited.add(p);
   s.editVersion = (s.editVersion ?? 0) + 1; // 层 3 闭环：编辑计数（所有文件），审查后有无修复靠它判定
-  if (isCodeFile(p)) s.codeEditV = (s.codeEditV ?? 0) + 1; // 层 2 验证新鲜度：只数代码文件，验证后改文档不作废
+  if (isVerifyTrackedFile(p)) s.codeEditV = (s.codeEditV ?? 0) + 1; // 层 2 验证新鲜度：只数代码文件（系统临时目录探针除外），验证后改文档不作废
   if (s.edited.size > MAX_EDITED) s.edited.delete(s.edited.values().next().value);
 }
 
@@ -776,9 +776,52 @@ const CODE_EXT = new Set([
   "ps1", "psm1", "sh", "bash", "zsh", "bat", "cmd",
 ]);
 
+// 系统临时目录（os.tmpdir()/TEMP/TMP/TMPDIR）下的临时探针不是仓库代码：计入 codeEditV 会作废
+// 刚跑过的验证并触发层 2/出口门禁催办（2026-12-29 实证：写 Temp 探针即 codeEditV=1、hasVerified=false）。
+// 永不豁免：仓库根（projectRoot）与部署配置目录（KILO_CONFIG_DIR / XDG_CONFIG_HOME/kilo / ~/.config/kilo）
+// ——部署目录位于临时目录内时也照计（层 3 必修项 2026-12-29）；projectRoot 不可得时一律不豁免（fail-closed）。
+const TMP_ROOTS = (() => {
+  const roots = [];
+  try { roots.push(tmpdir()); } catch { /* 取不到系统临时目录 → 仅用环境变量兜底 */ }
+  for (const v of [process.env.TEMP, process.env.TMP, process.env.TMPDIR]) if (v) roots.push(v);
+  // 过滤空串与盘符/文件系统根：TEMP=C: 这类值会让整盘被判为临时目录 → 层 2 记账被整体绕过（层 3 边界项）
+  return roots.map((r) => String(r ?? "").trim().replace(/[\\/]+$/, "")).filter((r) => r.length > 1 && !/^[A-Za-z]:$/.test(r));
+})();
+// 部署目录惰性求值（env 可在运行期变化；离线回归需临时改 KILO_CONFIG_DIR 做「部署目录在临时目录内」负测）
+function deployRoots() {
+  const dirs = [];
+  if (process.env.KILO_CONFIG_DIR) dirs.push(process.env.KILO_CONFIG_DIR);
+  if (process.env.XDG_CONFIG_HOME) dirs.push(path.join(process.env.XDG_CONFIG_HOME, "kilo"));
+  try { dirs.push(path.join(homedir(), ".config", "kilo")); } catch { /* 拿不到家目录 → 仅用环境变量 */ }
+  return dirs.map((d) => String(d ?? "").trim()).filter(Boolean);
+}
+function underDir(file, dir) {
+  // 大小写归一只在 Windows 生效：Linux/macOS 大小写敏感，统一小写会把仅大小写不同的目录判成同一目录（层 3 红队项）
+  const norm = (p) => {
+    const s = String(p ?? "").replace(/[\\/]+/g, "/").replace(/\/+$/, "");
+    return process.platform === "win32" ? s.toLowerCase() : s;
+  };
+  const f = norm(file);
+  const d = norm(dir);
+  return !!f && !!d && (f === d || f.startsWith(`${d}/`));
+}
+function isScratchFile(f) {
+  if (!projectRoot) return false; // 仓库根不可得 → 一律不豁免（fail-closed：宁可多催办，不可漏记账）
+  if (underDir(f, projectRoot)) return false; // 仓库内文件永不豁免
+  if (deployRoots().some((r) => underDir(f, r))) return false; // 部署目录永不豁免（含其位于临时目录内的情形）
+  return TMP_ROOTS.some((r) => underDir(f, r));
+}
+
 function isCodeFile(f) {
   const m = String(f ?? "").match(/\.(\w+)$/);
   return !!m && CODE_EXT.has(m[1].toLowerCase());
+}
+
+// 层 2 验证新鲜度专用：代码文件且不在系统临时目录（临时探针不该作废刚跑过的验证）。
+// **只用于 codeEditV 记账**——codeEditsOf/reviewSubject 仍走纯后缀 isCodeFile，
+// 审查素材与「仓库外路径不进 diff」的既有口径不得因本豁免而变（2026-12-29 回归实证：改 isCodeFile 会打红 20 条审查素材用例）。
+function isVerifyTrackedFile(f) {
+  return isCodeFile(f) && !isScratchFile(f);
 }
 
 // 显式跳过登记：`echo "verify-skipped: 原因"`（逃生门——跳过必须显式且可审计，不许静默）。
@@ -2437,6 +2480,18 @@ const STOPWORDS = new Set(
     "the a an of for and or to in on with by is are be done all some").split(/\s+/)
 );
 
+// QG/压缩插件注入的锚点标记（__KILO_QG_TODO_ANCHOR__ / __KILO_COMPACT_ANCHOR__ 等）不是用户语义：
+// 锚点自带 ASCII 字母会让下方「纯中文 todo 跳过审计」的 fail-open 失效，锚点 token 又永远不在证据池，
+// 于是每条带锚点的中文 todo 一标完成就误报「未发现执行痕迹」（2026-12-29 真实钩子实证）。
+// 核对前先剥离：ASCII 判定与关键词提取都用剥离后的文本（suspicious 仍回显原文，便于人工定位）。
+// 白名单只含本仓实际注入的两个锚点 ID（TODO_ANCHOR_ID / compaction-anchor 的 ANCHOR_ID）：
+// 通配会让 agent 自写 `__KILO_X__` 包裹 ASCII 关键词把 todo 伪装成「纯中文」以扩大 fail-open（层 3 红队项）。
+const QG_ANCHOR_IDS = ["__KILO_QG_TODO_ANCHOR__", "__KILO_COMPACT_ANCHOR__"];
+const QG_ANCHOR_RE = new RegExp(QG_ANCHOR_IDS.map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+function stripAnchors(text) {
+  return String(text ?? "").replace(QG_ANCHOR_RE, " ");
+}
+
 function keywordsOf(text) {
   return String(text ?? "")
     .toLowerCase()
@@ -2457,10 +2512,11 @@ function auditTodos(prev, next, pool) {
   for (const t of nowDone) {
     const content = String(t?.content ?? "");
     if (!content || prevDone.has(content)) continue; // 之前就完成的，不在本次核对范围
+    const bare = stripAnchors(content); // 锚点不算语义：ASCII 判定与抽词都用剥离后的文本
     // 纯中文 todo：连续 CJK 无法可靠拆词，整串几乎不可能命中证据池，
     // 逐条审计只会系统性误报——跳过（fail-open，与设计意图一致）
-    if (!/[A-Za-z0-9]/.test(content)) continue;
-    const kws = keywordsOf(content);
+    if (!/[A-Za-z0-9]/.test(bare)) continue;
+    const kws = keywordsOf(bare);
     if (kws.length === 0) continue;
     const hit = kws.some((k) => pool.includes(k));
     if (!hit) suspicious.push(content.slice(0, 120));
@@ -4688,6 +4744,7 @@ export const _export = {
   outputShowsFailure, backgroundVerifyUpdate, npxInvocation, // 2026-12-25 查漏：exit 未知失败标记 + background_process 记账 + Windows npx 回归面
   noListEligibleOf, // B3（2026-12-27）：层0 未建清单提醒仅代码编辑触发判定
   VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, SLEEP_CMD_RE,
+  auditTodos, isVerifyTrackedFile, // 2026-12-29：todo 锚点剥离 + 层 2 临时目录豁免回归面
 };
 
 export default QualityGate;

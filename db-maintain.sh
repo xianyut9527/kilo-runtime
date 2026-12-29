@@ -55,14 +55,44 @@ fi
 # KILO_DB 覆盖时视为「离线/副本」目标：不套用 VACUUM 写者门禁（便于演练与迁移）
 DB="${KILO_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/kilo/kilo.db}"
 IS_LIVE=1; [ -n "${KILO_DB:-}" ] && IS_LIVE=0
-# 维护状态目录（与 scripts/kilo-maintenance.ps1、plugin/maintenance-heartbeat.ts 三方共用；
-# 路径口径统一为 $HOME/.local/state/kilo/maintenance，任一侧改动必须同步另两侧）：
+# 维护状态目录（与 scripts/kilo-maintenance.ps1、plugin/maintenance-heartbeat.ts、install.ps1
+# 共用 KILO_MAINT_STATE_HOME 口径：仅接受本地绝对路径且非根目录，空白/相对/UNC/设备前缀一律
+# 回退 $HOME——任一侧改口径必须同步其余几侧，否则状态根分裂：心跳读不到 stats/flag/intent，
+# 自动补跑冷却标记与 ps1 state.json 错位。2026-12-29 第 7 轮查漏：此前仅 hb/ps1/install 支持）：
 #   db-stats.txt         —— run 模式结束时写（key=value），心跳插件据此做增长/收敛判定（零依赖读文本）
 #   db-stats-history.jsonl —— 每轮追加一行快照（有界保留），心跳据此找「≥24h 前」的基线：
 #                          一天多次维护时 stats.prev 只隔几小时，仅凭相邻 prev 的日增长判定
 #                          会因 days<1 永不触发（2026-12-10 查漏）
 #   vacuum-needed.flag   —— auto_vacuum≠2 且有写者（引导死锁）时写，登录自愈脚本成功后删
-MAINT_DIR="$HOME/.local/state/kilo/maintenance"
+MaintStateHome="$HOME"
+if [ -n "${KILO_MAINT_STATE_HOME:-}" ]; then
+    raw_state_home="$KILO_MAINT_STATE_HOME"
+    raw_state_home="${raw_state_home#"${raw_state_home%%[![:space:]]*}"}"
+    raw_state_home="${raw_state_home%"${raw_state_home##*[![:space:]]}"}"
+    state_home_ok=0
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW*|MSYS*|CYGWIN*)
+            # Windows 宿主：仅接受盘符绝对路径且非盘根（C:\ / C:/ / C:\\ 等价拒绝）
+            case "$raw_state_home" in
+                [A-Za-z]:[\\/]*)
+                    rest_state_home="${raw_state_home#??}"
+                    case "$rest_state_home" in
+                        *[!\\/]*) state_home_ok=1 ;;
+                    esac ;;
+            esac ;;
+        *)
+            # POSIX 宿主：仅接受单斜杠根绝对路径，拒绝 / 与 UNC 形 //server/share
+            case "$raw_state_home" in
+                /*) case "$raw_state_home" in /|//*) ;; *) state_home_ok=1 ;; esac ;;
+            esac ;;
+    esac
+    if [ "$state_home_ok" = "1" ]; then
+        MaintStateHome="$raw_state_home"
+    else
+        printf 'WARN: KILO_MAINT_STATE_HOME 需为本地绝对路径且非盘根（如 C:\\...），实际 '\''%s'\'' → 回退 $HOME\n' "$raw_state_home" >&2
+    fi
+fi
+MAINT_DIR="$MaintStateHome/.local/state/kilo/maintenance"
 STATS_FILE="$MAINT_DIR/db-stats.txt"
 STATS_HISTORY_FILE="$MAINT_DIR/db-stats-history.jsonl"
 STATS_HISTORY_MAX=200   # 历史行数硬上限（每轮一行；按每天 2-4 轮可覆盖 1-3 个月）

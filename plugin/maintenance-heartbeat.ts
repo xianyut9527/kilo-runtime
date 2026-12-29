@@ -15,6 +15,12 @@
 //      「排队重试」（有写者/互斥）——阻断时不再声称重启即可自愈。
 //   ⑨ error.log 证据链覆盖轮转副本/唯一名错误文件（轮转后心跳信号不消失）。
 //
+// v5 修复（2026-12-29，维护停摆实证）：
+//   win32 自启 lnk 与计划任务同时缺失时，旧文案虚假承诺「登录自启会补跑」，维护停摆
+//   10 天（kilo.db 420MB→1.58GB）无人补跑。现由心跳在到期（state 缺失或超 24h）时直接后台
+//   分离调用维护脚本 -AutoIfDue（自带 run.lock 单飞与 Test-Due 幂等），带 6h 冷却标记、
+//   opt-out 哨兵与 KILO_MAINT_AUTOHEAL_DISABLE=1 一键禁用；文案只陈述真实接管状态。
+//
 // v3 修复（第四轮查漏补缺，全部有离线回归钉死）：
 //   ① P0 死链：event 误用 ev.name/ev.sessionID，而 Kilo 实际分发 {type, properties} →
 //      session.created 恒不触发、缓存恒空，插件整体静默失效；改为 type/properties（旧形态兜底）。
@@ -51,6 +57,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { promptPinOf } from "../lib/session-model";
 
 const STALE_DAYS = 7;
@@ -82,12 +90,19 @@ export interface MaintPaths {
   intentFile: string;     // reclaim-intent.json（心跳写、db-maintain.sh 单次消费）
   vacuumBootLog: string;  // vacuum-boot.log（离线 VACUUM 结果/阻断证据）
   memoryDir: string;      // 原生项目记忆根（只读体量巡检，绝不删除）
+  repoRootFile: string;   // repo-root.txt（install.ps1 / kilo-maintenance.ps1 写入的仓库根路径）
+  autoHealStateFile: string; // heartbeat-autoheal.json（心跳自动补跑冷却/上次结果状态）
+  stateRoot?: string;      // 本次解析出的维护状态根（spawn 子进程时钉住 KILO_MAINT_STATE_HOME，防状态根分裂）
 }
 
 const DAY_MS = 86400000;
 // db-maintain.sh 写整数；这里容忍小数形态（离线夹具/旧版脚本可能产生 "12.9GB 换算后的
 // 13851269529.6" 这类值），否则 prev 基线会被误判为 NaN 而静默跳过收敛判定。
 const num = (v: string | undefined): number => (v !== undefined && /^\d+(?:\.\d+)?$/.test(v) ? Number(v) : Number.NaN);
+// 未来时间戳（时钟回拨 / 异机拷贝的 state/stats）：超出 5min 容忍即不可信——既不能当健康
+// 活性证据（负龄会让 stale 永不触发），也不能当 growth/回收依据。调用方须给出告警或拒绝。
+const isFutureTs = (t: number, nowMs: number): boolean =>
+  Number.isFinite(t) && t > nowMs + AUTO_HEAL_FUTURE_TOLERANCE_MS;
 
 // db-stats.txt 解析（key=value → map；供速率/收敛判定与意图下发复用）
 function readStatsFile(statsFile: string): Record<string, string> | null {
@@ -167,7 +182,7 @@ function computeReclaimIntent(
 ): { rounds: number } | null {
   if (!stats) return null;
   const at = Date.parse(stats.updatedAt ?? "");
-  if (Number.isNaN(at) || nowMs - at > STATS_FRESH_MS) return null;
+  if (Number.isNaN(at) || isFutureTs(at, nowMs) || nowMs - at > STATS_FRESH_MS) return null;
   const perDay = growthPerDay(stats, pickGrowthBaseline(stats, history));
   if (perDay !== null && perDay > GROW_WARN_BYTES_PER_DAY) return { rounds: RECLAIM_BOOST_ROUNDS };
   return null;
@@ -260,9 +275,318 @@ function directoryBytes(root: string): number {
   return total;
 }
 
+// ── 心跳自动补跑（win32，2026-12-29）────────────────────────────────────
+// 实证背景：登录自启 lnk 与计划任务可能同时不存在（重装/权限拒绝/仓库改名后），旧文案却
+// 承诺「下次登录会补跑」→ 维护停摆 10 天、kilo.db 从 420MB 涨到 1.58GB 仍不触发。
+// 修复：心跳发现到期（state 缺失或 lastCleanup/lastDb 超 AUTO_HEAL_DUE_MS）时，直接后台分离
+// 启动 `pwsh|powershell -File <repo>/scripts/kilo-maintenance.ps1 -AutoIfDue`——复用维护脚本
+// 自带 run.lock 单飞锁、Test-Due 到期幂等与 Ensure-VacuumBootstrap，零新增调度器。
+// 安全边界：尊重 vacuum-bootstrap.disabled（用户显式 opt-out）与 KILO_MAINT_AUTOHEAL_DISABLE=1；
+// 冷却标记原子写入后才 spawn（防多会话并发拉起）；子进程挂 error 监听 + unref，不阻塞钩子。
+
+const AUTO_HEAL_DUE_MS = DAY_MS; // 对齐 ps1 $CleanupEveryDays / $DbEveryDays = 1
+const AUTO_HEAL_COOLDOWN_MS = 6 * 3600 * 1000; // 状态未刷新前的重试间隔（防失败风暴）
+const AUTO_HEAL_DISABLE_ENV = "KILO_MAINT_AUTOHEAL_DISABLE";
+// 状态根覆盖：kilo-maintenance.ps1 / install.ps1 用 $env:KILO_MAINT_STATE_HOME 定位
+// <StateHome>\.local\state\kilo\maintenance（沙箱/多 profile），心跳必须同口径，否则读不到
+// 对方写的 state.json / repo-root.txt → 恒报「尚未跑过」并按冷却周期空转补跑。
+const MAINT_STATE_HOME_ENV = "KILO_MAINT_STATE_HOME";
+// spawn 完全失败时的重试窗口：把冷却从 6h 缩短到 15min（lastAttemptAt 前移实现），避免
+// 「解释器暂时不可用 / PATH 异常」这类瞬时故障白等 6 小时才自愈。
+const AUTO_HEAL_FAIL_RETRY_MS = 15 * 60 * 1000;
+// 未来时间戳容差：state 的 lastCleanup/lastDb 落在未来（时钟回拨 / 异机拷贝的 state）时
+// nowMs - min 为负 → 永不判 stale → 静默停摆复现原故障类。超出容差即视为到期（跑一轮即被
+// 本地时钟覆盖），与 ps1 Test-Due 的「负龄视为到期」同口径。
+const AUTO_HEAL_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+
+// 本地绝对路径校验（锚点与状态根共用）：拒绝 UNC（\\server\share、//server/share）与设备前缀
+// （\\?\、\\.\）；win32 额外要求盘符根。理由：repo-root.txt / KILO_MAINT_STATE_HOME 都是用户
+// 可写输入，而心跳会据此在隐藏窗口以 -ExecutionPolicy Bypass 自动执行脚本——指向网络可写位置
+// 等于把「同用户本地可写」信任模型扩成远程代码执行。
+function isLocalAbsolutePath(p: string): boolean {
+  if (typeof p !== "string" || !p) return false;
+  if (!path.isAbsolute(p)) return false;
+  if (/^[/\\]{2}/.test(p)) return false;
+  if (path.sep === "\\") return /^[A-Za-z]:[\\/]/.test(p);
+  return true;
+}
+
+// 状态根归一化（纯函数，stateHomeOf 与测试共用）：trim → 本地绝对路径（拒绝相对 / UNC / 设备前缀）
+// → 拒绝纯盘根（C:\ / C:\\ / C:/ 等价盘根，会把 .local 直接写到盘根）；任一不满足即 undefined（回退真实 homedir）。
+function normalizeStateHome(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const v = raw.trim();
+  if (!isLocalAbsolutePath(v)) return undefined;
+  if (v === "/" || /^[A-Za-z]:[\\/]*$/.test(v)) return undefined;
+  return v;
+}
+
+// 最终本地性复核（异源复核必修）：词法校验挡不住 junction / 目录符号链接 / 映射网络盘
+// （Z:\ 实际指向 \\server\share），必须解析到真实路径再复检；解析失败（不存在/无权限）按不可信处理。
+// 返回去掉 \\?\ 设备前缀的归一真实路径（PowerShell -File 对前缀形态兼容性未证；同时缩小
+// 「校验—执行」竞态：spawn 用的是已核验的那个路径）。
+function canonicalLocalScript(candidate: string, realpathFn: (p: string) => string): string | null {
+  let real: string;
+  try { real = realpathFn(candidate); } catch { return null; }
+  if (typeof real !== "string" || !real) return null;
+  if (/^\\\\\?\\UNC\\/i.test(real) || /^\/\/\?\/UNC\//i.test(real)) return null; // 设备前缀 UNC
+  if (/^\\\\\.\\/.test(real) || /^\/\/\.\//.test(real)) return null;             // 设备命名空间
+  const stripped = /^\\\\\?\\/.test(real) || /^\/\/\?\//.test(real) ? real.slice(4) : real;
+  if (/^[/\\]{2}/.test(stripped)) return null;                                          // UNC（\\server\share）
+  if (!path.isAbsolute(stripped)) return null;
+  if (path.sep === "\\") {
+    if (!/^[A-Za-z]:[\\/]/.test(stripped)) return null;
+    if (/^[A-Za-z]:[\\/]*$/.test(stripped)) return null;
+  }
+  return stripped;
+}
+
+const defaultRealpath = (p: string): string => fs.realpathSync.native(p);
+
+interface SpawnedChildLike {
+  on(event: "error", listener: (err: unknown) => void): unknown;
+  on(event: "exit", listener: (code: number | null) => void): unknown;
+  unref?: () => void;
+  pid?: number;
+}
+type SpawnLike = (
+  command: string,
+  args: string[],
+  options: { detached: boolean; stdio: "ignore"; windowsHide: boolean; env?: Record<string, string | undefined> },
+) => SpawnedChildLike;
+
+export interface AutoHealDeps {
+  isWin32?: boolean;
+  homedir?: string;
+  spawnImpl?: SpawnLike;
+  env?: Record<string, string | undefined>;
+  moduleDir?: string;
+  realpathFn?: (p: string) => string;
+  nowFn?: () => number;
+}
+
+interface MaintOpts {
+  stateDirMaxBytes?: number;
+  memoryDirWarnBytes?: number;
+  env?: Record<string, string | undefined>;
+  moduleDir?: string;
+  existsSync?: (p: string) => boolean;
+  realpathFn?: (p: string) => string;
+}
+
+interface AutoHealDecision {
+  shouldRun: boolean;
+  dueTo: "state-missing" | "stale" | null;
+  scriptPath: string | null;
+  suppressedBy: "platform" | "opt-out" | "env" | "cooldown" | null;
+}
+
+export interface AutoHealResult {
+  triggered: boolean;
+  reason?: string;
+  scriptPath?: string | null;
+  pid?: number | null;
+}
+
+function defaultModuleDir(): string {
+  try { return path.dirname(fileURLToPath(import.meta.url)); } catch { return ""; }
+}
+
+function safeExists(existsFn: (p: string) => boolean, target: string): boolean {
+  try { return !!existsFn(target); } catch { return false; }
+}
+
+function envAutoHealDisabled(env: Record<string, string | undefined>): boolean {
+  return env[AUTO_HEAL_DISABLE_ENV] === "1";
+}
+
+// 仓库路径定位：优先 repo-root.txt（install.ps1 / 维护脚本每次运行回写，仓库改名/重下发即刷新），
+// 回退插件自身目录的兄弟 scripts/（仓库内直接加载插件时零配置可用）。
+// 校验规则：必须本地绝对路径（拒绝相对路径 / UNC / \\?\ 设备前缀）、拼接固定
+// scripts/kilo-maintenance.ps1、目标真实存在——repo-root.txt 不携带任何命令或参数（仅目录字符串，
+// 且拒绝含换行内容）。
+function resolveMaintenanceScript(
+  repoRootFile: string, moduleDir: string,
+  existsFn: (p: string) => boolean = fs.existsSync,
+  realpathFn: (p: string) => string = defaultRealpath,
+): string | null {
+  const candidates: string[] = [];
+  try {
+    const raw = fs.readFileSync(repoRootFile, "utf8").trim();
+    if (raw && isLocalAbsolutePath(raw) && !/[\r\n]/.test(raw)) {
+      candidates.push(path.resolve(raw, "scripts", "kilo-maintenance.ps1"));
+    }
+  } catch { /* repo-root.txt 不存在/不可读则走下一候选 */ }
+  if (moduleDir && isLocalAbsolutePath(moduleDir)) {
+    candidates.push(path.resolve(moduleDir, "..", "scripts", "kilo-maintenance.ps1"));
+  }
+  const shapeOk = (f: string): boolean =>
+    path.basename(f).toLowerCase() === "kilo-maintenance.ps1"
+    && path.basename(path.dirname(f)).toLowerCase() === "scripts";
+  for (const c of candidates) {
+    if (!shapeOk(c)) continue;
+    if (!safeExists(existsFn, c)) continue;
+    const real = canonicalLocalScript(c, realpathFn);
+    if (real && shapeOk(real)) return real;
+  }
+  return null;
+}
+
+function readAutoHealLastError(file: string): string | null {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8"));
+    return typeof j?.lastError === "string" && j.lastError ? j.lastError : null;
+  } catch { return null; }
+}
+
+function computeAutoHealDecision(
+  p: MaintPaths, nowMs: number, isWin32: boolean, opts?: MaintOpts,
+): AutoHealDecision {
+  const env = opts?.env ?? process.env;
+  const existsFn = opts?.existsSync ?? fs.existsSync;
+  const base = { dueTo: null as "state-missing" | "stale" | null, scriptPath: null as string | null };
+  if (!isWin32) return { shouldRun: false, ...base, suppressedBy: "platform" };
+  if (safeExists(existsFn, p.disabledSentinel)) return { shouldRun: false, ...base, suppressedBy: "opt-out" };
+  if (envAutoHealDisabled(env)) return { shouldRun: false, ...base, suppressedBy: "env" };
+
+  try {
+    const prev = JSON.parse(fs.readFileSync(p.autoHealStateFile, "utf8"));
+    const last = Number(prev?.lastAttemptAt);
+    const next = Number(prev?.nextRetryAt);
+    // 未来时间戳（时钟回拨）不当冷却证据，防永久锁死
+    if (Number.isFinite(last) && last <= nowMs + AUTO_HEAL_FUTURE_TOLERANCE_MS && nowMs - last < AUTO_HEAL_COOLDOWN_MS) {
+      // 失败标记可带 nextRetryAt（15min 重试窗口）：窗口内仍冷却，窗口过后即使未满 6h 也允许重试；
+      // lastAttemptAt 始终保留真实尝试时间（不再倒填），便于排障。
+      const nextOk = Number.isFinite(next) && next > last && next - last <= AUTO_HEAL_COOLDOWN_MS;
+      if (!nextOk || nowMs < next) return { shouldRun: false, ...base, suppressedBy: "cooldown" };
+    }
+  } catch { /* 无冷却标记/损坏按未尝试处理 */ }
+
+  let dueTo: "state-missing" | "stale" | null = null;
+  let stateRaw: string | null = null;
+  try { stateRaw = fs.readFileSync(p.stateFile, "utf8"); } catch { stateRaw = null; }
+  if (stateRaw === null) dueTo = "state-missing";
+  else {
+    const c = Date.parse((/"lastCleanup"\s*:\s*"([^"]+)"/.exec(stateRaw) || [""])[1]);
+    const d = Date.parse((/"lastDb"\s*:\s*"([^"]+)"/.exec(stateRaw) || [""])[1]);
+    const future = Math.max(c, d) > nowMs + AUTO_HEAL_FUTURE_TOLERANCE_MS;
+    if (!Number.isFinite(c) || !Number.isFinite(d) || future || nowMs - Math.min(c, d) >= AUTO_HEAL_DUE_MS) dueTo = "stale";
+  }
+  if (dueTo === null) return { shouldRun: false, dueTo: null, scriptPath: null, suppressedBy: null };
+  const scriptPath = resolveMaintenanceScript(p.repoRootFile, opts?.moduleDir ?? defaultModuleDir(), existsFn, opts?.realpathFn ?? defaultRealpath);
+  return { shouldRun: scriptPath !== null, dueTo, scriptPath, suppressedBy: null };
+}
+
+function atomicWriteJson(file: string, value: unknown): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value) + "\n", "utf8");
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* 忽略清理失败 */ }
+    throw e;
+  }
+}
+
+// 触发补跑：写冷却标记 → 分离 spawn（pwsh.exe 优先，启动失败回退 powershell.exe）→ unref。
+// 全程不等待子进程退出（detached + stdio:"ignore" + unref），钩子零阻塞；spawn 失败留 lastError 供文案如实展示。
+function runMaintenanceAutoHeal(p: MaintPaths, nowMs: number, deps?: AutoHealDeps): AutoHealResult {
+  try {
+    const opts: MaintOpts = { env: deps?.env, moduleDir: deps?.moduleDir, realpathFn: deps?.realpathFn };
+    const decision = computeAutoHealDecision(p, nowMs, deps?.isWin32 ?? (os.platform() === "win32"), opts);
+    if (!decision.shouldRun || !decision.scriptPath) {
+      return { triggered: false, reason: decision.suppressedBy ?? (decision.dueTo ? "script-not-found" : "not-due") };
+    }
+    const scriptPath = decision.scriptPath;
+    // pid 一律写 null / 子进程 pid：宿主 process.pid 写进标记会让失败记录冒充「补跑进程仍在跑」。
+    const baseRec = { lastAttemptAt: nowMs, pid: null as number | null, reason: decision.dueTo };
+    const clock = deps?.nowFn ?? (() => Date.now());
+    try { atomicWriteJson(p.autoHealStateFile, baseRec); }
+    catch { return { triggered: false, reason: "marker-write-failed" }; }
+
+    const spawnImpl: SpawnLike = deps?.spawnImpl ?? (spawn as unknown as SpawnLike);
+    const args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath, "-AutoIfDue"];
+    // 子进程必须与本次决策使用同一状态根：显式传 env（注入 env 优先于宿主 env）并钉住
+    // KILO_MAINT_STATE_HOME。否则「插件按注入/归一化状态根决策、子进程按继承 env 落真实 $HOME」
+    // 会让冷却标记与 ps1 状态错位（空转补跑），沙箱化测试也可能把锚点/状态写进真实用户目录。
+    const baseEnv = (deps?.env ?? process.env) as Record<string, string | undefined>;
+    const childEnv: Record<string, string | undefined> = { ...baseEnv };
+    const pinned = p.stateRoot && isLocalAbsolutePath(p.stateRoot)
+      ? p.stateRoot
+      : normalizeStateHome(baseEnv[MAINT_STATE_HOME_ENV]);
+    if (pinned) childEnv[MAINT_STATE_HOME_ENV] = pinned;
+    const spawnOpts: { detached: boolean; stdio: "ignore"; windowsHide: boolean; env?: Record<string, string | undefined> } =
+      { detached: true, stdio: "ignore", windowsHide: true, env: childEnv };
+    const recordError = (err: unknown) => {
+      try {
+        const msg = String((err as Error)?.message ?? err).slice(0, 200);
+        // 失败标记：pid 显式 null（不写宿主 pid 冒充子进程）；lastAttemptAt 保留真实尝试时间，
+        // nextRetryAt 锚定「失败被观测到的时刻」+15min（长时间运行后才失败的场景不会把重试点倒填到过去）。
+        // 文案据 lastError 如实说明失败而非「已接管」。
+        atomicWriteJson(p.autoHealStateFile, {
+          ...baseRec,
+          lastError: msg,
+          nextRetryAt: clock() + AUTO_HEAL_FAIL_RETRY_MS,
+        });
+      } catch { /* 状态回写失败不影响主流程 */ }
+    };
+
+    let lastSpawnError: unknown = null;
+    const launch = (exe: string, allowFallback: boolean): SpawnedChildLike | null => {
+      lastSpawnError = null; // 每次尝试独立：避免异步 error 分支记录上一轮的陈旧错误
+      let child: SpawnedChildLike;
+      try { child = spawnImpl(exe, args, spawnOpts); }
+      catch (err) {
+        lastSpawnError = err;
+        if (allowFallback) return launch("powershell.exe", false);
+        return null;
+      }
+      // settled 按单次 launch 隔离：error 与 exit 互斥只消费一次；首解释器回退后其迟到的 error/exit 不再覆盖回退子进程。
+      let settled = false;
+      try {
+        child.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          if (allowFallback) {
+            // 首个解释器只回退一次；回退同步失败也必须落 lastError（否则文案谎称已接管）。
+            if (!launch("powershell.exe", false)) recordError(lastSpawnError ?? err);
+            return;
+          }
+          recordError(err);
+        });
+      } catch { /* 监听失败不影响主流程 */ }
+      try {
+        // 脚本本身跑起来但维护失败（ps1 exit 1）不会触发 spawn 的 error 事件，只会发 exit；
+        // detached + unref + stdio:"ignore" 下挂 exit 监听不会 ref 子进程句柄、不阻塞宿主退出。
+        child.on("exit", (code) => {
+          if (settled) return;
+          settled = true;
+          if (code === 0) {
+            try { atomicWriteJson(p.autoHealStateFile, { ...baseRec, pid: null, lastOkAt: clock() }); } catch { /* 回写失败忽略 */ }
+            return;
+          }
+          recordError(new Error(`维护脚本退出码 ${code === null ? "null（信号终止）" : code}`));
+        });
+      } catch { /* 监听失败不影响主流程 */ }
+      try { if (typeof child.unref === "function") child.unref(); } catch { /* 忽略 unref 异常 */ }
+      // 成功拉起即刷新标记并清除旧的 lastError（含 pwsh 失败回退成功、上轮失败本轮成功的场景）
+      try { atomicWriteJson(p.autoHealStateFile, { ...baseRec, pid: typeof child.pid === "number" ? child.pid : null }); } catch { /* 已写基础冷却标记 */ }
+      return child;
+    };
+
+    const child = launch("pwsh.exe", true);
+    if (!child) { recordError(lastSpawnError); return { triggered: false, reason: "spawn-failed", scriptPath }; }
+    return { triggered: true, scriptPath, pid: typeof child.pid === "number" ? child.pid : null };
+  } catch {
+    return { triggered: false, reason: "error" };
+  }
+}
+
 function computeMaintReasons(
   p: MaintPaths, nowMs: number, isWin32: boolean,
-  opts?: { stateDirMaxBytes?: number; memoryDirWarnBytes?: number },
+  opts?: MaintOpts,
 ): string[] {
   const reasons: string[] = [];
   try {
@@ -277,19 +601,73 @@ function computeMaintReasons(
     // error.log 的「已被后续成功维护覆盖」判定需要 state 时间戳，先在外层声明。
     let lastCleanupMs = NaN;
     let lastDbMs = NaN;
+    const disabled = (() => { try { fs.accessSync(p.disabledSentinel); return true; } catch { return false; } })();
     if (isWin32) {
+      const env = opts?.env ?? process.env;
+      const autoHealOn = !envAutoHealDisabled(env) && !disabled;
+      const existsFn = opts?.existsSync ?? fs.existsSync;
+      // 仅在确有 state 告警时才解析脚本路径，健康路径零额外 IO
+      let scriptFound = false;
+      const autoHealDesc = (): string => {
+        if (!autoHealOn) return envAutoHealDisabled(env)
+          ? `心跳自动补跑已被 ${AUTO_HEAL_DISABLE_ENV} 禁用，不会自动补跑`
+          : "opt-out 哨兵生效，心跳自动补跑已禁用";
+        scriptFound = resolveMaintenanceScript(p.repoRootFile, opts?.moduleDir ?? defaultModuleDir(), existsFn, opts?.realpathFn ?? defaultRealpath) !== null;
+        if (!scriptFound) return "未定位到维护脚本、自动补跑未能触发（重跑仓库 install.ps1 可刷新路径）";
+        const lastErr = readAutoHealLastError(p.autoHealStateFile);
+        return lastErr
+          ? `上次自动补跑失败（${lastErr}），15min 后重试`
+          : "心跳已接管后台自动补跑，不再依赖下次登录";
+      };
       let stateRaw: string | null = null;
       try { stateRaw = fs.readFileSync(p.stateFile, "utf8"); } catch { stateRaw = null; }
+      // 与 computeAutoHealDecision 同口径的「到期」判定（含未来时间戳/缺时间戳），用于补跑失败可见性：
+      // 旧版只在 >7 天 stale 或 state 缺失/缺时间戳时带出 autoHealDesc，导致 24h–7d 窗口内自动补跑
+      // 连续失败（lastError）或未定位到脚本完全静默——恰恰是自动补跑最该起作用的窗口。
+      let stateDue = false;
+      let stateWarned = false;
       if (stateRaw === null) {
-        reasons.push("state.json 不存在——维护尚未跑过；登录自启/每日任务会自动补跑（连续 2 天仍缺失再查看 -Status）");
+        stateDue = true;
+        stateWarned = true;
+        reasons.push(`state.json 不存在——维护尚未跑过；自动补跑状态=${autoHealDesc()}（持续超 24 小时未恢复请查看 -Status）`);
       } else {
         const lastCleanup = Date.parse((/"lastCleanup"\s*:\s*"([^"]+)"/.exec(stateRaw) || [""])[1]);
         const lastDb = Date.parse((/"lastDb"\s*:\s*"([^"]+)"/.exec(stateRaw) || [""])[1]);
         lastCleanupMs = lastCleanup;
         lastDbMs = lastDb;
+        const finiteBoth = !Number.isNaN(lastCleanup) && !Number.isNaN(lastDb);
+        const futureAny = isFutureTs(lastCleanup, nowMs) || isFutureTs(lastDb, nowMs);
+        stateDue = !finiteBoth || futureAny || nowMs - Math.min(lastCleanup, lastDb) >= AUTO_HEAL_DUE_MS;
+        let futureReported = false;
         for (const [k, t] of [["清理", lastCleanup], ["DB 瘦身", lastDb]] as const) {
-          if (Number.isNaN(t)) { reasons.push(`state.json 缺 ${k} 时间戳（维护注册后未完整跑过）`); break; }
-          if (nowMs - t > STALE_DAYS * 86400 * 1000) reasons.push(`${k}已 ${Math.floor((nowMs - t) / 86400000)} 天没跑（下次登录自启会自动补跑；连续 2 天仍停摆再查看 -Status）`);
+          if (Number.isNaN(t)) {
+            stateWarned = true;
+            reasons.push(`state.json 缺 ${k} 时间戳（维护注册后未完整跑过；${autoHealDesc()}）`);
+            break;
+          }
+          if (isFutureTs(t, nowMs)) {
+            stateWarned = true;
+            if (!futureReported) {
+              futureReported = true;
+              reasons.push(`state.json 时间戳晚于当前时钟（时钟异常或异机拷贝），维护活性无法确认（${autoHealDesc()}；持续超 24 小时未恢复请查看 -Status）`);
+            }
+            continue;
+          }
+          if (nowMs - t > STALE_DAYS * 86400 * 1000) {
+            stateWarned = true;
+            reasons.push(`${k}已 ${Math.floor((nowMs - t) / 86400000)} 天没跑（${autoHealDesc()}；持续超 24 小时未恢复请查看 -Status）`);
+          }
+        }
+      }
+      if (stateDue && !stateWarned && autoHealOn) {
+        scriptFound = resolveMaintenanceScript(p.repoRootFile, opts?.moduleDir ?? defaultModuleDir(), existsFn, opts?.realpathFn ?? defaultRealpath) !== null;
+        if (!scriptFound) {
+          reasons.push("维护已超 24 小时未完成（到期未补跑），且未定位到维护脚本、自动补跑未能触发（重跑仓库 install.ps1 可刷新路径）");
+        } else {
+          const lastErr = readAutoHealLastError(p.autoHealStateFile);
+          if (lastErr) {
+            reasons.push(`维护已超 24 小时未完成（到期未补跑），且上次自动补跑失败（${lastErr}），15min 后重试；持续失败请查看 -Status`);
+          }
         }
       }
     } else {
@@ -316,7 +694,7 @@ function computeMaintReasons(
       const resolvedMs = (known(lastCleanupMs) && known(lastDbMs))
         ? Math.min(lastCleanupMs, lastDbMs) : NaN;
       if (!(resolvedMs > errEvidenceMs)) {
-        reasons.push(`error.log ${STALE_ERROR_HOURS}h 内有报错（含轮转副本；看 $HOME/.local/state/kilo/maintenance/error.log 尾部）`);
+        reasons.push(`error.log ${STALE_ERROR_HOURS}h 内有报错（含轮转副本；看 ${p.errorLog} 尾部）`);
       }
     }
 
@@ -324,7 +702,6 @@ function computeMaintReasons(
     let flagContent: string | null = null;
     try { flagContent = fs.readFileSync(p.flagFile, "utf8"); } catch { flagContent = null; }
     const lnkExists = (() => { try { fs.accessSync(p.bootstrapLnk); return true; } catch { return false; } })();
-    const disabled = (() => { try { fs.accessSync(p.disabledSentinel); return true; } catch { return false; } })();
     if (flagContent !== null) {
       if (!isWin32) {
         reasons.push("auto_vacuum≠2 引导死锁（vacuum-needed.flag）：POSIX 无登录自愈，需手动关闭 Kilo 后跑 db-maintain.sh 离线 VACUUM");
@@ -338,7 +715,11 @@ function computeMaintReasons(
         const sinceMs = sinceRaw ? Date.parse(sinceRaw.trim()) : Number.NaN;
         const stale = !Number.isNaN(sinceMs) && nowMs - sinceMs > BOOTSTRAP_STALE_DAYS * 86400 * 1000;
         if (!lnkExists) {
-          reasons.push("引导死锁但登录自愈快捷方式缺失——下次登录/每日维护会自动补装");
+          const canAutoHeal = isWin32 && !disabled && !envAutoHealDisabled(opts?.env ?? process.env)
+            && resolveMaintenanceScript(p.repoRootFile, opts?.moduleDir ?? defaultModuleDir(), opts?.existsSync ?? fs.existsSync) !== null;
+          reasons.push(canAutoHeal
+            ? "引导死锁但登录自愈快捷方式缺失——心跳自动补跑触发维护时会自动补装"
+            : "引导死锁但登录自愈快捷方式缺失且自动补跑不可用——无法保证自动补装");
         }
         if (outcome.kind === "blocked") {
           reasons.push(`引导死锁自愈被阻断：${outcome.detail}——需先修复该环境问题；修复后下次登录自动重试（不是重启能解决的）`);
@@ -356,7 +737,13 @@ function computeMaintReasons(
     // ── db-stats.txt 速率/收敛判定（取代裸尺寸告警；stats 已在活性证据处读过一次）──
     if (stats !== null) {
         const at = Date.parse(stats.updatedAt ?? "");
-        const fresh = !Number.isNaN(at) && nowMs - at <= STATS_FRESH_MS;
+        const futureStats = isFutureTs(at, nowMs);
+        // 未来时间戳不再被当 fresh（负龄 <= 7 天）：否则 POSIX 活性/失败状态/增长与回收判定全部
+        // 静默失效（win32 auto-heal 被禁用或 POSIX 无补跑时永久无告警）。显式告警并跳过可信判定。
+        if (futureStats) {
+          reasons.push("db-stats.txt 时间戳晚于当前时钟（时钟异常或异机拷贝）——db-maintain.sh 活性与速率判定无法确认，请检查系统时间与维护状态目录");
+        }
+        const fresh = !Number.isNaN(at) && !futureStats && nowMs - at <= STATS_FRESH_MS;
         if (fresh) {
           // 基线优先取持久历史中 ≥24h 前的最近快照（v4）：一天多次维护时相邻 prev 只隔
           // 数小时，旧 days>=1 门槛会让告警永不触发；无历史时 pickGrowthBaseline 回退旧口径。
@@ -421,8 +808,10 @@ function computeMaintReasons(
 }
 
 // 按机器环境解析真实路径（db-maintain.sh / kilo-maintenance.ps1 共用的同一口径）
-function maintPathsFor(homedir: string): MaintPaths {
-  const dir = path.join(homedir, ".local", "state", "kilo", "maintenance");
+// stateHome 仅覆盖**维护状态根**（与 ps1 的 $StateHome 同义）；memoryDir 始终按真实 homedir。
+function maintPathsFor(homedir: string, stateHome?: string): MaintPaths {
+  const base = typeof stateHome === "string" && stateHome.trim() ? stateHome : homedir;
+  const dir = path.join(base, ".local", "state", "kilo", "maintenance");
   // kilo-maintenance.ps1 用 [Environment]::GetFolderPath('Startup') 安装并回写真实路径。
   // roaming/重定向环境下不能再从 homedir 机械拼 AppData/Roaming，否则永远误报缺链。
   let bootstrapLnk = path.join(homedir, "AppData", "Roaming", "Microsoft", "Windows",
@@ -442,6 +831,9 @@ function maintPathsFor(homedir: string): MaintPaths {
     intentFile: path.join(dir, "reclaim-intent.json"),
     vacuumBootLog: path.join(dir, "vacuum-boot.log"),
     memoryDir: path.join(homedir, ".local", "share", "kilo", "memory"),
+    repoRootFile: path.join(dir, "repo-root.txt"),
+    autoHealStateFile: path.join(dir, "heartbeat-autoheal.json"),
+    stateRoot: base,
   };
 }
 
@@ -502,18 +894,25 @@ function consumeWarning(cache: WarnCache, sid: string, now: number): string | nu
   return e.text;
 }
 
-// 插件工厂（Kilo 加载器调用；单导出函数契约）
-export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log?: unknown } & Record<string, unknown>) => {
+type HeartbeatCtx = { session?: { id?: string }; log?: unknown } & Record<string, unknown>;
+
+// 内部可注入工厂（仅经 _export 暴露给离线测试）；默认导出的 maintenanceHeartbeat 传空依赖走生产路径。
+const createHeartbeatPlugin = async (ctx: HeartbeatCtx, deps?: AutoHealDeps) => {
   const cache: WarnCache = new Map();
   const TAG = "[maintenance-heartbeat]";
-  const isWin32 = os.platform() === "win32";
+  const platformWin32 = os.platform() === "win32";
+  const isWin32 = deps?.isWin32 ?? platformWin32;
+  const homeDir = () => deps?.homedir ?? os.homedir();
+  const stateHomeOf = (): string | undefined =>
+    normalizeStateHome((deps?.env ?? process.env)[MAINT_STATE_HOME_ENV]);
+  const paths = () => maintPathsFor(homeDir(), stateHomeOf());
   // idle 兜底通道（同 quality-gate 出口门禁的 client.session.promptAsync）；无 client 时该通道
   // 静默关闭（fail-open），todowrite 通道不受影响。
   const client = (ctx as { client?: { session?: { promptAsync?: unknown; get?: unknown } } })?.client;
 
   const currentWarning = (now: number): string | null => {
     try {
-      const reasons = computeMaintReasons(maintPathsFor(os.homedir()), now, isWin32);
+      const reasons = computeMaintReasons(paths(), now, isWin32, { env: deps?.env, moduleDir: deps?.moduleDir, realpathFn: deps?.realpathFn });
       if (reasons.length === 0) return null;
       return `${TAG} ⚠️ 维护链路需要关注：${reasons.join("；")}。详情：${isWin32 ? "scripts/kilo-maintenance.ps1 -Status" : "scripts/db-maintain.sh --status"}`;
     } catch (e) {
@@ -529,7 +928,7 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
   // v4：growth 判定改用持久历史基线（与 computeMaintReasons 同口径）。
   const maybeWriteReclaimIntent = (now: number) => {
     try {
-      const p = maintPathsFor(os.homedir());
+      const p = paths();
       const intent = computeReclaimIntent(
         readStatsFile(p.statsFile), now, readStatsHistory(p.statsHistoryFile));
       if (!intent) return;
@@ -552,8 +951,20 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
   // 所有重估路径统一入口（v4，查漏 #12）：告警文案声称「已下发 reclaim-intent」，
   // 旧版只在 session.created 真正写文件——tool/idle 路径先出现增长告警时是空头承诺。
   // 现在任何一次重估都先尝试下发意图；失败静默（never-throw）。
+  // 自动补跑下发：与 evaluateShared 同窗口节流（5 分钟）+ 落盘冷却标记（6 小时）双保险，
+  // 多窗口/多会话并发不会叠加拉起子进程（ps1 侧另有 run.lock 与 Test-Due 幂等）。
+  const maybeTriggerAutoHeal = (now: number) => {
+    try {
+      const r = runMaintenanceAutoHeal(paths(), now, deps);
+      if (r.triggered) {
+        try { console.error(`${TAG} 已触发后台自动补跑（kilo-maintenance.ps1 -AutoIfDue，pid=${r.pid ?? "?"}）`); } catch { /* 忽略 */ }
+      }
+    } catch { /* never-throw */ }
+  };
+
   const evaluate = (now: number): string | null => {
     maybeWriteReclaimIntent(now);
+    maybeTriggerAutoHeal(now);
     return currentWarning(now);
   };
   // 2026-12-24 进程级共享重估：磁盘状态是机器级的，旧版每会话各自扫盘（后台子代理/批量
@@ -675,14 +1086,21 @@ export const maintenanceHeartbeat = async (ctx: { session?: { id?: string }; log
   };
 };
 
+// 插件工厂（Kilo 加载器调用；单导出函数契约）
+export const maintenanceHeartbeat = async (ctx: HeartbeatCtx) => createHeartbeatPlugin(ctx);
+
 // ── 测试出口（命名空间对象无 server 属性，加载器会跳过；仅供 scripts/test-maintenance-heartbeat.mjs）──
 export const _export = {
   computeMaintReasons, maintPathsFor, readStatsFile, computeReclaimIntent,
   parseStatsHistory, readStatsHistory, pickGrowthBaseline, growthPerDay,
   readVacuumBootOutcome, newestErrorEvidenceMs,
   gcWarnCache, refreshWarning, consumeWarning,
+  resolveMaintenanceScript, canonicalLocalScript, normalizeStateHome, computeAutoHealDecision, runMaintenanceAutoHeal,
+  createHeartbeatPlugin,
   STALE_DAYS, STALE_ERROR_HOURS, BOOTSTRAP_STALE_DAYS,
   GROW_WARN_BYTES_PER_DAY, FREE_STALL_BYTES, VACUUM_MIN_PCT_DEFAULT, STATS_FRESH_MS,
   RECLAIM_BOOST_ROUNDS, STATE_DIR_MAX_BYTES, MEMORY_DIR_WARN_BYTES,
+  AUTO_HEAL_DUE_MS, AUTO_HEAL_COOLDOWN_MS, AUTO_HEAL_DISABLE_ENV, MAINT_STATE_HOME_ENV,
+  AUTO_HEAL_FAIL_RETRY_MS, AUTO_HEAL_FUTURE_TOLERANCE_MS, isLocalAbsolutePath,
   WARN_TTL_MS, WARN_RECHECK_MS, WARN_CACHE_KEEP_MS, WARN_CACHE_MAX,
 };

@@ -60,7 +60,15 @@ if (-not $SelfPath) { $SelfPath = $MyInvocation.MyCommand.Path }
 if (-not $SelfPath) { throw 'FAIL: 无法确定脚本自身路径（请用 -File 方式调用本脚本）' }
 
 $RepoDir  = Split-Path -Parent (Split-Path -Parent $SelfPath)   # <repo>/scripts -> <repo>
-$StateHome = if ($env:KILO_MAINT_STATE_HOME) { $env:KILO_MAINT_STATE_HOME } else { $HOME }
+# 状态根覆盖必须与心跳 maintPathsFor 同口径（2026-12-29 复核；本脚本仅面向 Windows 宿主）：仅接受本地绝对路径
+# （盘符根，^[A-Za-z]:[\\/]）。空白 / 相对路径 / UNC / 设备前缀一律回退 $HOME——否则两侧
+# 解析出不同状态根 → 心跳读不到 state.json / repo-root.txt，恒报「尚未跑过」并空转补跑。
+$StateHome = $HOME
+if ($env:KILO_MAINT_STATE_HOME) {
+    $stateHomeRaw = "$($env:KILO_MAINT_STATE_HOME)".Trim()
+    if ($stateHomeRaw -match '^[A-Za-z]:[\\/]' -and $stateHomeRaw -notmatch '^[A-Za-z]:[\\/]*$') { $StateHome = $stateHomeRaw }
+    else { Write-Warning "[MAINT] WARN: KILO_MAINT_STATE_HOME 需为本地绝对路径且非盘根（如 C:\...），实际 '$stateHomeRaw' → 回退 `$HOME" }
+}
 $StateRoot = Join-Path $StateHome '.local\state\kilo'
 $LogDir   = Join-Path $StateRoot 'maintenance'
 $StateFile = Join-Path $LogDir 'state.json'
@@ -122,6 +130,22 @@ trap {
     if (-not (Add-MaintErrorLog $msg)) { $msg += "`n[ERROR] (error.log 写入也失败：已重试并降级唯一名文件)" }
     Write-Host $msg
     exit 1
+}
+
+# 当前 PowerShell 宿主可执行文件：优先本进程真实路径（pwsh.exe / powershell.exe），避免在 PowerShell 7
+# 会话里生成硬编码 powershell.exe（Windows PowerShell 5.1）的快捷方式/计划任务导致解释器漂移。
+function Resolve-PsHostExe {
+    try {
+        $selfExe = (Get-Process -Id $PID -ErrorAction Stop).Path
+        if ($selfExe -and (Test-Path -LiteralPath $selfExe) -and (Split-Path -Leaf $selfExe) -match '^(pwsh|powershell)\.exe$') {
+            return $selfExe
+        }
+    } catch { }
+    foreach ($name in @('pwsh.exe', 'powershell.exe')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) { return $cmd.Source }
+    }
+    return 'powershell.exe'
 }
 
 function Resolve-Bash {
@@ -501,6 +525,39 @@ function Save-StartupPathEvidence {
     try { $StartupDir | Set-Content -LiteralPath (Join-Path $LogDir 'startup-path.txt') -Encoding utf8 -ErrorAction Stop } catch { }
 }
 
+# 仓库根锚点：心跳据此定位 <repo>/scripts/kilo-maintenance.ps1 自动补跑到期维护。
+# 各入口（含 -Status / -InstallStartup 等早退分支）都在首次读状态时原子回写；仓库改名/移动后
+# 任意一次维护或下发都会刷新该文件。只写目录字符串，不含命令参数。
+function Save-RepoRootEvidence {
+    try {
+        $null = New-Item -ItemType Directory -Force -Path $LogDir -ErrorAction Stop
+        $dst = Join-Path $LogDir 'repo-root.txt'
+        $want = $RepoDir.TrimEnd('\', '/')
+        # 值相同则不重写：-Status / -ListOrphans 等只读入口每次调用都回写会无谓改动 mtime，
+        # 并放大并发读写窗口（心跳读锚点与本次写入交错）。仓库路径变化时照常原子覆盖。
+        if (Test-Path -LiteralPath $dst) {
+            $cur = Get-Content -LiteralPath $dst -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $cur -and $cur.Trim() -eq $want) { return }
+        }
+        # 与心跳 isLocalAbsolutePath 同口径（同 install.ps1）：win32 宿主只接受本地盘符绝对路径，非 Windows
+        # 宿主才接受 POSIX 单斜杠根路径；UNC / 设备前缀 / 相对路径写了也会被心跳拒绝 → 不写并如实告警。
+        $isWinHost = if ($null -ne $IsWindows) { [bool]$IsWindows } elseif ($PSVersionTable.PSEdition -eq 'Desktop') { $true } else { [System.IO.Path]::DirectorySeparatorChar -eq '\' }
+        if (($want -match '^[/\\]{2}') -or -not (($want -match '^[A-Za-z]:[\\/]') -or ((-not $isWinHost) -and $want.StartsWith('/')))) {
+            Write-Warning "[MAINT] WARN: 仓库路径 '$want' 不是本地绝对路径（UNC / 设备前缀 / 相对路径 / win32 下的 POSIX 根），心跳会拒绝该锚点 → 跳过写入；自动补跑可能失效，心跳仅自动执行本地盘绝对路径下的维护脚本，需将仓库置于本地盘路径后刷新锚点"
+            return
+        }
+        $tmp = "$dst.tmp-$PID"
+        try {
+            [System.IO.File]::WriteAllText($tmp, ($want + "`n"), [System.Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop
+        } catch {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            throw
+        }
+    } catch { }
+}
+Save-RepoRootEvidence
+
 # 引导死锁自愈：flag 存在 → 装用户态登录快捷方式；flag 已解决 → 保留 lnk 作兜底。
 # 装配前校验目标脚本/sqlite3 真实存在（回读校验），避免「装了但静默失败」的假自愈。
 # 每次入口先清理遗留 SYSTEM 开机任务（安全废止，见 Remove-LegacyBootTask）。
@@ -578,7 +635,7 @@ function Ensure-VacuumBootstrap {
         return
     }
     try {
-        $ps = (Get-Command powershell.exe).Source
+        $ps = Resolve-PsHostExe
         $args = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -SqlitePath "{1}"' -f $VacuumBootScript, $sqlite
         $shell = New-Object -ComObject WScript.Shell
         $lnk = $shell.CreateShortcut($BootstrapLnk)
@@ -622,22 +679,37 @@ function Read-MaintState {
 function Write-MaintState {
     param($State)
     $null = New-Item -ItemType Directory -Force -Path $LogDir
-    [pscustomobject]@{
+    $json = [pscustomobject]@{
         lastCleanup = if ($State.lastCleanup) { $State.lastCleanup.ToString('o') } else { $null }
         lastDb      = if ($State.lastDb) { $State.lastDb.ToString('o') } else { $null }
         updatedAt   = (Get-Date).ToString('o')
-    } | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding UTF8
+    } | ConvertTo-Json
+    # 原子写 + 无 BOM（2026-12-29 第 7 轮查漏）：旧版 Set-Content -Encoding UTF8 在 PS 5.1 写 BOM
+    # 且非原子——心跳/只读入口并发读到半写文件会误判 state 损坏/缺失。tmp + Move-Item，失败清理 tmp。
+    $tmp = "$StateFile.tmp-$PID"
+    try {
+        [System.IO.File]::WriteAllText($tmp, ($json + "`n"), [System.Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmp -Destination $StateFile -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
 }
 
 function Test-Due {
     param($Last, [int]$EveryDays)
     if (-not $Last) { return $true }
-    return ((Get-Date) - $Last).TotalDays -ge $EveryDays
+    $age = (Get-Date) - $Last
+    # 未来时间戳（时钟回拨 / 异机拷贝的 state）超出 5 分钟容差即视为到期（与心跳
+    # AUTO_HEAL_FUTURE_TOLERANCE_MS 同口径）：否则负龄会让 -AutoIfDue 永不执行，心跳只能按冷却
+    # 周期空转、维护静默停摆（成功跑一轮后时间戳即被本地时钟覆盖）。
+    if ($age.TotalMinutes -lt -5) { return $true }
+    return $age.TotalDays -ge $EveryDays
 }
 
 # 登录自启：免管理员（写用户 Startup 目录）。带 -AutoIfDue，所以每次登录只补做真正过期的部分。
 function Install-StartupShortcut {
-    $ps = (Get-Command powershell.exe).Source
+    $ps = Resolve-PsHostExe
     $args = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -AutoIfDue' -f $SelfPath
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($StartupLnk)
@@ -713,6 +785,39 @@ if ($Status) {
         $(if ($st.lastCleanup) { $st.lastCleanup } else { '从未' }), $(if (Test-Due $st.lastCleanup $CleanupEveryDays) { '已到期' } else { '未到期' }), `
         $(if ($st.lastDb) { $st.lastDb } else { '从未' }), $(if (Test-Due $st.lastDb $DbEveryDays) { '已到期' } else { '未到期' }))
     Write-Host "[AUTO] DB 瘦身：VACUUM 按阈值自动（空闲占比 ≥25% 且无写者才执行，无需人工；详见 -DbStatus）"
+    # 心跳自动补跑标记与仓库锚点（2026-12-29 第 7 轮查漏）：心跳告警把 -Status 作为排障入口，
+    # 旧版 -Status 只列 LogDir 文件不解析这两者——自动补跑失败 lastError/重试时间、锚点失效都看不到。
+    $anchorFile = Join-Path $LogDir 'repo-root.txt'
+    $anchorNote = '缺失（心跳无法定位仓库脚本自动补跑）'
+    if (Test-Path -LiteralPath $anchorFile) {
+        $anchorRaw = Get-Content -LiteralPath $anchorFile -Raw -ErrorAction SilentlyContinue
+        $anchorVal = if ($null -ne $anchorRaw) { $anchorRaw.Trim() } else { '' }
+        $isWinHost = if ($null -ne $IsWindows) { [bool]$IsWindows } elseif ($PSVersionTable.PSEdition -eq 'Desktop') { $true } else { [System.IO.Path]::DirectorySeparatorChar -eq '\' }
+        $anchorLocal = $anchorVal -and -not ($anchorVal -match '^[/\\]{2}') -and (($anchorVal -match '^[A-Za-z]:[\\/]') -or ((-not $isWinHost) -and $anchorVal.StartsWith('/')))
+        if (-not $anchorVal) { $anchorNote = '空（无效）' }
+        elseif (-not $anchorLocal) { $anchorNote = "无效（不是本地绝对路径，心跳会拒绝）：$anchorVal" }
+        else {
+            $anchorScript = Join-Path $anchorVal 'scripts\kilo-maintenance.ps1'
+            if (Test-Path -LiteralPath $anchorScript) { $anchorNote = "有效：$anchorVal" }
+            else { $anchorNote = "失效（脚本不存在：$anchorScript）" }
+        }
+    }
+    Write-Host "[AUTO] 仓库锚点：$anchorNote"
+    $healFile = Join-Path $LogDir 'heartbeat-autoheal.json'
+    if (Test-Path -LiteralPath $healFile) {
+        try {
+            $ha = Get-Content -LiteralPath $healFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $fmtMs = {
+                param($v)
+                if ($null -eq $v -or "$v" -eq '') { return '-' }
+                try { return [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$v).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss') } catch { return "$v" }
+            }
+            $haState = if ($ha.lastError) { "上次失败：$($ha.lastError)" } else { '无失败记录' }
+            Write-Host ("[AUTO] 自动补跑标记：上次尝试={0}  上次成功={1}  下次重试={2}  {3}" -f (& $fmtMs $ha.lastAttemptAt), (& $fmtMs $ha.lastOkAt), (& $fmtMs $ha.nextRetryAt), $haState)
+        } catch { Write-Host "[AUTO] 自动补跑标记：解析失败（$($_.Exception.Message)）" }
+    } else {
+        Write-Host '[AUTO] 自动补跑标记：无记录（尚未触发）'
+    }
     # 引导死锁自愈状态（2026-11-04 全自动闭环）
     if (Test-Path -LiteralPath $FlagFile) {
         # null-safe（2026-12-10）：flag 可能由旧版/手工创建而缺 unresolvedSince。原链式
@@ -812,10 +917,11 @@ if ($Register) {
     # 而不是每天 04:00 任务静默失败（error.log 才能发现）
     $node = Resolve-Node
     $self = $SelfPath
-    $actionClean = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    $psExe = Resolve-PsHostExe
+    $actionClean = New-ScheduledTaskAction -Execute $psExe `
         -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -CleanupOnly' -f $self) `
         -WorkingDirectory $RepoDir
-    $actionFull = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    $actionFull = New-ScheduledTaskAction -Execute $psExe `
         -Argument ('-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -RunOnce' -f $self) `
         -WorkingDirectory $RepoDir
 
@@ -889,7 +995,8 @@ if ($VacuumNow) {
     # PowerShell 参数绑定阶段失败，心跳反而拿不到机器可读证据。
     if ($sqlite) { $vacuumArgs += @('-SqlitePath', $sqlite) }
     $vacuumArgs += @('-Trigger', 'manual')
-    & powershell.exe @vacuumArgs
+    $psExe = Resolve-PsHostExe
+    & $psExe @vacuumArgs
     exit $LASTEXITCODE
 }
 
@@ -902,6 +1009,7 @@ if ($CleanupOnly) {
     $rc = Invoke-Cleanup
     $st = Read-MaintState
     if ($rc -eq 0) { $st.lastCleanup = Get-Date; Write-MaintState $st }
+    else { Add-MaintErrorLog "[ERROR] $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') CleanupOnly 维护失败（rc=$rc），日志目录 $LogDir" | Out-Null }
     Invoke-StateDirHygiene
     Invoke-OrphanReap | Out-Null
     Ensure-VacuumBootstrap
@@ -918,7 +1026,11 @@ if ($RunOnce) {
     Invoke-StateDirHygiene
     Invoke-OrphanReap | Out-Null
     Ensure-VacuumBootstrap
-    if ($rc1 -ne 0 -or $rc2 -ne 0) { exit 1 } else { exit 0 }
+    if ($rc1 -ne 0 -or $rc2 -ne 0) {
+        # 显式 exit 1 不走 trap：非零退出也必须落 error.log（心跳 48h 证据与 -Status [ERR] 都读它）
+        Add-MaintErrorLog "[ERROR] $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') RunOnce 维护失败（cleanup rc=$rc1，db rc=$rc2），日志目录 $LogDir" | Out-Null
+        exit 1
+    } else { exit 0 }
 }
 
 # 登录自启入口：只执行真正过期的部分，避免每次登录都动 DB
@@ -936,7 +1048,11 @@ if ($AutoIfDue) {
     Invoke-StateDirHygiene
     Invoke-OrphanReap | Out-Null
     Ensure-VacuumBootstrap
-    if ($failed.Count -gt 0) { Write-Host "[AUTO] 失败：$($failed -join ' + ')（成功：$($did -join ' + ')）" }
+    if ($failed.Count -gt 0) {
+        Write-Host "[AUTO] 失败：$($failed -join ' + ')（成功：$($did -join ' + ')）"
+        # 隐藏窗口/分离 spawn 的 stdout 不可见且 exit 1 不触发 trap：落 error.log 供心跳与 -Status 消费
+        Add-MaintErrorLog "[ERROR] $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') AutoIfDue 维护失败：$($failed -join ' + ')（成功：$($did -join ' + ')），日志目录 $LogDir" | Out-Null
+    }
     elseif ($did.Count -eq 0) { Write-Host '[AUTO] 均未到期，跳过（-Status 可看到期时间）' }
     else { Write-Host "[AUTO] 已执行：$($did -join ' + ')" }
     if ($failed.Count -gt 0) { exit 1 }

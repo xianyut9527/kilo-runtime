@@ -46,7 +46,7 @@ const { parseReviewVerdict, VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RIS
     outputShowsFailure, backgroundVerifyUpdate, hasRanVerify, npxInvocation,
     singleModelOf, strictSinglePin, singleSessionInfoOf, manualReviewOutcome, hasRealFixPending,
     packDiffBudget, reviewCacheKeyOf, consumeDegradationSummary, todosSettledDone,
-    builderMismatchOf, noteGateStats, gateStatsPath, recordDegradation } = mod._export ?? mod;
+    builderMismatchOf, noteGateStats, gateStatsPath, recordDegradation, auditTodos, isVerifyTrackedFile } = mod._export ?? mod;
 let pass = 0, fail = 0;
 const failed = [];
 // t 双模（层 3 必修项②）：cond 传函数则在其内部捕获异常记为 fail（含错误信息），
@@ -4544,6 +4544,35 @@ const LINE_CEILINGS = [
 for (const { file, base, max } of LINE_CEILINGS) {
   const lines = fs.readFileSync(file, "utf8").split("\n").length;
   t(`行数护栏：${path.basename(file)} ${lines} 行 ≤ ${max}（基线 ${base}）`, () => lines <= max);
+}
+
+// ── 第 11 轮查漏补缺（2026-12-29）：todo 锚点剥离 + 系统临时目录豁免 ──
+{
+  const prevCfgDir = process.env.KILO_CONFIG_DIR;
+  process.env.KILO_CONFIG_DIR = path.join(ROOT, "qg-cfg-test"); // 非临时目录：隔离宿主 env 对临时探针用例的干扰
+  try {
+    const poolHit = "bash: node scripts/test-quality-gate.mjs\nedit plugin/quality-gate.ts";
+    t("第11轮：带 QG 锚点的纯中文 todo 不再误报无痕迹",
+      () => auditTodos([], [{ content: "__KILO_QG_TODO_ANCHOR__ 修复门禁误报", status: "completed" }], poolHit).length === 0);
+    t("第11轮：剥离锚点后含 ASCII 的 todo 仍审计（不放大漏报）",
+      () => auditTodos([], [{ content: "__KILO_COMPACT_ANCHOR__ 修复 quality-gate.ts 误报", status: "completed" }], "无关证据").length === 1);
+    t("第11轮：未知 __KILO_X__ 锚点不被剥离（白名单防伪造 fail-open）",
+      () => auditTodos([], [{ content: "__KILO_FAKE__ 修复门禁误报", status: "completed" }], "无关证据").length === 1);
+    t("第11轮：系统临时目录探针不触发层2 验证新鲜度记账",
+      () => isVerifyTrackedFile(path.join(os.tmpdir(), "kilo", "perm-sim.cjs")) === false);
+    t("第11轮：仓库内代码文件仍触发层2 记账",
+      () => isVerifyTrackedFile(path.join(ROOT, "plugin", "quality-gate.ts")) === true);
+    t("第11轮：部署目录（非临时）代码文件仍触发层2 记账",
+      () => isVerifyTrackedFile(path.join(os.homedir(), ".config", "kilo", "plugin", "x.ts")) === true);
+    t("第11轮：非代码后缀不受临时目录规则影响",
+      () => isVerifyTrackedFile(path.join(os.tmpdir(), "kilo", "note.md")) === false && isVerifyTrackedFile(path.join(ROOT, "README.md")) === false);
+    process.env.KILO_CONFIG_DIR = path.join(os.tmpdir(), "kilo-deploy");
+    t("第11轮：部署目录位于临时目录内仍记账（层3 必修负测）",
+      () => isVerifyTrackedFile(path.join(os.tmpdir(), "kilo-deploy", "plugin", "x.ts")) === true);
+  } finally {
+    if (prevCfgDir === undefined) delete process.env.KILO_CONFIG_DIR;
+    else process.env.KILO_CONFIG_DIR = prevCfgDir;
+  }
 }
 
 fs.rmSync(testDataHome, { recursive: true, force: true });
