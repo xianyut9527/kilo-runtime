@@ -565,8 +565,8 @@ try {
     // 另外放 85 个非本插件命名 .jpg：验证自定义 cacheDir 下 LRU 淘汰也绝不删非本插件文件
     for (let i = 0; i < 85; i += 1) mk(`user-photo-${i}.jpg`, oldMs - i);
     await x.sweepDiskCacheAsync(sweepDir, true);
-    assert("孤儿清扫仅删本插件命名超龄孤儿 tmp（含历史 src-*.tmp），保留新 tmp 且不误删他工具 tmp/用户 jpg/非缓存文件",
-      !fs.existsSync(staleCurrentTmp) && !fs.existsSync(legacySrcTmp)
+    assert("孤儿清扫仅删本插件哈希所有权命名的超龄孤儿 tmp，保留新 tmp 且不误删未知前缀 src-*.tmp/他工具 tmp/用户 jpg/非缓存文件",
+      !fs.existsSync(staleCurrentTmp) && fs.existsSync(legacySrcTmp)
       && fs.existsSync(freshCurrentTmp) && fs.existsSync(nonPluginTmp)
       && fs.existsSync(staleJpg) && fs.existsSync(unrelated)
       && Array.from({ length: 85 }, (_, i) => fs.existsSync(path.join(sweepDir, `user-photo-${i}.jpg`))).every(Boolean));
@@ -844,12 +844,101 @@ try {
     const h24 = (c) => c.repeat(24);
     const staleLegacyTmp = mkL(`${h24("a")}_e1280.jpg.12345.abcde.tmp`, oldMs);
     const freshLegacyTmp = mkL(`${h24("b")}_e1280.jpg.12345.fghij.tmp`, Date.now());
-    const staleDstTmp = mkL("dst-legacy.tmp", oldMs);
+    const keptDstTmp = mkL("dst-legacy.tmp", oldMs); // 无所有权前缀的未知 .tmp：宁可不扫也绝不误删
     for (let i = 0; i < 85; i += 1) mkL(`${i.toString(16).padStart(2, "0").padEnd(24, "0")}_e1280.jpg`, oldMs - i * 1000);
     await x.sweepDiskCacheAsync(legacyDir, true);
     const leftV1 = fs.readdirSync(legacyDir).filter((n) => /^[0-9a-f]{24}_e1280\.jpg$/.test(n));
-    assert(`历史 v1 缓存纳入 LRU 淘汰（85 → 50，实测剩 ${leftV1.length}）且历史 v1/dst- 超龄 .tmp 被清理、新 tmp 保留`,
-      leftV1.length === 50 && !fs.existsSync(staleLegacyTmp) && fs.existsSync(freshLegacyTmp) && !fs.existsSync(staleDstTmp));
+    assert(`历史 v1 缓存纳入 LRU 淘汰（85 → 50，实测剩 ${leftV1.length}）且历史 v1 超龄 .tmp 被清理、新 tmp 与未知前缀 dst-*.tmp 保留`,
+      leftV1.length === 50 && !fs.existsSync(staleLegacyTmp) && fs.existsSync(freshLegacyTmp) && fs.existsSync(keptDstTmp));
+  }
+  // ── 第 8 轮查漏补缺（多模型 moa 审查）：像素积炸弹闸门（解压炸弹保护）──
+  {
+    const bombHdr = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bombHdr, 0);
+    bombHdr.writeUInt32BE(13, 8); bombHdr.write("IHDR", 12, "ascii");
+    bombHdr.writeUInt32BE(20000, 16); bombHdr.writeUInt32BE(20000, 20);
+    bombHdr[24] = 8; bombHdr[25] = 2;
+    const bombUrl = "data:image/png;base64," + bombHdr.toString("base64");
+    const pBomb = x.probeImageSkip({ mime: "image/png", url: bombUrl }, 1024, 1280);
+    let bombPsCalls = 0;
+    const cBomb = await x.compressImageToThumb(bombHdr, 1280, { cacheDir, bypassMemoryCache: true, persistDisk: false, runPs: async () => { bombPsCalls += 1; return null; } });
+    assert("像素积炸弹（400MP > 128MP 上限）免压跳过：probe 直接 skip、shouldCompressDims 拒绝、底层不 spawn PowerShell；108MP/48MP 内正常触发",
+      pBomb !== null && pBomb.skip === true && pBomb.dim?.width === 20000 && pBomb.dim?.height === 20000
+      && x.shouldCompressDims(500000, { width: 20000, height: 20000 }, 1024, 1280, "image/png") === false
+      && x.shouldCompressDims(500000, { width: 12000, height: 9000 }, 1024, 1280, "image/png") === true
+      && x.shouldCompressDims(500000, { width: 8000, height: 6000 }, 1024, 1280, "image/png") === true
+      && cBomb === null && bombPsCalls === 0);
+  }
+  if (process.platform === "win32") {
+    // 透明 PNG 填白像素级回归（建议②）：左半全透明（RGB 噪声、alpha=0）→ 白底；右半不透明红仍为红
+    const mkRgbaPng = (w, h) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 6;
+      const stride = w * 4 + 1;
+      const raw = Buffer.alloc(stride * h);
+      let seed = 987654;
+      for (let y = 0; y < h; y += 1) {
+        const row = y * stride;
+        for (let xi = 0; xi < w; xi += 1) {
+          const o = row + 1 + xi * 4;
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          const n = (seed >>> 24) & 0x3f;
+          if (xi < w / 2) { raw[o] = n; raw[o + 1] = n; raw[o + 2] = n; raw[o + 3] = 0; }
+          else { raw[o] = 220 + (n % 30); raw[o + 1] = 15 + (n % 20); raw[o + 2] = 15 + (n % 20); raw[o + 3] = 255; }
+        }
+      }
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", zlib.deflateSync(raw)),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const tPng = mkRgbaPng(400, 200);
+    const tRes = await x.compressImageToThumb(tPng, 400, { cacheDir, bypassMemoryCache: true, persistDisk: false });
+    const tPath = path.join(tmpRoot, "alpha-white.jpg");
+    if (tRes) fs.writeFileSync(tPath, tRes.thumbBuf);
+    const alphaPs = [
+      "$ErrorActionPreference='Stop'",
+      "Add-Type -AssemblyName System.Drawing",
+      "$p = [Console]::In.ReadToEnd().Trim()",
+      "$bmp = New-Object System.Drawing.Bitmap($p)",
+      "try {",
+      "  $c1 = $bmp.GetPixel([int]($bmp.Width*0.25), [int]($bmp.Height*0.5))",
+      "  $c2 = $bmp.GetPixel([int]($bmp.Width*0.75), [int]($bmp.Height*0.5))",
+      "  [Console]::Out.Write(\"$($c1.R),$($c1.G),$($c1.B);$($c2.R),$($c2.G),$($c2.B)\")",
+      "} finally { $bmp.Dispose() }",
+    ].join("\n");
+    const alphaOut = tRes ? execFileSync(
+      path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(alphaPs, "utf16le").toString("base64")],
+      { input: tPath, encoding: "utf8", windowsHide: true, timeout: 30000, stdio: ["pipe", "pipe", "pipe"] },
+    ).trim() : "";
+    const [lPix, rPix] = alphaOut.split(";").map((s) => s.split(",").map(Number));
+    assert("透明 PNG 输出 JPEG 像素级填白：透明区(25%,50%)≈白(≥240)，不透明红区(75%,50%)保持红色",
+      !!tRes && Array.isArray(lPix) && lPix.length === 3 && lPix.every((v) => v >= 240)
+      && Array.isArray(rPix) && rPix[0] >= 180 && rPix[1] <= 90 && rPix[2] <= 90);
+
+    // 原图变化自动重建（建议④）：同尺寸不同内容 → 键不同、两次都真实压缩、产物不同；改回原内容命中缓存复用
+    {
+      const envInv = { KILO_IMAGE_COMPRESS_MIN_BYTES: "32768", KILO_IMAGE_CACHE_DIR: path.join(tmpRoot, "inv-cache") };
+      const aBuf = makePng(520, 400), bBuf = makeNoisyQuadrantPng(520, 400);
+      const keyA = x.thumbCacheKey(aBuf, 1280), keyB = x.thumbCacheKey(bBuf, 1280);
+      const attA = { type: "file", mime: "image/png", url: "data:image/png;base64," + aBuf.toString("base64"), id: "inv-a" };
+      const attB = { type: "file", mime: "image/png", url: "data:image/png;base64," + bBuf.toString("base64"), id: "inv-b" };
+      const c0 = x.imageGuardStats.compressed, m0 = x.imageGuardStats.memHits;
+      await x.slimReadImageAttachments({ tool: "read" }, { output: "a", attachments: [attA] }, envInv);
+      await x.slimReadImageAttachments({ tool: "read" }, { output: "b", attachments: [attB] }, envInv);
+      assert("原图内容变化自动重建缓存：同尺寸不同内容缓存键不同、两次都真实压缩且产物不同",
+        keyA !== keyB && x.imageGuardStats.compressed === c0 + 2
+        && attA.url.startsWith("data:image/jpeg;base64,") && attB.url.startsWith("data:image/jpeg;base64,") && attA.url !== attB.url);
+      const cachedUrlA = attA.url;
+      const attA2 = { type: "file", mime: "image/png", url: "data:image/png;base64," + aBuf.toString("base64"), id: "inv-a2" };
+      await x.slimReadImageAttachments({ tool: "read" }, { output: "a2", attachments: [attA2] }, envInv);
+      assert("内容改回原图后再次 read 命中既有缓存直接复用（不重压，url 与首次一致）",
+        x.imageGuardStats.compressed === c0 + 2 && x.imageGuardStats.memHits === m0 + 1 && attA2.url === cachedUrlA);
+    }
   }
 } catch (e) {
   assert(`测试执行抛异常：${e?.stack ?? e}`, false);

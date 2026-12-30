@@ -129,6 +129,7 @@ const DEFAULT_COMPACTION_CAP = 65;
 const DEFAULT_IMAGE_MIN_BYTES = 256 * 1024;
 const DEFAULT_IMAGE_MAX_EDGE = 1280;
 const MAX_IMAGE_INPUT_BYTES = 48 * 1024 * 1024; // 单附件解码字节上限，超此跳过防内存异常
+const MAX_IMAGE_PIXELS = 128 * 1024 * 1024; // 像素积上限（解压炸弹保护）：GDI+ 按全尺寸解码，48MB 内的 30000×30000 PNG 展开可达 GB 级；108MP 级手机照片仍可处理，超限免压原样保留（fail-open）
 const JPEG_QUALITY_FIRST = 80;
 const JPEG_QUALITY_RETRY = 68;
 const JPEG_MAX_OUT_BYTES = 280 * 1024;
@@ -299,6 +300,8 @@ function parseDataImageUrl(url) {
 function shouldCompressDims(bufLen, dim, minBytes, maxEdge, mime = "") {
   // System.Drawing（GDI+）不支持 WebP 解码，转 JPEG 必失败：直接保留原图，避免每次 read 白白 spawn PowerShell。
   if (/^image\/webp$/i.test(mime)) return false;
+  // 像素积超限（解压炸弹）：解码前按尺寸直接免压保留原图，绝不把它交给 GDI+ 展开全尺寸位图。
+  if (dim && dim.width * dim.height > MAX_IMAGE_PIXELS) return false;
   // 幂等铁律：已是 JPEG 且像素已满足长边上限时不再二次有损重编码（防画质逐次下降与冗余压缩/重复垃圾日志）
   if (/^image\/jpe?g$/i.test(mime) && dim && dim.width <= maxEdge && dim.height <= maxEdge) return false;
   if (bufLen > minBytes) return true;
@@ -500,9 +503,10 @@ function memCachePut(key, buf) {
 
 // 本插件自有缓存文件命名（严格匹配，防止自定义 KILO_IMAGE_CACHE_DIR 指向共享目录时误删用户/他工具文件）：
 // 现行 schema 取自 THUMB_CACHE_SCHEMA（升级后正则自动跟进，不会漏扫新命名导致无控增长），并兼容历史 v1 命名
-//（<hash>_e<maxEdge>.jpg 及其 .tmp，以及更早版本的 src-/dst- 临时文件），确保升级后旧缓存纳入同一 LRU/孤儿清扫。
+//（<hash>_e<maxEdge>.jpg 及其 .tmp），确保升级后旧缓存纳入同一 LRU/孤儿清扫。
+// 仅认「24 位内容哈希前缀」的插件所有权命名；src-/dst- 等无所有权前缀的未知 .tmp 宁可不扫也绝不误删。
 const CACHE_JPG_NAME_RE = new RegExp(`^(?:[0-9a-f]{24}_${THUMB_CACHE_SCHEMA}_[A-Za-z0-9_-]+|[0-9a-f]{24}_e\\d+)\\.jpg$`, "i");
-const OWNED_TMP_NAME_RE = new RegExp(`^(?:[0-9a-f]{24}_${THUMB_CACHE_SCHEMA}_[A-Za-z0-9_-]+\\.jpg\\.\\d+\\.[a-z0-9]+\\.tmp|[0-9a-f]{24}_e\\d+\\.jpg\\.\\d+\\.[a-z0-9]+\\.tmp|(?:src|dst)-[A-Za-z0-9_-]+\\.tmp)$`, "i");
+const OWNED_TMP_NAME_RE = new RegExp(`^(?:[0-9a-f]{24}_${THUMB_CACHE_SCHEMA}_[A-Za-z0-9_-]+\\.jpg\\.\\d+\\.[a-z0-9]+\\.tmp|[0-9a-f]{24}_e\\d+\\.jpg\\.\\d+\\.[a-z0-9]+\\.tmp)$`, "i");
 
 let lastSweepAt = 0;
 async function sweepDiskCacheAsync(cacheDir, force = false) {
@@ -517,8 +521,8 @@ async function sweepDiskCacheAsync(cacheDir, force = false) {
       if (CACHE_JPG_NAME_RE.test(n)) {
         try { jpgItems.push({ p, m: (await fs.promises.stat(p)).mtimeMs }); } catch {}
       } else if (OWNED_TMP_NAME_RE.test(n)) {
-        // 仅清理本插件命名模式的超龄孤儿 .tmp（当前 <key>.jpg.<pid>.<rand>.tmp 与历史 src-*.tmp）；
-        // 非本插件命名的 .tmp 即使超龄也不删；超龄 10 分钟才清理，不碰正在写入的新文件。
+        // 仅清理本插件哈希所有权命名的超龄孤儿 .tmp（当前 <key>.jpg.<pid>.<rand>.tmp 与历史 v1 命名）；
+        // 无所有权前缀的未知 .tmp（含旧版 src-*/dst-*）即使超龄也不删；超龄 10 分钟才清理，不碰正在写入的新文件。
         try {
           const st = await fs.promises.stat(p);
           if (now - st.mtimeMs > TMP_STALE_MS) await fs.promises.unlink(p).catch(() => {});
@@ -571,6 +575,9 @@ async function compressImageToThumb(buf, maxEdge, opts) {
   const runPs = typeof opts.runPs === "function" ? opts.runPs : defaultRunPs;
   const timeoutMs = opts.timeoutMs || THUMB_TIMEOUT_MS;
   const persistDisk = opts.persistDisk !== false;
+  // 纵深防御：即使绕过 shouldCompressDims 直接调用本函数，也不为像素炸弹 spawn PowerShell（仅扫头部，零解码成本）。
+  const srcDim = readImageDimensions(buf);
+  if (srcDim && srcDim.width * srcDim.height > MAX_IMAGE_PIXELS) return null;
   const key = thumbCacheKey(buf, maxEdge);
   if (!opts.bypassMemoryCache) {
     const cached = memCacheGet(key);

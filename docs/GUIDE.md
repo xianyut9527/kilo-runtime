@@ -135,7 +135,7 @@ Key 只存在运行时数据目录，不进入 git。修改 Key 不需要重新 
 | 定期复盘、修正和沉淀经验 | 在 Kilo 中运行 `/evolve` |
 | 查看故障切换记录 | `~/.local/share/kilo/failover-events.jsonl` |
 | 压缩失败定位（`Compaction exhausted` / `Compaction did not run`） | exhausted：直接开新会话，勿 resume；did-not-run：先 `/compact` 一次，成功可续用、仍失败开新会话。查 kilo.db message 层 `$.error.data.message`；did-not-run 还须并查 `~/.local/share/kilo/log/opencode.log` 的 `compaction failed` 行（库/日志各不完整；当前日志快照未见 exhausted 直录）。SQL 与证据边界见 HISTORY 的「Compaction 失败取证与处置口径」 |
-| 大图任务请求体积大、重复 read 同一图片 | `compaction-anchor` 自动把 `read` 大图白底缩略为 JPEG 并按 SHA-256 内存/磁盘缓存复用（原文件不改，缩略失败/超时 fail-open 保留原图；仅 Windows 启用压缩）。`KILO_IMAGE_COMPRESS_DISABLE=1` 关闭，`KILO_IMAGE_COMPRESS_MAX_EDGE`（默认 1280）/ `KILO_IMAGE_COMPRESS_MIN_BYTES`（默认 256KB）调策略，`KILO_IMAGE_CACHE_DIR` 指定缓存目录；过高 `compaction.threshold_percent` 自动收敛到 65%（只降不抬），`KILO_COMPACTION_CAP_DISABLE=1` 关闭、`KILO_COMPACTION_MAX_THRESHOLD` 调上限 |
+| 大图任务请求体积大、重复 read 同一图片 | `compaction-anchor` 自动把 `read` 大图按 EXIF 方向转正并白底缩略为 JPEG，按 SHA-256 内存/磁盘缓存复用（原文件不改，WebP 与已达标 JPEG 原样保留，缩略失败/超时 fail-open 保留原图；仅 Windows 启用压缩）。单次 hook 总预算默认 12000ms、到期收口（`KILO_IMAGE_GUARD_BUDGET_MS` 可调 50–12000），`KILO_IMAGE_COMPRESS_DISABLE=1` 关闭，`KILO_IMAGE_COMPRESS_MAX_EDGE`（默认 1280）/ `KILO_IMAGE_COMPRESS_MIN_BYTES`（默认 256KB）调策略，`KILO_IMAGE_CACHE_DIR` 指定缓存目录；过高 `compaction.threshold_percent` 自动收敛到 65%（只降不抬），`KILO_COMPACTION_CAP_DISABLE=1` 关闭、`KILO_COMPACTION_MAX_THRESHOLD` 调上限 |
 | 清理与数据库维护 | 见 [HISTORY 的维护章节](HISTORY.md#磁盘垃圾与维护2026-09-15-专项) |
 
 ## 4. 模型、降级与审查
@@ -300,7 +300,7 @@ node provider/hx-failover/test-reasoning-gate.mjs
 | `./install.sh` 提示 Permission denied（macOS/Linux） | 克隆或解压丢了可执行位：`chmod +x install.sh`，或直接用 `bash install.sh` |
 | 安装报 provider dist 指纹不匹配 | 产物与源码未同步：`cd provider/hx-failover && npm install && npm run build` 后重试；确认产物可用时加 `--force` |
 | 门禁或权限守护疑似误拦，需要临时停用排障 | 仅排障时在宿主进程环境设置 `KILO_QG_DISABLE=1`（quality-gate 全部提醒/审查/诊断钩子；编辑版本仍轻量记账）或 `KILO_PERMISSION_GUARD_DISABLE=1`（permission-guard）；仅精确值 `1` 生效，删除变量并重启宿主即恢复，勿常态开启 |
-| 压缩阈值或 read 图片缩略需要调整/关闭 | `compaction.threshold_percent` 过高会被 `compaction-anchor` 收敛到 65%（只降不抬）；设 `KILO_COMPACTION_CAP_DISABLE=1` 关闭、`KILO_COMPACTION_MAX_THRESHOLD`（10–95）调整上限。Windows 下 `read` 大图自动缩略并缓存，设 `KILO_IMAGE_COMPRESS_DISABLE=1` 关闭、`KILO_IMAGE_COMPRESS_MAX_EDGE` / `KILO_IMAGE_COMPRESS_MIN_BYTES` 调整阈值；缩略失败/超时一律保留原图 |
+| 压缩阈值或 read 图片缩略需要调整/关闭 | `compaction.threshold_percent` 过高会被 `compaction-anchor` 收敛到 65%（只降不抬）；设 `KILO_COMPACTION_CAP_DISABLE=1` 关闭、`KILO_COMPACTION_MAX_THRESHOLD`（10–95）调整上限。Windows 下 `read` 大图自动按 EXIF 转正、缩略并缓存（WebP/已达标 JPEG 保留），单次 hook 总预算 `KILO_IMAGE_GUARD_BUDGET_MS`（默认 12000，范围 50–12000）到期收口；设 `KILO_IMAGE_COMPRESS_DISABLE=1` 关闭、`KILO_IMAGE_COMPRESS_MAX_EDGE` / `KILO_IMAGE_COMPRESS_MIN_BYTES` 调整阈值；缩略失败/超时一律保留原图 |
 | Windows 维护超期未跑、心跳提示自启或快捷方式缺失 | Kilo 运行期间维护心跳会自动分离执行 `-AutoIfDue` 补跑（state 缺失或清理/DB ≥24h 未更新且距上次补跑 ≥6h（启动失败或维护脚本非零退出失败均按失败后 15min 重试，脚本非零退出同时写 `error.log`）；脚本路径先读维护状态目录 `repo-root.txt` 锚点，再回退插件同仓 `scripts/`；`KILO_MAINT_STATE_HOME` 在心跳/ps1/`db-maintain.sh`/`vacuum-boot.ps1`/`install.ps1` 间同口径生效；state/`db-stats.txt` 时间戳晚于当前时钟超 5min 判异常（不当健康/回收依据），24h–7d 到期未补跑且脚本缺失或上次失败会在告警与 `-Status`（`[AUTO]` 锚点/自动补跑标记）可见；尊重 `vacuum-bootstrap.disabled` 哨兵，设 `KILO_MAINT_AUTOHEAL_DISABLE=1` 可单独关闭该自动补跑，精确值 `1` 生效）。需要 Kilo 未运行时也自启维护再执行 `scripts\kilo-maintenance.ps1 -InstallStartup` |
 
 ### 数据与隐私
