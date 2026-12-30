@@ -354,12 +354,17 @@ const ASK_LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 
 let logDirReady = null;
 
-const ASK_LOG_ACTIONS = new Set(["ask_fail", "ask_deadline_abort", "body_shrink_retry", "rate_limit_cooldown"]);
+const ASK_LOG_ACTIONS = new Set([
+  "ask_fail", "ask_deadline_abort", "body_shrink_retry", "rate_limit_cooldown",
+  // 仅 [DONE] 无 finish_reason 正常放行流（P0-4 观测项；已登记 model-score 非失败动作，不进审查席异常计数且不扣分）
+  "done_without_finish_reason",
+]);
 const ASK_LOG_FIELDS = new Set([
   "action", "model", "status", "error", "elapsedMs", "beforeChars", "afterChars", "bytesBefore", "bytesAfter",
   // 429 cap 审计（2026-12-10）：原始 Retry-After 与是否被硬上限截断；仍是固定字段，
   // 不开放通用展开（防上游报文文本混入遥测）。
   "retryAfterMs", "capped", "capMs",
+  "doneWithoutFinishReason",
 ]);
 const ASK_LOG_ERRORS = new Set([
   "circuit_open", "request_body_too_large", "model_unavailable",
@@ -406,6 +411,7 @@ async function logAskEvent(fields) {
       retryAfterMs: Number.isFinite(fields.retryAfterMs) ? Math.max(0, Math.round(fields.retryAfterMs)) : undefined,
       capped: typeof fields.capped === "boolean" ? fields.capped : undefined,
       capMs: Number.isFinite(fields.capMs) ? Math.max(0, Math.round(fields.capMs)) : undefined,
+      doneWithoutFinishReason: fields.doneWithoutFinishReason === true ? true : undefined,
     };
     const p = join(DATA_DIR, "failover-events.jsonl");
     if (!logDirReady) {
@@ -795,6 +801,170 @@ function parseRetryAfterMs(value) {
   return undefined;
 }
 
+// ── SSE 事件块解析器（P0-4 协议对齐 + P1-3 O(n) 扫描）──────────────────────
+// 与 provider/hx-failover/src/index.js sseGuardStream 同口径：
+//   - 行终止认 CRLF / LF / CR；chunk 尾 \r 立即作为行终止处理（防 [DONE]/error 事件延迟），
+//     下一 chunk 首 \n 由 pendingCR 跳过以合成 CRLF；EOF 本身视为隐式事件边界（残行按末行消费后
+//     照常派发；无 data 的 event:error 同样 fail-closed，属刻意安全扩展）。
+//   - 字段于首个冒号分割、值去一个前导空格；空行派发；":" 开头注释忽略；
+//     data 多行以 "\n" 拼接；event 重复后值覆盖（last-wins）；仅流首第一行剥 BOM。
+//   - 错误双检：eventName（trim+小写）= "error" 或 JSON.parse(dataText)?.error 真值 → 立即抛
+//     { streamIncomplete: true }（即使已收 delta 或后接 [DONE] 也先抛；message 只带
+//     code/type 分类，不落上游 error.message 原文防回显请求体）；非 JSON data 兼容跳过，
+//     拼接后解析失败时逐行兜底检 error 对象（error + [DONE] 混块不漏检）。
+//   - [DONE] 精确等值即终局：置 sawDone 后停止消费（兼容部分网关发完 [DONE] 不断连的 keep-alive）。
+//   - 单行/事件块聚合均限 1MB、data 行数限 10000：超限抛错 fail-closed，不静默吞（错误文案按类区分）。
+// 性能（P1-3）：只对「当前新到 chunk」做单遍 charCode 扫描，未完成行存片段数组
+// （O(1) 追加、换行时一次 join，行长由 fragChars 计数维护），不做 buf.indexOf 从头重扫
+// 或每次切片——单行 600KB 切 12,000 个 50B chunk 仍为 O(n) 线性耗时（原实现约 1.6s）。
+const MAX_SSE_LINE_CHARS = 1_000_000;
+const MAX_SSE_DATA_LINES = 10_000;
+
+function createSseParser(model) {
+  let fragParts = [];
+  let fragChars = 0;
+  let pendingCR = false;
+  let streamStart = true;
+  let dataLines = [];
+  let aggChars = 0;
+  let eventName = null;
+  let sawDone = false;
+  let finishReason = "";
+  const textParts = [];
+
+  const limitError = () =>
+    new Error(`${model}: SSE 单行超过 ${MAX_SSE_LINE_CHARS} 字符上限`);
+  const aggLimitError = () =>
+    new Error(`${model}: SSE 事件块聚合超过 ${MAX_SSE_LINE_CHARS} 字符上限`);
+  const dataLinesLimitError = () =>
+    new Error(`${model}: SSE 事件块 data 行数超过 ${MAX_SSE_DATA_LINES} 行上限`);
+  const failStream = (kind) => {
+    throw Object.assign(new Error(`${model}: 流内错误（${kind}）`), { streamIncomplete: true });
+  };
+  const resetBlock = () => { dataLines.length = 0; aggChars = 0; eventName = null; };
+  const resetLine = () => { fragParts.length = 0; fragChars = 0; };
+
+  const dispatch = () => {
+    if (String(eventName ?? "").trim().toLowerCase() === "error") {
+      resetBlock();
+      failStream("event:error");
+    }
+    if (dataLines.length === 0) { eventName = null; return; }
+    const payload = dataLines.join("\n");
+    resetBlock();
+    if (payload === "[DONE]") { sawDone = true; return; }
+    let json;
+    try { json = JSON.parse(payload); } catch {
+      // 拼接后不是单个 JSON（多行 data / error + [DONE] 混块）：逐行兜底检 error 对象
+      for (const line of payload.split("\n")) {
+        try {
+          const one = JSON.parse(line);
+          if (one?.error) failStream(String(one.error?.code ?? one.error?.type ?? "unknown").slice(0, 80));
+        } catch (e2) {
+          if (e2?.streamIncomplete) throw e2;
+        }
+      }
+      return; // 非 JSON 载荷（ping 等）兼容跳过
+    }
+    if (json?.error) {
+      failStream(String(json.error?.code ?? json.error?.type ?? "unknown").slice(0, 80));
+    }
+    if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
+      finishReason = json.choices[0].finish_reason;
+    }
+    const delta = json?.choices?.[0]?.delta?.content;
+    if (typeof delta === "string" && delta) textParts.push(delta);
+  };
+
+  const flushLine = (raw) => {
+    if (streamStart) {
+      streamStart = false;
+      if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1); // 仅流首第一行剥 BOM
+    }
+    if (raw === "") { dispatch(); return; } // 空行 = 事件边界
+    if (raw.charCodeAt(0) === 58) return; // ":" 注释行/心跳
+    const ci = raw.indexOf(":");
+    const field = ci < 0 ? raw : raw.slice(0, ci);
+    let value = ci < 0 ? "" : raw.slice(ci + 1);
+    if (value.charCodeAt(0) === 32) value = value.slice(1); // SSE 规范：值去一个前导空格
+    if (field === "data") {
+      if (dataLines.length > 0) aggChars += 1; // 与 join("\n") 长度一致
+      aggChars += value.length;
+      dataLines.push(value);
+      if (value.length > MAX_SSE_LINE_CHARS) throw limitError();
+      if (aggChars > MAX_SSE_LINE_CHARS) throw aggLimitError();
+      if (dataLines.length > MAX_SSE_DATA_LINES) throw dataLinesLimitError();
+      return;
+    }
+    if (field === "event") { eventName = value; return; }
+    // id/retry/未知字段不参与解析（对齐 SSE 规范与 provider 守卫）
+  };
+
+  const endCurrentLine = () => {
+    if (fragChars > MAX_SSE_LINE_CHARS) throw limitError();
+    const raw = fragParts.length === 1 ? fragParts[0] : fragParts.join("");
+    resetLine();
+    flushLine(raw);
+  };
+
+  const push = (chunk) => {
+    if (sawDone || !chunk) return;
+    const n = chunk.length;
+    let i = 0;
+    let segStart = 0;
+    if (pendingCR) {
+      pendingCR = false;
+      // 上一 chunk 尾 \r 已在当时作为行终止处理；本 chunk 首 \n 与其合成 CRLF，跳过不另成行
+      if (chunk.charCodeAt(0) === 10) { i = 1; segStart = 1; }
+    }
+    for (; i < n; i++) {
+      const c = chunk.charCodeAt(i);
+      if (c !== 10 && c !== 13) continue;
+      if (i > segStart) {
+        const piece = chunk.slice(segStart, i);
+        fragParts.push(piece);
+        fragChars += piece.length;
+      }
+      if (c === 13 && i + 1 >= n) {
+        // chunk 尾 \r 立即结束当前行（下一 chunk 首 \n 由 pendingCR 跳过）；
+        // 不延迟派发，确保 [DONE]/error 事件不因 CR 分块而挂到 idle 超时。
+        pendingCR = true;
+        segStart = n;
+        endCurrentLine();
+        if (sawDone) { resetLine(); return; }
+        break;
+      }
+      if (c === 13 && chunk.charCodeAt(i + 1) === 10) i++; // 同 chunk 内 \r\n 合并
+      segStart = i + 1;
+      endCurrentLine();
+      if (sawDone) { resetLine(); return; }
+    }
+    if (segStart < n) {
+      const piece = chunk.slice(segStart);
+      fragParts.push(piece);
+      fragChars += piece.length;
+    }
+    if (fragChars > MAX_SSE_LINE_CHARS) throw limitError();
+  };
+
+  const finish = () => {
+    if (sawDone) return;
+    pendingCR = false; // chunk 尾 \r 已在 push 时处理，EOF 无需再补行
+    if (fragParts.length > 0) endCurrentLine(); // 残行按末行消费
+    if (sawDone) return;
+    // EOF 隐式事件边界：未以空行收尾的末块照常派发（漏检无换行尾 error/[DONE]/finish_reason 帧防线）
+    if (dataLines.length > 0 || eventName !== null) dispatch();
+  };
+
+  return {
+    push,
+    finish,
+    getText() { return textParts.join(""); },
+    get finishReason() { return finishReason; },
+    get sawDone() { return sawDone; },
+  };
+}
+
 // 单次尝试：SSE 流式拉取，直到 done。返回完整文本。
 // 超时三层：首字节（headers 后到第一个 data:）、chunk 间空闲、总时长。
 // signal：可选外部取消信号（预留通道，当前调用方暂无来源）；触发即中止底层连接。
@@ -849,7 +1019,8 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
 
   if (!res.ok) {
     let body = "";
-    try { body = await res.text().catch(() => ""); }
+    // 外部取消返回空串走下方带 statusCode 的错误（保留 401 定义性判型）；仅内部总时长/idle 中止才抛出真实超时原因防白烧重试
+    try { body = await res.text().catch((e) => { if (!controller.signal.aborted || signal?.aborted) return ""; throw controller.signal.reason ?? e; }); }
     finally { cleanup(); } // 错误正文也可能挂死：读取期间保留总时长/外部 abort 监听
     const err = Object.assign(new Error(`${model} HTTP ${res.status}: ${body.slice(0, 300)}`), { statusCode: res.status });
     // 429 限流窗口透传给 ask()：Retry-After 原文解析后随错误对象上浮（不消费响应体）。
@@ -879,7 +1050,7 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
   const ctMeta = String(res.headers?.get?.("content-type") ?? "");
   let prefetchedSse = "";
   if (/json/i.test(ctMeta)) {
-    const raw = await res.text().catch(() => "");
+    const raw = await res.text().catch((e) => { if (!controller.signal.aborted) return ""; cleanup(); throw controller.signal.reason ?? e; });
     const trimmed = raw.trim();
     let parsedJson;
     if (trimmed.length <= 4096 && trimmed.startsWith("{")) {
@@ -907,98 +1078,40 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
     prefetchedSse = trimmed;
   }
 
-  // SSE 解析：按行拆，取 data: 载荷；[DONE] 结束；content 增量回调
+  // SSE 解析：事件块级解析（createSseParser），终局帧合同（非空 finish_reason 或 [DONE]）不变
   const reader = prefetchedSse ? null : res.body.getReader();
   const decoder = new TextDecoder();
-  const MAX_SSE_LINE_CHARS = 1_000_000;
-  let buf = "";
-  let text = "";
-  // 终局帧（2026-12-11）：完整响应必带非空 finish_reason 或 [DONE]（网关四族实测两者皆有）。
-  // 旧实现不校验——连接干净断开时半截文本被当完整结论返回（审查/裁决缺尾即假结论）。
-  let sawDone = false;
-  let finishReason = "";
-  const consume = (chunk) => {
-    buf += chunk;
-    let nl;
-    while ((nl = buf.indexOf("\n")) >= 0) {
-      if (nl > MAX_SSE_LINE_CHARS) throw new Error(`${model}: SSE 单行超过 ${MAX_SSE_LINE_CHARS} 字符上限`);
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line || line.startsWith(":")) continue;
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (payload === "[DONE]") { sawDone = true; buf = ""; break; }
-      let json;
-      try { json = JSON.parse(payload); } catch { continue; }
-      // 流内 error 帧（网关限流/内容策略中断时发送）：显式失败——否则「半截内容 + [DONE]」会被
-      // 当完整成功。code/type 只作分类，不落 error.message 原文（上游可能回显请求体片段）。
-      if (json?.error) {
-        throw Object.assign(
-          new Error(`${model}: 流内错误（${String(json.error?.code ?? json.error?.type ?? "unknown")}）`),
-          { streamIncomplete: true },
-        );
-      }
-      if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
-        finishReason = json.choices[0].finish_reason;
-      }
-      const delta = json?.choices?.[0]?.delta?.content;
-      if (typeof delta === "string" && delta) {
-        text += delta;
-      }
-    }
-    if (!sawDone && buf.length > MAX_SSE_LINE_CHARS) {
-      throw new Error(`${model}: SSE 单行超过 ${MAX_SSE_LINE_CHARS} 字符上限`);
-    }
-  };
+  const parser = createSseParser(model);
   try {
     armIdle();
     if (prefetchedSse) {
-      consume(prefetchedSse.endsWith("\n") ? prefetchedSse : `${prefetchedSse}\n`);
+      parser.push(prefetchedSse);
     } else while (true) {
       const { done, value } = await reader.read();
       if (done) {
         // 流结束：flush 解码器残留字节（末块可能切断多字节字符），否则尾部字符被静默丢弃
         const tail = decoder.decode();
-        if (tail) consume(tail);
+        if (tail) parser.push(tail);
         break;
       }
       if (Date.now() - t0 > totalMs) throw new Error(`总时长超过 ${totalMs}ms`);
       armIdle();
-      consume(decoder.decode(value, { stream: true }));
+      parser.push(decoder.decode(value, { stream: true }));
       // [DONE] 即协议终局：不等连接关闭（部分网关发完终局帧仍保持 keep-alive，
       // 旧实现会空等到 idle/total 超时并把完整结果当失败重试）
-      if (sawDone) break;
+      if (parser.sawDone) break;
     }
-    // 流结束 flush：最后一块可能不带换行（规范上 SSE 事件以 \n 结尾，但防御非规范上游丢尾包）
-    if (buf.trim().startsWith("data:")) {
-      const payload = buf.trim().slice(5).trim();
-      if (payload === "[DONE]") {
-        sawDone = true;
-      } else if (payload) {
-        let json = null;
-        try { json = JSON.parse(payload); } catch { /* 仅非法 JSON 尾包忽略；结构化 error 必须继续上抛 */ }
-        if (json) {
-          if (json?.error) {
-            throw Object.assign(
-              new Error(`${model}: 流内错误（${String(json.error?.code ?? json.error?.type ?? "unknown")}）`),
-              { streamIncomplete: true },
-            );
-          }
-          if (!finishReason && typeof json?.choices?.[0]?.finish_reason === "string") {
-            finishReason = json.choices[0].finish_reason;
-          }
-          const delta = json?.choices?.[0]?.delta?.content;
-          if (typeof delta === "string" && delta) {
-            text += delta;
-          }
-        }
-      }
-    }
+    // 流结束 flush：尾 \r / 无换行末行按末行消费，未空行收尾的事件块按 EOF 隐式边界派发
+    parser.finish();
   } finally {
     cleanup();
     if (reader) try { await reader.cancel(); } catch { /* 已结束则忽略 */ }
   }
 
+  // text 为本次尝试局部累计（error 帧抛错即随本次 attemptOnce 栈销毁，重试不复用半截文本）
+  const text = parser.getText();
+  const finishReason = parser.finishReason;
+  const sawDone = parser.sawDone;
   // 已正常收尾但输出被预算/内容策略截断：即使正文为空也先按截断处理，避免空响应误判触发同模型重试。
   if (TRUNCATING_FINISH_REASONS.has(finishReason)) {
     throw Object.assign(
@@ -1013,6 +1126,17 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
       new Error(`${model}: 流提前结束（已收 ${text.length} 字符，未见 finish_reason/[DONE]）——疑似链路断流`),
       { streamIncomplete: true },
     );
+  }
+  // 仅 [DONE] 无 finish_reason：保留 sawDone||finishReason 放行合同，新增观测遥测。
+  // 放在空响应/截断/断流判定之后：仅 [DONE] 的空响应只记 ask_fail(empty_response)，不误记正常完成观测。
+  if (sawDone && !finishReason) {
+    await logAskEvent({
+      action: "done_without_finish_reason",
+      model,
+      status: null,
+      doneWithoutFinishReason: true,
+      elapsedMs: Date.now() - t0,
+    });
   }
   return text;
 }
@@ -1373,4 +1497,7 @@ export const _test = {
   // 配置缓存隔离（scripts/test-hx-client-resilience.mjs 消费）：生产代码不得调用。
   resetCfgCache() { cfgCache = null; cfgCacheAt = 0; singleModelCache = ""; },
   singleModel() { return singleModelCache; },
+  // SSE 事件块解析器（scripts/test-stream-integrity.mjs 随机切分/限额/性能断言消费；生产代码不得调用）
+  createSseParser,
+  sseLimits: { maxChars: MAX_SSE_LINE_CHARS, maxDataLines: MAX_SSE_DATA_LINES },
 };

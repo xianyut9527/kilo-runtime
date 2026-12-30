@@ -64,7 +64,7 @@
 //     同代码版本下 todo/pending 措辞变化不重烧（F2 反重烧），代码素材变化仍必然换键。
 // 一键禁用：KILO_QG_DISABLE=1（精确值 1）临时停用全部 quality-gate 钩子；宿主删除变量并重启后恢复；禁用态每进程 stderr 告警一次。
 
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -275,7 +275,7 @@ function bucketOf(input) {
     sessions.set(id, s);
     return s;
   }
-  s = { commands: [], reads: [], lastTodos: [], edited: new Set(), fileChecks: new Map(), highRisk: new Set(), dualReviewed: false, dualReviewedAtCodeEditV: 0, planReviewed: false, reviewPending: null, reviewRounds: 0, editVersion: 0, codeEditV: 0, reviewBudgetUntil: 0, reviewBudgetCodeEditV: 0, exitContractWarned: false, sleepWarned: false, pendingDiags: new Set(), diagTimer: null, diagBusy: false, diagNotes: new Map(), reviewCache: null, reviewInFlight: null, reviewStarting: false, reviewGen: 0, reviewFailedAtCodeEditV: 0, reviewFailedAtRound: 0, reviewFailedCount: 0, reviewLastOutcome: null, driftChecked: false, highRiskDelegated: false, delegated: [], degradations: [], lastStaleCheck: 0, exitNudges: 0, exitNudgeAt: 0, exitNudgeFp: "", exitGateCapped: false, exitGateInFlight: false, noListNudged: false, lastStatus: "", exitCheckTimer: null, childUnsettled: new Map(), childReg: "", parentIDCache: undefined };
+  s = { commands: [], reads: [], lastTodos: [], edited: new Set(), scratchEdited: new Set(), scratchEditCount: 0, cmdCount: 0, exitUnknownCount: 0, cmdStatsFlushed: 0, exitStatsFlushed: 0, fileChecks: new Map(), highRisk: new Set(), dualReviewed: false, dualReviewedAtCodeEditV: 0, planReviewed: false, reviewPending: null, reviewRounds: 0, editVersion: 0, codeEditV: 0, reviewBudgetUntil: 0, reviewBudgetCodeEditV: 0, exitContractWarned: false, sleepWarned: false, pendingDiags: new Set(), diagTimer: null, diagBusy: false, diagNotes: new Map(), completedForDiagV: 0, sid: id, createdAt: Date.now(), reviewCache: null, reviewInFlight: null, reviewStarting: false, reviewGen: 0, reviewFailedAtCodeEditV: 0, reviewFailedAtRound: 0, reviewFailedCount: 0, reviewLastOutcome: null, driftChecked: false, highRiskDelegated: false, delegated: [], degradations: [], lastStaleCheck: 0, exitNudges: 0, exitNudgeAt: 0, exitNudgeFp: "", exitGateCapped: false, exitGateInFlight: false, noListNudged: false, lastStatus: "", exitCheckTimer: null, childUnsettled: new Map(), childReg: "", parentIDCache: undefined };
   sessions.set(id, s);
   if (sessions.size > MAX_SESSIONS) {
     // LRU 驱逐前清理挂起的定时器：否则回调会在已脱离 Map 的会话对象上空跑 tsc / 空注入门禁
@@ -350,17 +350,38 @@ function outputShowsFailure(text) {
   return OUTPUT_FAILURE_RE.test(String(text ?? ""));
 }
 
+// 验证/遮蔽/逃生标志判定（P0-1）：优先读 rememberCommand 在完整原文上预计算的布尔字段
+// （v/m/sk/ra，防 500 字符预览截断尾部）；旧字符串夹具回退 cmdText 纯函数判定（兼容存量测试）。
+function cmdIsVerify(c) {
+  if (c && typeof c === "object" && typeof c.v === "boolean") return c.v;
+  return isVerifyCmd(cmdText(c));
+}
+function cmdExitMasked(c) {
+  if (c && typeof c === "object" && typeof c.m === "boolean") return c.m;
+  return exitMasked(cmdText(c));
+}
+
 function rememberCommand(s, cmd, exit, editV, failedText = false) {
+  const rawCmd = String(cmd ?? "");
   if (exit === undefined && !s.exitContractWarned) {
-    // 防御日志（每会话一次，防刷屏也不永久静默）：钩子契约未采集到退出码
-    // （调用方漏传参或 Kilo 结果无此信息）——该命令走「未知 → 降级旧口径」路径，
-    // 静默削弱需在此留下排查线索
+    // 防御日志（每会话一次）：钩子契约未采集到退出码，该命令走「未知 → 降级旧口径」路径
     s.exitContractWarned = true;
-    console.error(`${TAG} exit code unavailable from hook contract（${failedText ? "输出命中失败标记，按失败拦截" : "层 2 降级旧口径放行"}）: ${scrubCommand(cmd).slice(0, 80)}`);
+    console.error(`${TAG} exit code unavailable from hook contract（${failedText ? "输出命中失败标记，按失败拦截" : "层 2 降级旧口径放行"}）: ${scrubCommand(rawCmd).slice(0, 80)}`);
   }
-  const entry = { cmd: scrubCommand(cmd), exit, editV };
-  if (failedText === true) entry.failedText = true;
-  s.commands.push(entry);
+  // 预计算只认完整未脱敏原文（脱敏仅影响入桶展示文本，不影响结构判定；原文本身不落 s.commands）。
+  const sForTrust = s && typeof s === "object" ? s : undefined;
+  const verifyFn = (seg) => isVerifyCmd(seg) || isTrustedScriptSegment(seg, sForTrust);
+  const v = verifyFn(rawCmd);
+  const m = exitMaskedWith(rawCmd, verifyFn);
+  const sk = echoMarkerHit(rawCmd, VERIFY_SKIP_PAYLOAD_RE), ra = echoMarkerHit(rawCmd, REVIEW_ACCEPT_PAYLOAD_RE);
+  const entry: Record<string, any> = { cmd: scrubCommand(rawCmd), exit, editV, v, m, sk, ra };
+  if (s && typeof s === "object") {
+    s.cmdCount = (s.cmdCount ?? 0) + 1;
+    if (exit === undefined) s.exitUnknownCount = (s.exitUnknownCount ?? 0) + 1;
+    // exit 缺失遥测落盘节流：每满 32 条命令增量写一次，只统计分布，不改变 exit===undefined 判定语义。
+    if (s.cmdCount - (s.cmdStatsFlushed ?? 0) >= 32) flushExitTelemetry(s);
+  }
+  if (failedText === true) entry.failedText = true; s.commands.push(entry);
   if (s.commands.length > MAX_COMMANDS) s.commands.shift();
   // 行为纪律记账（体检 2026-10-07 闭环，纯提醒不拦截、不进任何门禁）：裸 Start-Sleep
   // 轮询是 7 天实测 700 次/288min 的最大单类墙钟浪费（kilo.db 分期实测；2026-10-06
@@ -479,7 +500,7 @@ function normalizeShellWrappers(raw) {
     if (text === before) break;
   }
   return text.replace(
-    /((?:node|bun|deno|python[0-9.]*)(?:\.exe)?\s+(?:--[\w=./-]+\s+)*)(["'])([^"'\s]+\.(?:mjs|cjs|js|ts|tsx|py))\2/gi,
+    /((?:node|bun|deno|python[0-9.]*)(?:\.exe)?\s+(?:--[\w=./-]+\s+)*|(?:pwsh|powershell)(?:\.exe)?\s+(?:-NoProfile\s+|-NonInteractive\s+|-ExecutionPolicy\s+\w+\s+)*-File\s+)(["'])([^"'\s]+\.(?:mjs|cjs|js|ts|tsx|py|ps1))\2/gi,
     "$1$3",
   );
 }
@@ -523,13 +544,18 @@ function pipefailEnabled(prefix) {
   return enabled;
 }
 function exitMasked(cmd) {
+  return exitMaskedWith(cmd, isVerifyCmd);
+}
+// 与 exitMasked 同一状态机，允许注入 verifyFn（rememberCommand 预计算时把白名单脚本一并
+// 视为验证命令，避免 `node scripts/verify-x.mjs; git status` 因后段非 verify 而漏判串联遮蔽）。
+function exitMaskedWith(cmd, verifyFn) {
   let c = stripShellQuotes(normalizeShellWrappers(cmd));
   // 尾随 `exit $?`（分号/换行分隔）忠实保留紧邻前句退出码：等价于分析前句本身。
   const qTail = /(?:;|\r\n|\r|\n)\s*exit\s+\$\?\s*$/i.exec(c);
   if (qTail) c = c.slice(0, qTail.index);
   // 独立后台 &（排除 &&、>&、<&、&>、2>&1 等重定向）会把验证命令放后台，
   // 进程整体退出码不反映验证结果，存在验证命令时一律判遮蔽。
-  if (/(?<![&<>])&(?![&>])/.test(c) && isVerifyCmd(c)) return true;
+  if (/(?<![&<>])&(?![&>])/.test(c) && verifyFn(c)) return true;
   // || 失败侧续接：仅 false / exit $? / exit N（N≠0）忠实传播失败；
   // 其余形态（|| true / || : / || echo / || exit 0 / Write-Host / 代码块 / 行尾悬挂 ||）
   // 都可能把失败吞成 0，默认判遮蔽（不再只认白名单尾段）。
@@ -551,7 +577,7 @@ function exitMasked(cmd) {
     const beforeExit = c.slice(0, tailExit.index);
     const beforeSegs = commandSegments(beforeExit);
     const source = beforeSegs[beforeSegs.length - 1] ?? "";
-    const earlierVerify = beforeSegs.slice(0, -1).some((seg) => isVerifyCmd(seg));
+    const earlierVerify = beforeSegs.slice(0, -1).some((seg) => verifyFn(seg));
     const pipeParts = source.split(/(?<!\|)\|(?!\|)/);
     // 注意：Select-Object 仅在 -Last 形态豁免——实测 -Last 读取完整管道并保留原生命令
     // $LASTEXITCODE；-First/-TotalCount 会提前截断管道导致子进程 exit 3 被吞成空/0。
@@ -563,13 +589,13 @@ function exitMasked(cmd) {
         return psTailRe.test(x) || psSelectLastRe.test(x);
       })
       : true;
-    if (isVerifyCmd(source)) {
+    if (verifyFn(source)) {
       if (earlierVerify) return true;
       if (tailAllPs) return false;
       // 尾段含原生命令/非白名单但 pipefail 已启用：管道失败仍由 exit $LASTEXITCODE 传播。
       if (pipeParts.length > 1 && pipefailEnabled(beforeExit)) return false;
       // 其余情况继续走下方串联/管道检查判遮蔽。
-    } else if (isVerifyCmd(beforeExit)) {
+    } else if (verifyFn(beforeExit)) {
       // $LASTEXITCODE 来自非验证尾段：前面即使跑过验证，失败也会被尾段退出码吞掉
       // （如 `npm test; git status; exit $LASTEXITCODE`）。
       return true;
@@ -580,7 +606,7 @@ function exitMasked(cmd) {
   // 其他任何尾段（git status / npm run lint / cd .. / Write-Host / 变量语句…）默认遮蔽。
   const allSegs = commandSegments(c);
   if (allSegs.length > 1) {
-    const verifyFlags = allSegs.map((seg) => isVerifyCmd(seg));
+    const verifyFlags = allSegs.map((seg) => verifyFn(seg));
     if (verifyFlags.some(Boolean)) {
       const lastVerify = verifyFlags[verifyFlags.length - 1];
       const earlierVerify = verifyFlags.slice(0, -1).some(Boolean);
@@ -598,23 +624,20 @@ function exitMasked(cmd) {
   return false;
 }
 
-// 验证命令文本归一：先剥 heredoc 主体再剥引号字面量——commit 消息/多行字符串里的
-// `npm test` 字样不是真实验证命令，不得算已验证（2026-12-23 查漏：层 2 假绿）。
+// 验证命令文本归一：先剥 heredoc 再剥引号——commit 消息/多行字符串里的 `npm test` 字样不算已验证（2026-12-23 查漏假绿）。
+function stripHeredocs(raw) {
+  // 剥 PS 块注释 <#...#>/here-string 与 bash heredoc（<<- 容前导制表符；定界符可含连字符/点号）；第5轮：
+  // 起始行不吃同行后续 <<（多 heredoc 逐个消解）；未闭合/缩进错位终止的 heredoc 其后全剥（body 不可执行，fail-closed）。
+  const t = String(raw ?? "").replace(/<#[\s\S]*?#>/g, "\n").replace(/@(['"])[^\n]*\n[\s\S]*?\n\1@(?=\s*(?:\r?\n|$))/g, "\n")
+    .replace(/<<-\s*(['"]?)([A-Za-z_][\w.-]*)\1(?:(?!<<)[^\n])*\n[\s\S]*?\n\t*\2(?=\s*(?:\n|$))/g, "\n").replace(/<<\s*(['"]?)([A-Za-z_][\w.-]*)\1(?:(?!<<)[^\n])*\n[\s\S]*?\n\2(?=\s*(?:\n|$))/g, "\n");
+  const i = maskShellText(t).search(/(?<!<)<<(?!<)/); return i < 0 ? t : t.slice(0, i) + "\n";
+}
 function verifyCommandText(c) {
-  const raw = String(c ?? "");
-  // 文本载体剥离：PowerShell 块注释 <#...#>、PowerShell here-string（@'...'@ / @"..."@）、
-  // bash heredoc（<<- 允许终止词前导制表符；定界符可含连字符/点号，bash 允许）。
-  const noHere = raw
-    .replace(/<#[\s\S]*?#>/g, "\n")
-    .replace(/<<-\s*(['"]?)([A-Za-z_][\w.-]*)\1[^\n]*\n[\s\S]*?\n\t*\2(?=\s*(?:\n|$))/g, "\n")
-    .replace(/<<\s*(['"]?)([A-Za-z_][\w.-]*)\1[^\n]*\n[\s\S]*?\n\2(?=\s*(?:\n|$))/g, "\n")
-    .replace(/@(['"])[^\n]*\n[\s\S]*?\n\1@(?=\s*(?:\r?\n|$))/g, "\n");
-  return stripShellQuotes(normalizeShellWrappers(noHere));
+  return stripShellQuotes(normalizeShellWrappers(stripHeredocs(c)));
 }
 function isVerifyCmd(c) {
   const s = verifyCommandText(c);
-  // 分段逐段判定：前段空跑（--collect-only 等）不得污染后段真实验证命令；
-  // 分隔符与 VERIFY_CMD_RE 动词位口径一致（; && || 换行 + 独立后台 &，排除 &&/>&/<&/&>）。
+  // 分段逐段判定：前段空跑（--collect-only 等）不得污染后段真实验证；分隔符与 VERIFY_CMD_RE 动词位口径一致。
   return s.split(/\r?\n|\r|&&|\|\||;|(?<![&<>])&(?![&>])/).some((seg) => {
     const x = seg.trim();
     return !!x && VERIFY_CMD_RE.test(x) && !VERIFY_NOOP_RE.test(x);
@@ -631,7 +654,7 @@ function verifyScan(s) {
   const cmds = s.commands ?? [];
   for (let i = cmds.length - 1; i >= 0; i--) {
     const c = cmds[i];
-    if (!isVerifyCmd(cmdText(c))) continue;
+    if (!cmdIsVerify(c)) continue;
     return { idx: i, entry: c };
   }
   return null;
@@ -645,14 +668,14 @@ function hasRanVerify(s) {
   const curV = s.codeEditV ?? 0;
   for (let i = cmds.length - 1; i >= 0; i--) {
     const c = cmds[i];
-    if (!isVerifyCmd(cmdText(c))) continue;
+    if (!cmdIsVerify(c)) continue;
     // 降级放行同样必须绑定当前代码版本：旧测试/旧失败不能给后续编辑背书。
     // 生产记录均由 rememberCommand 写入数值 editV；旧字符串/缺版本只作历史证据，不作豁免。
     if (typeof c !== "object" || c.editV !== curV) continue;
     // 查漏补缺二轮（2026-10-16）：遮蔽判定不问记录形态/exit——`npm test || true` 的
     // 遮蔽文本本身就意味着 exit 恒 0 不可信；exit 未知（契约落空）或旧字符串形态
     // 不能让遮蔽借「未知」通道重新变成降级放行依据（原实现只挡「对象+exit 已知+遮蔽」）
-    if (exitMasked(cmdText(c))) continue;
+    if (cmdExitMasked(c)) continue;
     if (c.failedText === true) continue; // 输出失败标记（exit 未知）不得走降级放行
     return true;
   }
@@ -666,15 +689,15 @@ function hasVerified(s) {
   // 「成功验证在前、遮蔽命令在后」的合法情形——遮蔽命令不构成可信负证据）
   let lastFreshPassIdx = -1;
   (s.commands ?? []).forEach((c, i) => {
-    if (typeof c !== "object" || !isVerifyCmd(cmdText(c))) return;
-    if (c.exit !== 0 || c.failedText === true || exitMasked(cmdText(c))) return;
+    if (typeof c !== "object" || !cmdIsVerify(c)) return;
+    if (c.exit !== 0 || c.failedText === true || cmdExitMasked(c)) return;
     if (c.editV !== undefined && c.editV >= curV) lastFreshPassIdx = i;
   });
   if (lastFreshPassIdx < 0) return false;
   // 但新鲜通过之后不得再出现明确失败（exit 非 0 或 exit 未知命中失败标记，且无遮蔽）
   return !(s.commands ?? []).slice(lastFreshPassIdx + 1).some((c) => {
-    if (typeof c !== "object" || !isVerifyCmd(cmdText(c))) return false;
-    if (exitMasked(cmdText(c))) return false;
+    if (typeof c !== "object" || !cmdIsVerify(c)) return false;
+    if (cmdExitMasked(c)) return false;
     return (typeof c.exit === "number" && c.exit !== 0) || (c.exit === undefined && c.failedText === true);
   });
 }
@@ -685,7 +708,7 @@ function verifyFailureOf(s) {
   const curV = s.codeEditV ?? 0;
   let last = null;
   for (const c of s.commands ?? []) {
-    if (typeof c !== "object" || !isVerifyCmd(cmdText(c))) continue;
+    if (typeof c !== "object" || !cmdIsVerify(c)) continue;
     if (c.editV === undefined || c.editV < curV) continue;
     const exitFail = typeof c.exit === "number" && c.exit !== 0;
     const textFail = c.exit === undefined && c.failedText === true;
@@ -726,7 +749,7 @@ function backgroundVerifyUpdate(s, args, output) {
   const statusCmd = /^\s*command:\s*(.+?)\s*$/m.exec(text)?.[1] ?? "";
   const tracked = id ? map.get(id) : null;
   const command = action === "monitor" ? (cmdArg || statusCmd) : (tracked?.command || cmdArg || statusCmd);
-  if (!command || !isVerifyCmd(command)) return;
+  if (!command || (!isVerifyCmd(command) && !isTrustedScriptVerifyCmd(command, s))) return;
   const exit = exitCodeOf(output);
   const failMark = exit === undefined && outputShowsFailure(text);
   const editV = action === "monitor" ? (s.codeEditV ?? 0) : (tracked?.editV ?? (s.codeEditV ?? 0));
@@ -744,7 +767,16 @@ function rememberEdit(s, p) {
   if (typeof p !== "string" || !p) return;
   s.edited.add(p);
   s.editVersion = (s.editVersion ?? 0) + 1; // 层 3 闭环：编辑计数（所有文件），审查后有无修复靠它判定
-  if (isVerifyTrackedFile(p)) s.codeEditV = (s.codeEditV ?? 0) + 1; // 层 2 验证新鲜度：只数代码文件（系统临时目录探针除外），验证后改文档不作废
+  if (isVerifyTrackedFile(p)) {
+    s.codeEditV = (s.codeEditV ?? 0) + 1; // 层 2 验证新鲜度：只数代码文件（系统临时目录探针除外），验证后改文档不作废
+  } else if (isCodeFile(p)) {
+    // Temp-only 独立跟踪（2026-12-29 P0-1）：临时探针不进 codeEditV，也不混同普通文档编辑——
+    // 单独累计 scratchEdited/scratchEditCount 供审计观测「本会话只写了临时探针」。
+    if (!s.scratchEdited) s.scratchEdited = new Set();
+    s.scratchEdited.add(p);
+    if (s.scratchEdited.size > MAX_EDITED) s.scratchEdited.delete(s.scratchEdited.values().next().value);
+    s.scratchEditCount = (s.scratchEditCount ?? 0) + 1;
+  }
   if (s.edited.size > MAX_EDITED) s.edited.delete(s.edited.values().next().value);
 }
 
@@ -807,9 +839,9 @@ function underDir(file, dir) {
 }
 function isScratchFile(f) {
   if (!projectRoot) return false; // 仓库根不可得 → 一律不豁免（fail-closed：宁可多催办，不可漏记账）
-  if (underDir(f, projectRoot)) return false; // 仓库内文件永不豁免
-  if (deployRoots().some((r) => underDir(f, r))) return false; // 部署目录永不豁免（含其位于临时目录内的情形）
-  return TMP_ROOTS.some((r) => underDir(f, r));
+  let rf = String(f ?? ""); try { rf = fs.realpathSync.native(rf); } catch { try { rf = path.join(fs.realpathSync.native(path.dirname(rf)), path.basename(rf)); } catch { } }
+  if ([projectRoot, ...deployRoots()].some((r) => underDir(f, r) || underDir(rf, r))) return false; // 仓库/部署目录永不豁免（含经 Temp junction/symlink 别名访问）
+  return TMP_ROOTS.some((r) => underDir(f, r) || underDir(rf, r));
 }
 
 function isCodeFile(f) {
@@ -818,35 +850,132 @@ function isCodeFile(f) {
 }
 
 // 层 2 验证新鲜度专用：代码文件且不在系统临时目录（临时探针不该作废刚跑过的验证）。
-// **只用于 codeEditV 记账**——codeEditsOf/reviewSubject 仍走纯后缀 isCodeFile，
-// 审查素材与「仓库外路径不进 diff」的既有口径不得因本豁免而变（2026-12-29 回归实证：改 isCodeFile 会打红 20 条审查素材用例）。
+// 同样用于层 2 交付门禁的 codeEditsOf（Temp-only 探针不应触发层 2 催办，2026-12-29 P0-1）；
+// **不改 isCodeFile 本身**——reviewSubject/审查素材仍走纯后缀 isCodeFile + inRepo 过滤，
+// 既有审查素材口径不变（2026-12-29 回归实证：改 isCodeFile 会打红审查素材用例）。
 function isVerifyTrackedFile(f) {
   return isCodeFile(f) && !isScratchFile(f);
 }
 
-// 显式跳过登记：`echo "verify-skipped: 原因"`（逃生门——跳过必须显式且可审计，不许静默）。
-// 2026-10-16 收紧：只认 echo 动词位（命令开头或 ; | & 之后）。此前裸子串匹配，
-// `grep verify-skipped: plugin/` 这类只是查找字面量的命令也会获得跳过豁免，绕过层 2。
-const VERIFY_SKIP_RE = /(?:^|[;|&])\s*echo\b[^\n]*verify-skipped\s*:/i;
+// ── 白名单验证脚本（2026-12-29 P0-1）────────────────────────────
+// 补齐真实验证入口（仓库内 verify-*.mjs / audit-*.mjs / pwsh -File verify-*.ps1|audit-*.ps1），严格 fail-closed：
+// 单段 node|pwsh 动词位（node flag 仅安全白名单，禁 -e/-c/--import/--require/--loader/管道/重定向/命令替换）；
+// 脚本名 verify*/audit-*、realpath 在仓库根内、git 索引标志普通 H 且工作区/暂存区无脏改、内容 sha1 缓存且不在本会话 s.edited。
+const TRUSTED_GIT_CACHE = new Map(); // key -> { ok, exp }（按内容 sha1 失效，上限 256 条）
+function normPathKey(p) {
+  const s = String(p ?? "").replace(/[\\/]+/g, "/");
+  return process.platform === "win32" ? s.toLowerCase() : s;
+}
+function resolveScriptPath(rawPath, root) {
+  let p = String(rawPath ?? "").trim();
+  if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) p = p.slice(1, -1);
+  if (!p) return null;
+  if (process.platform === "win32" && /^\/[a-zA-Z]\//.test(p)) p = `${p[1]}:${p.slice(2)}`;
+  return path.resolve(root, p);
+}
+function isGitTrackedFile(realRoot, absPath) {
+  let hash = ""; try { hash = createHash("sha1").update(fs.readFileSync(absPath)).digest("hex"); } catch { return false; }
+  const ck = `${realRoot}\0${absPath}\0${hash}`, hit = TRUSTED_GIT_CACHE.get(ck);
+  if (hit && hit.exp > Date.now()) return hit.ok;
+  let ok = false; // 第5轮：GIT_LITERAL_PATHSPECS + 输出精确等值——父目录含 [?* 等 glob 元字符时不得借同名跟踪文件蒙混
+  try {
+    const rel = path.relative(realRoot, absPath).split(path.sep).join("/"), opts: any = { cwd: realRoot, stdio: ["ignore", "pipe", "ignore"], timeout: 2000, windowsHide: true, encoding: "utf8", env: { ...process.env, GIT_LITERAL_PATHSPECS: "1" } };
+    const lv = String(execFileSync("git", ["ls-files", "-v", "-z", "--", rel], opts) ?? "");
+    ok = lv === `H ${rel}\0` && String(execFileSync("git", ["status", "--porcelain", "--untracked-files=no", "--", rel], opts) ?? "").trim() === "";
+  } catch { ok = false; }
+  if (TRUSTED_GIT_CACHE.size >= 256) TRUSTED_GIT_CACHE.delete(TRUSTED_GIT_CACHE.keys().next().value);
+  TRUSTED_GIT_CACHE.set(ck, { ok, exp: Date.now() + 30_000 });
+  return ok;
+}
+const SAFE_NODE_FLAG_RE = /^--(?:experimental-strip-types|no-warnings|enable-source-maps|test|max-old-space-size=\d+)$/i;
+function extractWhitelistedScriptPath(seg) {
+  const x = String(seg ?? "").trim();
+  if (!x || x.includes("|") || /\$\(|`/.test(x)) return null;
+  if (/[<>()]/.test(maskShellText(stripHeredocs(x)))) return null; // 引号外重定向/进程替换/子壳
+  // node 脚本：flag 仅安全白名单；脚本后允许普通参数（禁 shell 控制符/重定向/命令替换）。
+  const mNode = /^(?:node|bun)(?:\.exe)?\s+((?:--[\w=./-]+\s+)*)("[^"]+\.(?:mjs|cjs|js)"|'[^']+\.(?:mjs|cjs|js)'|[^\s;&|]+\.(?:mjs|cjs|js))(?:\s+[^;&|]*)?$/i.exec(x);
+  if (mNode) {
+    const flags = mNode[1].trim();
+    if (flags && !flags.split(/\s+/).every((f) => SAFE_NODE_FLAG_RE.test(f))) return null;
+    const base = path.basename(mNode[2].replace(/^["']|["']$/g, ""));
+    return /^(?:verify(?:[-_][\w.-]+)?|audit[-_][\w.-]+)\.(?:mjs|cjs|js)$/i.test(base) ? mNode[2] : null;
+  }
+  const mPs = /^(?:pwsh|powershell)(?:\.exe)?\s+(?:-NoProfile\s+|-NonInteractive\s+|-ExecutionPolicy\s+(?:Bypass|Restricted|AllSigned|RemoteSigned|Undefined|Default)\s+)*-File\s+("[^"]+\.ps1"|'[^']+\.ps1'|[^\s;&|]+\.ps1)(?:\s+[^;&|]*)?$/i.exec(x);
+  if (!mPs) return null;
+  const psBase = path.basename(mPs[1].replace(/^["']|["']$/g, ""));
+  return /^(?:verify(?:[-_][\w.-]+)?|audit[-_][\w.-]+)\.ps1$/i.test(psBase) ? mPs[1] : null;
+}
+// s 可传会话桶（读 s.rootDir/s.edited）或直接 { root, edited }（测试/无会话纯判定）；校验失败一律 null。
+function trustedScriptPath(seg, s) {
+  try {
+    const root = String(s?.rootDir || s?.root || projectRoot || "").trim();
+    if (!root) return null;
+    const noHeredoc = normalizeShellWrappers(stripHeredocs(String(seg ?? ""))).trim();
+    // 单段白名单动词：extractWhitelistedScriptPath 已拒引号外控制符与参数内 ;&|，保留引号内路径不被 stripShellQuotes 置空
+    if (commandSegments(noHeredoc).length !== 1 || VERIFY_NOOP_RE.test(noHeredoc)) return null;
+    const scriptArg = extractWhitelistedScriptPath(noHeredoc);
+    if (!scriptArg) return null;
+    const resolved = resolveScriptPath(scriptArg, root);
+    if (!resolved) return null;
+    const realRoot = fs.realpathSync(root), realScript = fs.realpathSync(resolved);
+    if (!underDir(realScript, realRoot)) return null;
+    const st = fs.statSync(realScript);
+    if (!st.isFile() || (Number.isFinite(s?.createdAt) && st.mtimeMs > s.createdAt)) return null; // 会话期经 shell 改写/自恢复的脚本（mtime 晚于会话起始）不作可信
+    const editedSet = s?.edited instanceof Set ? s.edited : (s?.editedSet instanceof Set ? s.editedSet : null);
+    if (editedSet?.size > 0) {
+      const k1 = normPathKey(realScript), k2 = normPathKey(resolved);
+      for (const e of editedSet) {
+        const ep = String(e ?? "");
+        if (normPathKey(ep) === k1 || normPathKey(path.resolve(root, ep)) === k2 || normPathKey(ep) === k2) return null;
+        try { if (normPathKey(fs.realpathSync(ep)) === k1) return null; } catch { }
+      }
+    }
+    return isGitTrackedFile(realRoot, realScript) ? realScript : null;
+  } catch { return null; }
+}
+const isTrustedScriptSegment = (seg, s) => !!trustedScriptPath(seg, s), isTrustedScriptVerifyCmd = (cmd, s) => isTrustedScriptSegment(cmd, s);
 
-function markerCommandHit(re, c) {
-  return re.test(cmdText(c));
+// 显式跳过登记：`echo "verify-skipped: 原因"`（逃生门——跳过必须显式且可审计，不许静默）。
+// 只认动词位 echo 参数段 payload：注释/引号/heredoc 内文本与 &&/||/then 等条件链式均不算（防未执行分支伪造）。
+const VERIFY_SKIP_PAYLOAD_RE = /verify-skipped\s*:/i;
+const ECHO_CMD_AT_RE = /(?:^|[;(\r\n]|(?<!\|)\|(?!\|)|(?<![&<>])&(?![&>]))\s*echo\b/gi;
+function maskShellText(raw, keepQuotes) { // 长度保持掩码：注释词首扩展至 shell 元字符（# 换 ";" 作段边界）；keepQuotes 保留引号内容仅掩注释
+  return String(raw ?? "").replace(/"(?:\\.|`.|[^"\\])*"|'(?:''|[^'])*'|(^|[\s;|&()<>])(#[^\r\n]*)/g, (m, pre) => pre !== undefined ? pre + (keepQuotes ? " " : ";") + " ".repeat(m.length - pre.length - 1) : (keepQuotes ? m : " ".repeat(m.length)));
+}
+function echoMarkerHit(raw, payloadRe) {
+  // 第5/7/8轮加固：悬挂续行拼回同一逻辑行；控制流关键字/函数定义体一律拒；转义括号不弹栈；`(` 仅真命令位视为独立子壳；`'\''`/ANSI-C `\'` 掩码错位整拒；子壳/分组体内 echo 一律拒；`\;`/`;;`/行首裸 `;` 伪命令位拒。
+  const rawSrc = stripHeredocs(String(raw ?? "")).replace(/\\[ \t]*(?:\r?\n)+[ \t]*/g, " ").replace(/(\|\||&&|\|)[ \t]*(?:\r?\n)+[ \t]*/g, "$1 "), src = maskShellText(rawSrc, true), masked = maskShellText(rawSrc), re = new RegExp(ECHO_CMD_AT_RE.source, "gi");
+  if (/\\'/.test(rawSrc)) return false;
+  if (/(?:^|[;&|(\r\n])\s*(?:if|then|elif|else|fi|while|until|for|do|done|foreach|case|esac|switch|try|catch|function|filter)\b(?![\w-])|(?:^|[;&|(\r\n])\s*[A-Za-z_][\w.-]*\s*\(\s*\)\s*[\{(]/i.test(masked)) return false;
+  for (let m; (m = re.exec(masked)) !== null;) {
+    if (masked[m.index] === "(" && !/^\s*$|[\r\n]$|(?<=[^\s\\;]);$/.test(masked.slice(0, m.index).replace(/[ \t]+$/, ""))) continue; // 拒 `&& (`/`|| (`/参数位后的 `(echo` 与 `\;`/`;;`/行首裸 `;` 伪命令位（echo 实际未执行/语法错误）
+    const stk = []; let bt = false; for (let k = 0; k < m.index; k++) { const ch = masked[k]; if (ch === "`") bt = !bt; else if (ch === "(" && masked[k - 1] !== "\\") stk.push(true); else if (ch === "{" && /[\s;|&(\r\n]/.test(masked[k - 1] ?? "\n")) stk.push(true); else if ((ch === ")" || ch === "}") && masked[k - 1] !== "\\" && masked[k - 1] !== "`") stk.pop(); }
+    if (bt || stk.length > 0) continue;
+    let end = m.index + m[0].length; while (end < masked.length && !/[;\r\n|&<>]/.test(masked[end])) end++; const tail = masked.slice(end).trim();
+    if (payloadRe.test(src.slice(m.index + m[0].length, end)) && (!tail || /^(?:[;\r\n]|&&)/.test(tail))) return true;
+  }
+  return false;
+}
+
+function markerCommandHit(re, flagKey, c) {
+  if (c && typeof c === "object" && typeof c[flagKey] === "boolean") return c[flagKey];
+  return echoMarkerHit(cmdText(c), re);
 }
 
 // 逃生标记只豁免登记时的代码版本；后续代码编辑必须重新验证/登记。
 // 会话桶由 rememberCommand 写入 editV，不跨会话持久化。无版本旧形态仅在 codeEditV=0
 // 的兼容测试中保留语义；一旦已有代码编辑，缺失/旧版本标记一律不作生产豁免。
-function hasCurrentMarker(s, re) {
+function hasCurrentMarker(s, re, flagKey) {
   const curV = s?.codeEditV ?? 0;
   return (s?.commands ?? []).some((c) => {
-    if (!markerCommandHit(re, c)) return false;
+    if (!markerCommandHit(re, flagKey, c) || (c && typeof c === "object" && ((c.exit !== undefined && c.exit !== null && c.exit !== 0) || (c.exit === undefined && c.failedText === true)))) return false;
     if (typeof c !== "object" || c.editV === undefined) return curV === 0;
     return c.editV === curV;
   });
 }
 
 function hasSkipMarker(s) {
-  return hasCurrentMarker(s, VERIFY_SKIP_RE);
+  return hasCurrentMarker(s, VERIFY_SKIP_PAYLOAD_RE, "sk");
 }
 
 // 代码已有改动时，出口是否仍缺验证结论。显式 skip 是当前版本的合法豁免；
@@ -1690,7 +1819,7 @@ async function settleReviewOutcome(s, verdict, subjectKey, output, bindCodeEditV
   } else {
     s.dualReviewed = true;
     s.dualReviewedAtCodeEditV = bv; // C1 修复：通过裁决绑定审查启动时版本，审查期间新编辑后重审
-    s.reviewPending = null;
+    s.reviewPending = null; noteGateStats({ reviewPasses: 1 }); // 审查通过结算计数（与 reviewRoundsTotal 配对算必修率）
     // 轮次按「连续失败链」计数：通过即闭环，后续交付重新从第 1 轮起算——
     // 不重置会让「历史上失败过 1 轮 + 本轮失败」直接撞 MAX_REVIEW_ROUNDS 上限放行。
     s.reviewRounds = 0;
@@ -1808,10 +1937,10 @@ function probeStaleDeploy(s) {
 const MAX_REVIEW_ROUNDS = 2; // 自动审查轮次上限：超限放行并回注残余项（升级人工），防死循环烧钱
 const MAX_REVIEW_FAILURES = 2; // inconclusive/执行异常连续失败上限：停止自动重审并阻断到显式接受/人工补审
 // 2026-10-16 收紧：同 verify-skipped，只认 echo 动词位（防 rg/grep 字面量误获接受语义）
-const REVIEW_ACCEPT_RE = /(?:^|[;|&])\s*echo\b[^\n]*review-accepted\s*:/i;
+const REVIEW_ACCEPT_PAYLOAD_RE = /review-accepted\s*:/i;
 
 function hasAcceptMarker(s) {
-  return hasCurrentMarker(s, REVIEW_ACCEPT_RE);
+  return hasCurrentMarker(s, REVIEW_ACCEPT_PAYLOAD_RE, "ra");
 }
 
 // F 修复（2026-09-26 层 3 fail-open 永久免审闭环缺口）：
@@ -2303,7 +2432,10 @@ async function waitForReview(ref) {
 }
 
 function codeEditsOf(s) {
-  return [...(s?.edited ?? [])].filter(isCodeFile);
+  // 层 2/层 3 交付口径只数 verify-tracked 代码文件（排除系统临时目录探针）：
+  // 否则 Temp-only 会话 codeEditV=0 但 codeEdits.length>0，todowrite 全完成时被层 2 误拦
+  // （P0-1 实测根因之一）。审查 diff 素材本身走 s.edited + inRepo，不受影响。
+  return [...(s?.edited ?? [])].filter(isVerifyTrackedFile);
 }
 
 // 层0 未建验收清单提醒触发条件（2026-12-27 B3 收窄）：仅在主会话有代码文件编辑时触发。
@@ -2429,11 +2561,23 @@ function gateStatsPath(env = process.env, dataDir = DATA_DIR) {
   // 由调用方用 !file 判定跳过；fileOverride 注入路径不受 DATA_DIR 影响。
   return env.KILO_GATE_STATS_FILE || (dataDir ? path.join(dataDir, "memory", "gate-stats.json") : "");
 }
+// 增量落盘 exit 缺失遥测：只累加尚未落盘的增量，s 侧游标先推进（noteGateStats 内部全 fail-open，
+// 写失败只丢本次观测样本，绝不抛错也不重复刷写）。
+function flushExitTelemetry(s) {
+  if (!s || typeof s !== "object") return;
+  const cmdDelta = Math.max(0, (s.cmdCount ?? 0) - (s.cmdStatsFlushed ?? 0));
+  const exitDelta = Math.max(0, (s.exitUnknownCount ?? 0) - (s.exitStatsFlushed ?? 0));
+  if (cmdDelta <= 0 && exitDelta <= 0) return;
+  s.cmdStatsFlushed = s.cmdCount ?? 0;
+  s.exitStatsFlushed = s.exitUnknownCount ?? 0;
+  noteGateStats({ bashCommands: cmdDelta, exitUnknown: exitDelta });
+}
+
 function noteGateStats(delta, fileOverride) {
   try {
     const file = fileOverride || gateStatsPath();
     if (!file) return;
-    let prev = {};
+    let prev: Record<string, any> = {};
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prev = parsed;
@@ -2443,9 +2587,11 @@ function noteGateStats(delta, fileOverride) {
       version: GATE_STATS_VERSION,
       degradations: num(prev.degradations) + num(delta?.degradations),
       verifySkips: num(prev.verifySkips) + num(delta?.verifySkips),
-      reviewAccepts: num(prev.reviewAccepts) + num(delta?.reviewAccepts),
+      reviewAccepts: num(prev.reviewAccepts) + num(delta?.reviewAccepts), reviewPasses: num(prev.reviewPasses) + num(delta?.reviewPasses),
       reviewRoundsTotal: num(prev.reviewRoundsTotal) + num(delta?.reviewRoundsTotal),
       reviewRoundMax: Math.max(num(prev.reviewRoundMax), num(delta?.reviewRoundMax)),
+      bashCommands: num(prev.bashCommands) + num(delta?.bashCommands),
+      exitUnknown: num(prev.exitUnknown) + num(delta?.exitUnknown),
       updatedAt: new Date().toISOString(),
     };
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -2467,10 +2613,9 @@ function noteGateStats(delta, fileOverride) {
 // →回调 ≥3（全文件，同日用户决策：人工复检返工成本高于单次自动审查，质量优先）
 // →≥3（codeEdits，2026-10-07 用户指示嫌频时改按代码文件计数而非再调数字）。
 // →≥8（codeEdits，2026-12-25：3~7 文件中型修复的四模型同步审查墙钟与直连 token 成本高于收益；highRisk 仍必审）。
-// 纯文档会话不烧审查费（层 2 同样豁免文档，口径对齐）。
-function isComplexDelivery(s, codeEdits) {
-  return (s?.highRisk?.size ?? 0) > 0 || (codeEdits?.length ?? 0) >= 8;
-}
+// 纯文档会话不烧审查费（层 2 同样豁免文档，口径对齐）；三档风险分类（2026-12-30）：explore=无代码编辑/高风险，routine=1..7 普通代码文件（层 2 定向验证），critical=高风险（含本仓门禁自身关键路径）或 ≥8 代码文件（层 2 + 自动异源审查）。
+function riskTierOf(s, codeEdits) { const hr = s?.highRisk?.size ?? 0; return hr > 0 ? "critical" : !(codeEdits?.length ?? 0) ? "explore" : (codeEdits?.length ?? 0) >= 8 ? "critical" : "routine"; }
+function isComplexDelivery(s, codeEdits) { return riskTierOf(s, codeEdits) === "critical"; }
 
 // ── todo 证据核对（层 1）──────────────────────────────────────
 // 停用词：todo 文本里的动词虚词，提取实义 token 用于与证据串匹配
@@ -2546,10 +2691,14 @@ function runCmd(cmd, args, timeoutMs, cwd) {
 // 同步改 test-quality-gate.mjs 的策略断言（防漂移）。
 // ⚠️ 信号场景：Node 子进程被信号终止时 err.code === null（signal 非空），typeof !== "number"
 // 走 true 判失败——正确，勿"优化"成 code > 1（null > 1 为 false 会漏判）。
-function diagRunFailureOf(err) {
+// tsc 5.x 语义类型错误实测返回 exit 2 且输出 `(行,列): error TSxxxx`（TS 5.9.3 实证）；未传 out 时保持 exit 2 判失败兼容；
+// 传 out 时 exit 2 有真实行列诊断即算产出，纯配置/未知选项报错（如 TS5023）或空输出崩溃仍判运行失败。
+function diagRunFailureOf(err, out) {
   if (!err) return false;
   if (typeof err.code !== "number") return true;
-  return err.code !== 0 && err.code !== 1;
+  if (err.code === 0 || err.code === 1) return false;
+  if (err.code === 2 && out !== undefined) return !/\(\d+,\d+\):\s*error TS\d+/.test(String(out));
+  return true;
 }
 
 // 委派痕迹登记（C 修复支撑）：task/agent_manager 的调用参数不落入 commands/reads/edited，
@@ -2599,14 +2748,15 @@ function runNpx(args, timeoutMs, cwd, fallbackRoot = cwd) {
 // 工具可用性一次性探测：缺失/离线环境永久跳过，不再每轮编辑烧满超时
 async function probeTool(name, root = projectRoot) {
   const key = stateKeyOf(`probe:${name}`, root);
-  if (probeByRoot.has(key)) return probeByRoot.get(key);
-  // 修复 G：eslint 走 npx eslint --version（与 tsc 同走 npx），其余直跑 <tool> --version
-  const { err } = name === "tsc" || name === "eslint"
-    ? await runNpx([name, "--version"], 8_000, root, root)
-    : await runCmd(name, ["--version"], 8_000, root);
+  if (name !== "tsc" && probeByRoot.has(key)) return probeByRoot.get(key); // tsc 纯本地 fs 探测零开销不缓存，后补依赖立即恢复
+  // tsc 只用项目本地 node_modules 入口直跑（不回落 npx，杜绝离线探测触发联网安装）；
+  // 先按 tsDir 向上 8 级找本地 tsc，找不到立即判不可用。
+  const { err } = name === "tsc"
+    ? (localTscScript(root) ? { err: null } : { err: { code: "NO_LOCAL_TSC" } })
+    : name === "eslint" ? await runNpx([name, "--version"], 8_000, root, root) : await runCmd(name, ["--version"], 8_000, root);
   const ok = !err;
-  probeByRoot.set(key, ok);
-  if (!ok) console.error(`${TAG} ${name} 不可用（探测失败），静态检查跳过该工具`);
+  if (name !== "tsc") probeByRoot.set(key, ok);
+  if (!ok) console.error(`${TAG} ${name} 不可用（本地入口探测失败），静态检查跳过该工具`);
   return ok;
 }
 
@@ -2658,40 +2808,60 @@ function fileMtime(file) {
   }
 }
 
-// 单飞：并发到达的多个编辑共享同一次 tsc 运行（--incremental 暖机秒级，失败自动降级全量）
-// tsbuildinfo 放 Kilo 数据目录按项目哈希隔离——不写进用户项目（不污染仓库/不进 git status）
-function tsbuildInfoFor(dir) {
-  const key = stateKeyOf("tsbuildinfo", dir);
+// 本地 tsc 直跑（Node ≥22 二进制优先）+ 单飞共享 + 会话级增量隔离：
+// 只找项目本地 node_modules/typescript/bin/tsc（向上最多 8 级），绝不回落 npx（防联网下载）。
+function localTscScript(fromDir) {
+  let d = path.resolve(String(fromDir || projectRoot));
+  for (let i = 0; i < 8; i++) {
+    try {
+      const p = path.join(d, "node_modules", "typescript", "bin", "tsc");
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch { }
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  return null;
+}
+let node22BinCache = "";
+function node22Bin() {
+  if (node22BinCache) return node22BinCache;
+  if (Number(String(process.versions.node).split(".")[0]) >= 22) return (node22BinCache = process.execPath);
+  const cands = [process.env.KILO_TEST_NODE, path.join(process.env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local"), "hermes", "node", process.platform === "win32" ? "node.exe" : "node")];
+  for (const c of cands) { try { if (c && path.isAbsolute(c) && fs.existsSync(c)) return (node22BinCache = c); } catch { } }
+  return (node22BinCache = process.execPath);
+}
+const tscCacheFiles = []; // 本会话进程创建的 tsbuildinfo FIFO，上限 32 个防数据目录无控增长
+function tsbuildInfoFor(dir, sid = "") {
+  const key = `${stateKeyOf("tsbuildinfo", dir)}@${String(sid || "default")}`;
   if (tsbuildInfoPathByRoot.has(key)) return tsbuildInfoPathByRoot.get(key);
   let p = "";
   try {
-    const h = createHash("sha1").update(fs.realpathSync(dir)).digest("hex").slice(0, 12);
-    const d = path.join(DATA_DIR, "tsc-cache");
-    fs.mkdirSync(d, { recursive: true });
-    p = path.join(d, `${h}.tsbuildinfo`);
-  } catch {
-    p = ""; // 拿不到数据目录 → 不传 --incremental（全量）
-  }
+    const h = createHash("sha1").update(`${fs.realpathSync(dir)}\0${sid}`).digest("hex").slice(0, 12);
+    fs.mkdirSync(path.join(DATA_DIR, "tsc-cache"), { recursive: true });
+    p = path.join(DATA_DIR, "tsc-cache", `${h}.tsbuildinfo`);
+    while (tscCacheFiles.length >= 32) { const old = tscCacheFiles.shift(); if (old && old !== p) try { fs.rmSync(old, { force: true }); } catch { } }
+    tscCacheFiles.push(p);
+  } catch { p = ""; }
   tsbuildInfoPathByRoot.set(key, p);
   return p;
 }
 
-function runTscOnce(dir) {
-  const flightKey = stateKeyOf("tsc-inflight", dir);
-  const incKey = stateKeyOf("tsc-incremental", dir);
+function runTscOnce(tsDir, s, root = tsDir) {
+  const flightKey = stateKeyOf("tsc-inflight", tsDir);
+  const incKey = stateKeyOf("tsc-incremental", tsDir);
   if (!tscInFlightByRoot.has(flightKey)) {
-    const args = ["tsc", "--noEmit", "--pretty", "false"];
+    const script = localTscScript(tsDir) || localTscScript(root);
+    if (!script) return Promise.resolve({ err: { code: "NO_LOCAL_TSC", message: "本地无 typescript" }, out: "" });
     const incOk = tscIncrementalOkByRoot.has(incKey) ? tscIncrementalOkByRoot.get(incKey) : null;
-    const tsb = incOk !== false ? tsbuildInfoFor(dir) : "";
-    if (tsb) args.push("--incremental", `--tsBuildInfoFile`, tsb);
-    const p = runNpx(args, 20_000, dir)
+    const tsb = incOk !== false ? tsbuildInfoFor(tsDir, s?.sid || s?.sessionID) : "";
+    const base = [script, "--noEmit", "--pretty", "false", "-p", tsDir];
+    const p = runCmd(node22Bin(), tsb ? [...base, "--incremental", "--tsBuildInfoFile", tsb] : base, 20_000, tsDir)
       .then((r) => {
-        // 首次带增量参数运行：TS 过老报未知选项 → 永久降级全量，本次立即重跑出真诊断
         if (tsb && incOk === null && /unknown option|TS5023|TS6046/i.test(r.out)) {
           tscIncrementalOkByRoot.set(incKey, false);
-          console.error(`${TAG} tsc 不支持 --incremental，降级全量检查`);
           try { fs.rmSync(tsb, { force: true }); } catch { }
-          return runNpx(["tsc", "--noEmit", "--pretty", "false"], 20_000, dir);
+          return runCmd(node22Bin(), base, 20_000, tsDir);
         }
         if (tsb && incOk === null) tscIncrementalOkByRoot.set(incKey, true);
         return r;
@@ -2701,71 +2871,76 @@ function runTscOnce(dir) {
   }
   return tscInFlightByRoot.get(flightKey);
 }
-
-async function tsDiagnose(file, dir, s) {
-  // 先查 tsconfig（纯本地 stat）再探 tsc：非 TS 项目不触发 npx 冷启动探测，
-  // 也不记「tsc 不可用」降级账本（2026-12-25 查漏 B2：旧序导致无 tsconfig 仓每文件误报缺位）。
-  if (tsconfigMtimeOf(dir) === null) return [];
-  if (!(await probeTool("tsc", dir))) {
-    recordDegradation(s, "静态检查缺位（tsc 不可用）", "工具探测失败，TS 诊断静默跳过——交付前建议人工 tsc --noEmit 复核");
-    return [];
+function tsConfigDirOf(file, root) {
+  let d;
+  try { d = path.dirname(path.resolve(root || projectRoot, file)); } catch { return null; }
+  for (let i = 0; i < 10; i++) {
+    if (tsconfigMtimeOf(d) !== null) return d;
+    if (root && path.resolve(d) === path.resolve(root)) break;
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
   }
-  const mtimeMs = fileMtime(file);
-  const cached = s.fileChecks.get(file);
-  if (cached && cached.kind === "ts" && cached.mtimeMs === mtimeMs) return cached.diags;
-  const { err, out } = await runTscOnce(dir);
-  // 退出码语义（与 eslint/ruff 同口径，见 diagRunFailureOf）：tsc --noEmit 检出类型错误 =
-  // exit 1（正常诊断产出，绝不是异常）；只有真失败（exit≥2 / 超时被杀 / ENOENT）才记降级。
-  if (diagRunFailureOf(err)) {
-    recordDegradation(s, "静态检查异常（tsc 运行失败）", `${file.split(/[\\/]/).pop()}：${String(err?.message ?? err).slice(0, 80)}——诊断可能缺失`);
-  }
-  const lines = String(out ?? "").split(/\r?\n/).filter((l) => /\((\d+),(\d+)\)|error TS\d+/.test(l));
-  // 2026-10-16 路径对齐修复（kimi-k3 审查疑似 #5，本机 tsc 实证）：tsc 输出为
-  // 相对路径+正斜杠（`bad.ts(1,7): error TS2322`），旧代码 `l.includes(file)` 拿
-  // 反斜杠绝对路径匹配 → Windows 上 TS 诊断恒为空、静默丢失。双侧归一：
-  // file 先转 dir 相对路径+正斜杠；tsc 偶发输出绝对路径（rootDir 外引用）时也用
-  // 归一后的绝对路径兜底匹配。
-  let rel = file;
-  try { rel = path.relative(dir, file).replace(/\\/g, "/"); } catch { }
-  const absNorm = file.replace(/\\/g, "/");
-  const diags = lines.filter((l) => {
-    const norm = l.replace(/\\/g, "/");
-    return norm.includes(rel) || norm.includes(absNorm);
-  });
-  setFileCheck(s, file, { kind: "ts", mtimeMs, diags });
-  return diags;
+  return null;
 }
+const normFileKey = (p) => { const r = path.resolve(p); return process.platform === "win32" ? r.toLowerCase() : r; };
+
+// 单批次整组 TS 文件只跑一次 tsc（不再逐文件 spawn）；返回 Map<file, diags>|null（null=未得到有效诊断）。
+async function tsDiagnoseBatch(files, tsDir, s) {
+  if (!tsDir || tsconfigMtimeOf(tsDir) === null) return new Map(files.map((f) => [f, []]));
+  if (!(await probeTool("tsc", tsDir))) {
+    recordDegradation(s, "静态检查缺位（tsc 不可用）", "本地 node_modules 无 typescript，跳过 tsc 诊断（不走 npx 联网）");
+    return null;
+  }
+  const { err, out } = await runTscOnce(tsDir, s, s?.rootDir || tsDir);
+  if (diagRunFailureOf(err, out)) {
+    recordDegradation(s, "静态检查异常（tsc 运行失败）", String(err?.message ?? err).slice(0, 80));
+    return null;
+  }
+  const byFile = new Map();
+  for (const raw of String(out ?? "").split(/\r?\n/)) {
+    const m = raw.replace(/\\/g, "/").match(/^(.+?)\((\d+),(\d+)\):\s+(error TS\d+:[\s\S]+)$/);
+    if (!m) continue;
+    const k = normFileKey(path.resolve(tsDir, m[1]));
+    if (!byFile.has(k)) byFile.set(k, []);
+    byFile.get(k).push(raw.trim());
+  }
+  const result = new Map();
+  for (const f of files) {
+    const absF = path.resolve(s?.rootDir || tsDir, f), diags = byFile.get(normFileKey(absF)) || byFile.get(normFileKey(path.resolve(tsDir, f))) || [];
+    setFileCheck(s, f, { kind: "ts", mtimeMs: fileMtime(absF), diags });
+    if (diags.length) s.diagNotes.set(f, diags); else s.diagNotes.delete(f);
+    result.set(f, diags);
+  }
+  return result;
+}
+function tsDiagnose(file, dir, s) { return tsDiagnoseBatch([file], tsConfigDirOf(file, dir), s).then((m) => (m ? (m.get(file) ?? []) : null)); }
 
 async function ruffDiagnose(file, dir, s) {
   if (!(await probeTool("ruff", dir))) {
     recordDegradation(s, "静态检查缺位（ruff 不可用）", "工具探测失败，Python 诊断静默跳过——交付前建议人工 ruff check 复核");
-    return [];
+    return null;
   }
   const mtimeMs = fileMtime(file);
   const cached = s.fileChecks.get(file);
   if (cached && cached.kind === "py" && cached.mtimeMs === mtimeMs) return cached.diags;
   const { err, out } = await runCmd("ruff", ["check", "--no-cache", "--output-format=concise", file], 10_000, dir);
-  // 退出码语义（与 eslint/tsc 同口径，见 diagRunFailureOf）：ruff check 检出问题 = exit 1
-  // （正常诊断产出）；只有真失败才记降级。
+  // 退出码语义（与 eslint/tsc 同口径，见 diagRunFailureOf）：ruff exit 1 是正常诊断产出，只有真失败才记降级。
   if (diagRunFailureOf(err)) {
     recordDegradation(s, "静态检查异常（ruff 运行失败）", `${file.split(/[\\/]/).pop()}：${String(err?.message ?? err).slice(0, 80)}——诊断可能缺失`);
+    return null;
   }
   const diags = String(out ?? "").split(/\r?\n/).filter((l) => l.trim());
   setFileCheck(s, file, { kind: "py", mtimeMs, diags });
   return diags;
 }
 
-// 修复 G：JS/JSX/MJS/CJS eslint 诊断（填补层 2 虚假安全网——VERIFY_CMD_RE 把
-// npm run lint / npx eslint 算作层 2「跑赢」依据，但插件此前从未对 JS 跑过任何诊断）。
-// 仅当目录存在 eslint 配置时真跑（JS 无 lint 配置是常态，不跑不记降级）。
-// eslint 退出码语义（2026-09-26 层 3 审查必须修复项）：0=干净；1=有 lint 问题（正常诊断产出，
-// 绝不是异常）；2=配置/崩溃真失败。runCmd 把非零退出统一算 err → 必须按 exit code 分流，
-// 否则每个有真实 lint 问题的文件都记一条降级，污染审计账本（狼来了效应）。
+// 修复 G：JS/JSX/MJS/CJS eslint 诊断（仅目录有 eslint 配置时真跑；0/1 为有效诊断产出，2/崩溃/工具缺失为真失败）。
 async function eslintDiagnose(file, dir, s) {
   if (!eslintConfigIn(dir)) return []; // 无 eslint 配置 → 不跑（JS 无配置是常态，不算降级）
   if (!(await probeTool("eslint", dir))) {
     recordDegradation(s, "静态检查缺位（eslint 不可用）", "工具探测失败，JS 诊断静默跳过——交付前建议人工 eslint 复核");
-    return [];
+    return null;
   }
   const mtimeMs = fileMtime(file);
   const cached = s.fileChecks.get(file);
@@ -2775,10 +2950,9 @@ async function eslintDiagnose(file, dir, s) {
     15_000, // Windows npx 冷启动 3-8s + 规则集加载，10s 余量不足（审查建议项）
     dir,
   );
-  // 退出码分流见 diagRunFailureOf（单一真源）：0/1 都有有效产出（exit 1 = lint 诊断本体），
-  // 只有真失败才记降级。
-  if (diagRunFailureOf(err)) {
+  if (diagRunFailureOf(err)) { // 退出码分流见 diagRunFailureOf：0/1 有效，只有真失败才记降级
     recordDegradation(s, "静态检查异常（eslint 运行失败）", `${file.split(/[\\/]/).pop()}：${String(err?.message ?? err).slice(0, 80)}——诊断可能缺失`);
+    return null;
   }
   const diags = String(out ?? "").split(/\r?\n/).filter((l) => l.trim());
   setFileCheck(s, file, { kind: "eslint", mtimeMs, diags });
@@ -2794,20 +2968,14 @@ async function staticDiagnose(file, dir, s) {
   return null; // 其他后缀暂不做
 }
 
-// 可诊断后缀（staticDiagnose 实际处理集）：入队过滤用——文档/其他代码后缀不进
-// pendingDiags 空转，也避免文档编辑触发冲刷的第二轮补跑
-// 修复 G：js/jsx/mjs/cjs 入队（eslint 分支只在配置存在时真跑，入队不过滤 js——
-// 入队后 staticDiagnose 内部按配置存在与否分流，无配置直接返回 [] 不空转）
+// 可诊断后缀（staticDiagnose 实际处理集）：文档/其他后缀不进 pendingDiags 空转；Temp 探针文件也不入队。
 const DIAGNOSABLE_EXT = new Set(["ts", "tsx", "mts", "cts", "py", "js", "jsx", "mjs", "cjs"]);
 function isDiagnosable(f) {
   const m = String(f ?? "").match(/\.(\w+)$/);
-  return !!m && DIAGNOSABLE_EXT.has(m[1].toLowerCase());
+  return !!m && DIAGNOSABLE_EXT.has(m[1].toLowerCase()) && !isScratchFile(f);
 }
 
-// ── 异步诊断调度（P0-1：编辑路径零阻塞）──────────────────────
-// 编辑 → 登记待诊文件 + 5s 防抖 → 后台单飞跑诊断 → 结果进 s.diagNotes（stderr 可观测）
-// → 交付节点（todowrite 全 completed）flushDiags 强制等待冲刷回注。质量兜底不丢，
-//  成本从「每次编辑都阻塞」变成「交付时集中付一次」。
+// ── 异步诊断调度（P0-1：编辑路径零阻塞）：防抖 5s → 后台单飞 → 交付节点 flushDiags 强制冲刷回注。
 function scheduleDiags(s, root = projectRoot) {
   if (s.pendingDiags.size === 0) return;
   if (s.diagTimer) clearTimeout(s.diagTimer);
@@ -2820,29 +2988,43 @@ function scheduleDiags(s, root = projectRoot) {
   try { s.diagTimer.unref?.(); } catch { }
 }
 
-// hasBudget：可选墙钟预算判定（交付冲刷传入；后台防抖路径不传 = 不限）。
-// 预算耗尽时剩余文件放回 pendingDiags（下次防抖/冲刷重试），不丢也不无限拖交付。
+// hasBudget：可选墙钟预算判定（交付冲刷传入；后台不传 = 不限）；耗尽/失败文件退回 pendingDiags 重试，不丢诊断。
 async function runDiags(s, hasBudget, root = projectRoot) {
-  if (s.diagBusy) return; // 上一次还在跑：文件已入 pendingDiags，下轮防抖会再跑
+  if (s.diagBusy) return null;
   s.diagBusy = true;
-  const files = [...s.pendingDiags];
-  s.pendingDiags.clear();
+  const files = [...s.pendingDiags], vStart = s.codeEditV ?? 0; s.pendingDiags.clear();
+  let budgetHit = false, failed = false, doneCount = 0;
   try {
-    for (let i = 0; i < files.length; i++) {
+    const tsGroups = new Map(), others = [];
+    for (const f of files) {
+      if (!/\.(?:ts|tsx|mts|cts)$/i.test(f)) { others.push(f); continue; }
+      const td = tsConfigDirOf(f, root); if (!td) { s.diagNotes.delete(f); continue; }
+      if (!tsGroups.has(td)) tsGroups.set(td, []); tsGroups.get(td).push(f);
+    }
+    const groups = [...tsGroups];
+    for (let gi = 0; gi < groups.length; gi++) {
+      const [td, group] = groups[gi];
       if (hasBudget && !hasBudget()) {
-        for (let j = i; j < files.length; j++) s.pendingDiags.add(files[j]);
-        break;
+        for (let k = gi; k < groups.length; k++) for (const f of groups[k][1]) s.pendingDiags.add(f);
+        for (const f of others) s.pendingDiags.add(f);
+        budgetHit = true; break;
       }
-      const diags = await staticDiagnose(files[i], root, s);
-      if (diags && diags.length > 0) s.diagNotes.set(files[i], diags);
+      const res = await tsDiagnoseBatch(group, td, s);
+      if (res === null) { failed = true; for (const f of group) s.pendingDiags.add(f); continue; }
+      doneCount += group.length;
     }
-    if (files.length > 0) {
-      const bad = [...s.diagNotes.keys()].length;
-      console.error(`${TAG} 后台静态检查完成：${files.length} 个文件，${bad} 个有诊断待交付冲刷`);
+    if (!budgetHit) {
+      for (let i = 0; i < others.length; i++) {
+        if (hasBudget && !hasBudget()) { for (let j = i; j < others.length; j++) s.pendingDiags.add(others[j]); budgetHit = true; break; }
+        const diags = await staticDiagnose(others[i], root, s);
+        if (Array.isArray(diags)) { if (diags.length) s.diagNotes.set(others[i], diags); else s.diagNotes.delete(others[i]); doneCount++; }
+        else if (diags === null) { failed = true; s.pendingDiags.add(others[i]); }
+      }
     }
+    if (!budgetHit && !failed) { s.completedForDiagV = Math.max(s.completedForDiagV ?? 0, vStart); s.diagNotes.delete("<async-diagnose-failed>"); }
+    if (doneCount > 0) console.error(`${TAG} 后台静态检查完成：${doneCount} 个文件，${s.diagNotes.size} 个有诊断待交付冲刷`);
   } catch (e) {
-    console.error(TAG, "async diagnose failed:", e?.message ?? e);
-    // ⑦：后台诊断整轮异常 → 诊断静默缺失，经 diagNotes 占位行让交付冲刷回注可见 + 入账本
+    console.error(TAG, "async diagnose failed:", e?.message ?? e); for (const f of files) s.pendingDiags.add(f); // 未处理/在途文件退回不静默丢失
     try {
       s.diagNotes.set("<async-diagnose-failed>", [String(e?.message ?? e).slice(0, 200)]);
       recordDegradation(s, "后台静态检查异常（诊断可能缺失）", String(e?.message ?? e).slice(0, 120));
@@ -2850,13 +3032,14 @@ async function runDiags(s, hasBudget, root = projectRoot) {
   } finally {
     s.diagBusy = false;
   }
+  return { processed: doneCount, pending: s.pendingDiags.size };
 }
 
-// 冲刷新鲜度判定（纯函数供离线回归）：诊断是否覆盖末次代码编辑——编辑计数未变、
-// 无新积压、后台不在跑三者同时成立（与层 2 hasVerified 的「末次编辑后」语义同构；
-// 只比 codeEditV：文档编辑不产生代码诊断，不应触发补跑轮）
+// 冲刷新鲜度判定：除 codeEditV 等于起始 v0、无积压、后台空闲外，还要求本轮实际完成
+// 诊断覆盖到该 codeEditV（completedForDiagV；旧夹具无该字段时回退 codeV 保持兼容）。
 function diagCoversLastEdit(s, v0) {
-  return (s?.codeEditV ?? 0) === (v0 ?? 0) && (s?.pendingDiags?.size ?? 0) === 0 && !s?.diagBusy;
+  const codeV = s?.codeEditV ?? 0;
+  return codeV === (v0 ?? 0) && (s?.completedForDiagV ?? codeV) >= codeV && (s?.pendingDiags?.size ?? 0) === 0 && !s?.diagBusy;
 }
 
 // 冲刷异常/不新鲜入账本（⑦：交付时诊断缺口必须可见，不许只留 stderr）
@@ -2883,20 +3066,18 @@ async function flushDiags(s, root = projectRoot) {
     if (diagCoversLastEdit(s, v0)) { stale = false; break; } // 诊断覆盖末次编辑，干净
     stale = true; // 等待期间有新编辑/新积压 → 补跑一轮
   }
-  if (s.diagNotes.size === 0 && s.pendingDiags.size === 0) return null;
+  if (!stale && s.diagNotes.size === 0 && s.pendingDiags.size === 0) return null;
   const parts = [...s.diagNotes.entries()].map(([f, diags]) =>
     `${f}（共 ${diags.length} 条）：\n  ${diags.slice(0, 20).join("\n  ")}`);
   s.diagNotes.clear();
-  // 审查建议项：预算耗尽时剩余积压文件显式留痕，不静默截断（否则产生「部分诊断」假象）
+  // 预算耗尽或工具缺失/失败时剩余积压文件显式留痕，不静默截断（否则产生「部分诊断」假象）
   if (s.pendingDiags.size > 0) {
     const remaining = [...s.pendingDiags].map((f) => f.split(/[\\/]/).pop()).slice(0, 5).join(", ");
-    recordDegradation(s, "交付冲刷预算耗尽，部分文件未诊断", `${s.pendingDiags.size} 个文件未跑静态检查（${remaining}${s.pendingDiags.size > 5 ? " 等" : ""}）——下次编辑防抖会补跑，交付前建议人工复核`);
-    parts.push(`⚠️ 预算耗尽：${s.pendingDiags.size} 个文件未诊断（${remaining}${s.pendingDiags.size > 5 ? " 等" : ""}）`);
+    recordDegradation(s, "交付冲刷未完成静态诊断", `${s.pendingDiags.size} 个文件未诊断（工具不可用/运行失败或预算耗尽：${remaining}${s.pendingDiags.size > 5 ? " 等" : ""}）——下次编辑防抖/冲刷会重试，交付前建议人工复核`);
+    parts.push(`⚠️ 静态诊断未完成：${s.pendingDiags.size} 个文件未诊断（${remaining}${s.pendingDiags.size > 5 ? " 等" : ""}）`);
   }
-  const staleNote = stale
-    ? "（注意：部分诊断未覆盖末次编辑——冲刷期间仍有编辑或超等待预算，修复后建议重新交付验证）"
-    : "";
-  if (stale) recordDegradation(s, "交付冲刷诊断不新鲜", "部分诊断未覆盖末次编辑（冲刷期间仍有编辑/超预算），结果可能过期");
+  const staleNote = stale ? "（注意：部分诊断未覆盖末次编辑——冲刷期间仍有编辑或超等待预算，修复后建议重新交付验证）" : "";
+  if (stale) { recordDegradation(s, "交付冲刷诊断不新鲜", "部分诊断未覆盖末次编辑（冲刷期间仍有编辑/超预算），结果可能过期"); if (parts.length === 0) parts.push("⚠️ 后台诊断未在预算内覆盖末次编辑（可能仍在运行），结果可能过期"); }
   return `静态检查诊断（后台汇总${staleNote}，需修复后再交付）：\n${parts.join("\n")}`;
 }
 
@@ -2943,10 +3124,8 @@ const HIGH_RISK_RE = new RegExp(
   ")",
   "i"
 );
-
-function isHighRiskFile(file) {
-  return HIGH_RISK_RE.test(String(file ?? ""));
-}
+const SELF_CRITICAL_RE = /(?:^|\/)(?:plugin\/(?:quality-gate|dual-review|moa|permission-guard|memory-store|memory-bootstrap|compaction-anchor|maintenance-heartbeat)\.ts|lib\/(?:hx-client|session-model|memory-store)\.ts|provider\/hx-failover\/src\/index\.js|scripts\/(?:runtime-guard|run-all-tests|model-score|single-model|audit-config|storage-maintain|kilo-maintenance|vacuum-boot|typecheck-baseline)(?:\.(?:mjs|ps1|sh|json))?|install\.ps1|install\.sh|install\.manifest|db-maintain\.sh|kilo\.json\.tmpl|typecheck-baseline\.json)$/i; // 自身关键路径高风险（2026-12-30）：本仓门禁/双审/路由/安装器改动会系统性放松所有项目门禁；只锚定固定路径（不用泛 plugin/**），分隔符归一后匹配
+function isHighRiskFile(file) { const raw = String(file ?? ""); return HIGH_RISK_RE.test(raw) || SELF_CRITICAL_RE.test(raw.replace(/\\/g, "/")); }
 
 function extractArgs(input, output) {
   return input?.args ?? output?.args ?? input?.call?.args ?? {};
@@ -3170,7 +3349,7 @@ async function reviewSubject(root, s, editedList, userAsks = [], out = null) {
   // （commandsSection 仅在无 diff 兜底时出现且不含退出码），审查席只能以「无测试输出/退出码」
   // 判无法裁决。此处把最近 ≤8 条验证命令的真实 exit 与新旧版本压成摘要随锚点前置（约 ≤1.2K），
   // 命令正文剥换行防伪造多行 exit 记录。无验证命令时不生成该段（避免纯文档/无命令场景增噪）。
-  const verifyEntries = (Array.isArray(s?.commands) ? s.commands : []).filter((c) => isVerifyCmd(cmdText(c)));
+  const verifyEntries = (Array.isArray(s?.commands) ? s.commands : []).filter((c) => cmdIsVerify(c));
   const curVForVerify = typeof s?.codeEditV === "number" ? s.codeEditV : null;
   const verifyLines = verifyEntries.slice(-8).map((c) => {
     const obj = c && typeof c === "object" ? c : null;
@@ -3823,7 +4002,9 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
     "tool.execute.before": async (input, output) => {
       if (qgDisabled()) return;
       try {
-        if (extractTool(input) !== "todowrite") return;
+        const tool0 = extractTool(input);
+        if (tool0 === "bash" || tool0 === "shell" || tool0 === "background_process") { const sb = bucketOf(input); if (!sb.rootDir && directory) sb.rootDir = directory; } // 信任脚本 mtime 基线：命令类工具执行前建桶记 createdAt/rootDir
+        if (tool0 !== "todowrite") return;
         const args = extractArgs(input, output);
         const todos = Array.isArray(args?.todos) ? args.todos : null;
         if (!todos || todos.length === 0) return;
@@ -3913,7 +4094,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         if (hasRanVerify(s)) return; // 降级：有验证痕迹但退出码未知（fail-open，与旧口径一致）
         // 查漏补缺（2026-10-16）：区分「完全没跑」与「跑了但带遮蔽（exit 恒 0 不可信）」——
         // 后者的行动指引是去掉遮蔽重跑，不是「去跑一次」（文案失准会误导模型重复原命令）
-        const maskedOnly = (s.commands ?? []).some((c) => isVerifyCmd(cmdText(c)));
+        const maskedOnly = (s.commands ?? []).some((c) => cmdIsVerify(c));
         const names = codeEdits.slice(0, 3).map((f) => f.split(/[\\/]/).pop()).join(", ");
         throw new Error(
           maskedOnly
@@ -3956,6 +4137,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         const tool = extractTool(input);
         const args = extractArgs(input, output);
         const s = bucketOf(input);
+        if (!s.rootDir && directory) s.rootDir = directory;
 
         // ① 记录 bash 命令（脱敏后入证据池 + 验证判定）；P0-3 同时采集退出码
         //    （三段契约防御，拿不到=undefined，层 2 降级旧口径）
@@ -4295,6 +4477,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
                 `有无镀金/漏项/方向漂移？发现偏离立即纠正，不要拖到交付审查。`
             );
           }
+          if (allDone) flushExitTelemetry(s);
           // P0-1b：交付节点强制冲刷积压诊断（编辑已零阻塞，成本集中在此付一次）
           if (flushP) {
             const flushText = await flushP;
@@ -4312,7 +4495,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
             } else {
               // 兜底：正常情况下 before 硬门禁已否决此状态；若 before 契约失效仍在此警告
               // 查漏补缺：遮蔽形态（exit 恒 0 不可信）与「完全没跑」区分提示
-              const maskedOnly = (s.commands ?? []).some((c) => isVerifyCmd(cmdText(c)));
+              const maskedOnly = (s.commands ?? []).some((c) => cmdIsVerify(c));
               notes.push(
                 maskedOnly
                   ? `⚠️ 测试缺口：验证命令均带遮蔽形态（如 || true / 非透传管道，退出码恒 0 不可信，不算跑赢）。` +
@@ -4732,6 +4915,7 @@ export const _export = {
   staleDeployOf, moduleBasenamesOf, hasTestRefFor,
   eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, reviewBudgetActive, todoAnchorLines, unreviewedMarkerLine, driftCheckDue,
   diagRunFailureOf, isDelegateCall, reviewFailPrefix,
+  tsbuildInfoFor, tsDiagnoseBatch, runTscOnce, localTscScript, runDiags, flushDiags, tsConfigDirOf,
   todosIncomplete, todosSettledDone, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
   promptPinOf, isAuxAssistantInfo, // 续跑/无回复钉扎与辅助消息过滤回归面
 
@@ -4743,8 +4927,9 @@ export const _export = {
   rememberCommand, MAX_FILE_CHECKS, MAX_HIGH_RISK, // Start-Sleep 记账接线 + 上限常量断言
   outputShowsFailure, backgroundVerifyUpdate, npxInvocation, // 2026-12-25 查漏：exit 未知失败标记 + background_process 记账 + Windows npx 回归面
   noListEligibleOf, // B3（2026-12-27）：层0 未建清单提醒仅代码编辑触发判定
-  VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, SLEEP_CMD_RE,
+  VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, SLEEP_CMD_RE, SELF_CRITICAL_RE, isHighRiskFile, riskTierOf, // 2026-12-30：自身关键路径高风险 + 三档风险分类
   auditTodos, isVerifyTrackedFile, // 2026-12-29：todo 锚点剥离 + 层 2 临时目录豁免回归面
+  rememberEdit, codeEditsOf, isScratchFile, isDiagnosable, isTrustedScriptVerifyCmd, cmdIsVerify, cmdExitMasked, flushExitTelemetry, // 2026-12-29 P0-1：完整命令预计算 + Temp-only 独立跟踪 + 白名单验证脚本 + Temp 不入队诊断
 };
 
 export default QualityGate;

@@ -234,6 +234,29 @@ assert.equal(abortSeats[0].other, 0, "ask_deadline_abort 不计入 other");
 assert.ok(abortSeats[0].failWeight > 5.9 && abortSeats[0].failWeight <= 6, `仅 ask_fail 权重≈6,实测 ${abortSeats[0].failWeight}`);
 // 直接喂含 ask_deadline_abort 的原始记录同样被忽略(防御性同口径)
 assert.equal(summarizeReviewSeats([{ model: "glm-5.4", action: "ask_deadline_abort", ts: NOW }], { nowMs: NOW }).length, 0);
+// done_without_finish_reason(hx-client [DONE] 无 finish_reason 正常放行观测)同属非失败遥测：不计 unclassified/reviewSeat other
+{
+  const dwfrState = { badLines: 0, unclassified: 0 };
+  const dwfrEvents = parseFailoverLines(
+    [
+      JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "done_without_finish_reason", model: "glm-5.4@medium", doneWithoutFinishReason: true }),
+      JSON.stringify({ ts: new Date(NOW).toISOString(), action: "done_without_finish_reason", model: "deepseek-v4.1-flash-1214" }),
+      JSON.stringify({ ts: new Date(NOW).toISOString(), kind: "hx-client", action: "ask_fail", model: "glm-5.4@medium", status: 503, error: "http_503" }),
+    ].join("\n"),
+    NOW - 30 * day,
+    dwfrState,
+  );
+  assert.equal(dwfrEvents.length, 0, "done_without_finish_reason 不作为执行稳定性事件返回");
+  assert.equal(dwfrState.unclassified ?? 0, 0, "done_without_finish_reason 已登记非失败遥测,不计未分类");
+  assert.equal((dwfrState.reviewSeat || []).length, 1, "同模型混合日志仅 ask_fail 进审查席聚合");
+  assert.equal(dwfrState.reviewSeat[0].action, "ask_fail");
+  assert.equal(dwfrState.reviewSeat[0].model, "glm-5.4@medium");
+  const dwSeats = summarizeReviewSeats(dwfrState.reviewSeat, { nowMs: NOW, tauDays: 7 });
+  assert.equal(dwSeats.length, 1);
+  assert.equal(dwSeats[0].askFail, 1);
+  assert.equal(dwSeats[0].other, 0, "done_without_finish_reason 不计入 other");
+  assert.equal(summarizeReviewSeats([{ model: "glm-5.4", action: "done_without_finish_reason", ts: NOW }], { nowMs: NOW }).length, 0);
+}
 // 按 baseModel 聚合 variant 行:同一模型的失败不得因 @high 拆行而显得更健康
 const baseAgg = aggregateReviewSeatsByBase([
   { model: "minimax-m4", baseModel: "minimax-m4", askFail: 4, bodyShrinkRetry: 0, rateLimitCooldown: 0, other: 0, failWeight: 18, errors: { network_error: 3, http_503: 1 }, lastTs: "2026-12-15T00:00:00Z", inLedger: true, steps: 79 },

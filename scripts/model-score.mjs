@@ -31,6 +31,8 @@ const NON_FAILURE_EVENT_ACTIONS = new Set([
   "compaction_effort_clamped",
   "single_lock",
   "ask_deadline_abort",
+  // [DONE] 无 finish_reason 但流正常放行属观测项，非模型失败：不进审查席 other/异常计数
+  "done_without_finish_reason",
 ]);
 // 每模型步耗时采样上限(环形覆盖,防病态大库把全量 elapsed 数组撑爆内存;无序覆盖≈分布近似采样)
 const MAX_SAMPLES = 20000;

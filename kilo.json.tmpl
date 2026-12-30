@@ -77,6 +77,23 @@
     "explore": {
       "model": "openllamas/deepseek-v4.1-flash-1214",
       "variant": "low",
+      // 只读收口：标量 deny 展开为 {pattern:"*",action:"deny"} 追加在各权限规则尾部（末位匹配生效）。
+      // 不配 bash 键（对象 bash 规则会插在内置白名单/兜底 deny 之间破坏顺序）；bash 语法由 permission-guard 提示。
+      "permission": {
+        "edit": "deny",
+        "write": "deny",
+        "notebook_edit": "deny",
+        "task": "deny",
+        "moa": "deny",
+        "dual_review": "deny",
+        "agent_manager": "deny",
+        "skill": "deny",
+        "kilo_memory_save": "deny",
+        "mem_add": "deny",
+        "mem_cite": "deny",
+        "mem_flag": "deny",
+        "todowrite": "deny",
+      },
     },
     "compaction": {
       // variant 仅在配置了 model 时生效。
@@ -167,7 +184,7 @@
           "Invoke-Expression(*": "deny",
           "iex *": "deny",
           "iex(*": "deny",
-          "*et-ScheduledTask*": "deny",
+          "*Set-ScheduledTask*": "deny",
           "*egister-ScheduledTask*": "deny",
           "schtasks /*reate*": "deny",
           "schtasks /*elete*": "deny",
@@ -329,7 +346,7 @@
       "Invoke-Expression(*": "deny",
       "iex *": "deny",
       "iex(*": "deny",
-      "*et-ScheduledTask*": "deny",
+      "*Set-ScheduledTask*": "deny",
       "*egister-ScheduledTask*": "deny",
       "schtasks /*reate*": "deny",
       "schtasks /*elete*": "deny",

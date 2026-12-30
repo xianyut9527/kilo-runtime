@@ -36,7 +36,8 @@ const skip = (name, why) => console.log(`  skip: ${name}（${why}）`);
 
 // ── 0) kilo-metrics 运维计数（纯文件口径，跨平台；先于 Windows-only 分支）─────────
 {
-  const { collectOpsMetrics, formatOpsLines } = await import(pathToFileURL(path.join(ROOT, "scripts", "kilo-metrics.mjs")).href);
+  const kmMod = await import(pathToFileURL(path.join(ROOT, "scripts", "kilo-metrics.mjs")).href);
+  const { collectOpsMetrics, formatOpsLines } = kmMod;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "km-data-"));
   const mem = path.join(dataDir, "memory");
   fs.mkdirSync(path.join(mem, "proj-a"), { recursive: true });
@@ -95,6 +96,53 @@ const skip = (name, why) => console.log(`  skip: ${name}（${why}）`);
     () => fmtLines.includes("本地替换 4 次") && fmtLines.includes("补出片段 3") && fmtLines.includes("补出率 75.0%") &&
       !/空壳率\s*\d/.test(fmtLines) && formatOpsLines(opsEmpty).some((l) => l.includes("recall 本地补齐") && l.includes("无记录")));
 
+  // ── 交付结果指标（2026-12-30）：裁决/验证识别 + 纯汇总 + 文本段（跨平台离线）──
+  const {
+    summarizeDeliveryOutcomes, formatDeliveryLines, classifyReviewVerdict,
+    isDegradedReview, isVerifyCommand, isMaskedVerifyCommand,
+  } = kmMod;
+  t("kilo-metrics：dual_review 裁决分类（通过/不通过/有条件通过/无法裁决/缺段）",
+    () => classifyReviewVerdict("## 裁决\n通过") === "pass"
+      && classifyReviewVerdict("## 裁决\n不通过") === "fail"
+      && classifyReviewVerdict("## 裁决\n有条件通过：修完五项后通过。") === "fail"
+      && classifyReviewVerdict("## 裁决\n无法裁决") === "inconclusive"
+      && classifyReviewVerdict("正文通过但没有裁决段") === "unknown"
+      && isDegradedReview("> 降级复核：正向 fallback\n## 裁决\n通过")
+      && isDegradedReview("> 同源复核：single 模式")
+      && !isDegradedReview("## 裁决\n通过"));
+  t("kilo-metrics：验证命令识别与遮蔽近似（|| true/; echo 遮蔽，&& 不遮蔽）",
+    () => isVerifyCommand("node scripts/test-quality-gate.mjs") && isVerifyCommand("npm test")
+      && isVerifyCommand("node scripts/run-all-tests.mjs") && !isVerifyCommand("echo hi")
+      && !isVerifyCommand("node scripts/test-x.mjs --help")
+      && isMaskedVerifyCommand("node scripts/test-x.mjs || true")
+      && isMaskedVerifyCommand("node scripts/test-x.mjs; echo done")
+      && !isMaskedVerifyCommand("node scripts/test-x.mjs && echo done"));
+  const dSessions = [
+    { id: "s1", editTimes: [0], verifications: [{ ts: 120000, exit: 0 }] },
+    { id: "s2", editTimes: [0, 60000], verifications: [{ ts: 30000, exit: 1 }, { ts: 180000, exit: 0 }] },
+    { id: "s3", editTimes: [0], verifications: [{ ts: 1500, exit: 0, masked: true }] },
+    { id: "s4", editTimes: [], verifications: [] },
+  ];
+  const dReviews = [
+    { text: "## 裁决\n通过" }, { text: "## 裁决\n不通过" },
+    { text: "## 裁决\n无法裁决" }, { text: "> 降级复核：x\n## 裁决\n通过" },
+  ];
+  const dGate = { degradations: 4, verifySkips: 1, reviewAccepts: 1, reviewRoundsTotal: 2, reviewPasses: 3, reviewRoundMax: 2 };
+  const del = summarizeDeliveryOutcomes({ sessions: dSessions, reviews: dReviews, gateStats: dGate });
+  t("kilo-metrics：交付结果纯汇总（一次通过率/返工/周期/审查必修率/逃生门占比）",
+    () => del.codeSessions === 3 && del.verifySessions === 2 && del.unverifiedCodeSessions === 1
+      && del.firstPassSessions === 1 && del.firstPassRate === 0.5 && del.failedVerifications === 1
+      && del.reworkSessions === 1 && del.cycleMs.samples === 2 && del.cycleMs.p50 === 120000 && del.cycleMs.avg === 150000
+      && del.reviews.total === 4 && del.reviews.pass === 2 && del.reviews.fail === 1 && del.reviews.inconclusive === 1
+      && Math.abs(del.reviews.fixRate - 1 / 3) < 1e-9 && del.reviews.degraded === 1
+      && del.gate.escapeShare === 0.5 && Math.abs(del.gate.cumulativeReviewFixRate - 0.4) < 1e-9);
+  const delFmt = formatDeliveryLines(del).join("\n");
+  t("kilo-metrics：交付结果文本段包含一次通过率/返工/周期/审查必修率/累计必修率/逃生门占比",
+    () => delFmt.includes("[交付结果]") && delFmt.includes("代码会话 3") && delFmt.includes("未观察到验证 1")
+      && delFmt.includes("50.0%（1/2") && delFmt.includes("返工会话         : 1")
+      && delFmt.includes("p50 2.0 min / 平均 2.5 min") && delFmt.includes("审查必修率 33.3%")
+      && delFmt.includes("累计必修率 40.0%") && delFmt.includes("占降级 4 的 50.0%"));
+
   // --data-dir 带引号 ~ 展开（与 --db 同口径）：真实最小 sqlite 库 + 假 HOME/USERPROFILE 端到端验证
   {
     const { DatabaseSync } = await import("node:sqlite");
@@ -104,7 +152,7 @@ const skip = (name, why) => console.log(`  skip: ${name}（${why}）`);
     fs.writeFileSync(path.join(homeDir, opsRel, "recall-repair-stats.json"), JSON.stringify({ shells: 7, repaired: 5, empty: 2 }));
     const miniDb = path.join(homeDir, "mini.db");
     const db = new DatabaseSync(miniDb);
-    db.exec("CREATE TABLE part (time_created INTEGER, message_id TEXT, data TEXT); CREATE TABLE message (id TEXT, data TEXT);");
+    db.exec("CREATE TABLE part (session_id TEXT, time_created INTEGER, message_id TEXT, data TEXT); CREATE TABLE message (id TEXT, data TEXT);");
     db.close();
     const kmCli = path.join(ROOT, "scripts", "kilo-metrics.mjs");
     const rTilde = spawnSync(process.execPath, [kmCli, "--all", "--json", "--days", "1", "--db", miniDb, "--data-dir", "~/ops-dir"], {
@@ -114,9 +162,42 @@ const skip = (name, why) => console.log(`  skip: ${name}（${why}）`);
     let parsed = null;
     try { parsed = JSON.parse(String(rTilde.stdout || "")); } catch { /* 解析失败下面断言报错 */ }
     t("kilo-metrics：--data-dir '~/ops-dir' 按 HOME 展开并读到对应统计文件（exit 0）",
-      () => rTilde.status === 0 && parsed?.ops?.recallRepair?.shells === 7 && parsed?.ops?.recallRepair?.repaired === 5,
+      () => rTilde.status === 0 && parsed?.ops?.recallRepair?.shells === 7 && parsed?.ops?.recallRepair?.repaired === 5
+        && parsed?.delivery?.codeSessions === 0,
       `status=${rTilde.status} err=${String(rTilde.stderr || "").slice(0, 200)}`);
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+
+  // 交付结果端到端：tool part（edit/bash exit/dual_review）+ 默认会话路径 + gate-stats
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const e2eDir = fs.mkdtempSync(path.join(os.tmpdir(), "km-delivery-"));
+    fs.mkdirSync(path.join(e2eDir, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(e2eDir, "memory", "gate-stats.json"), JSON.stringify(dGate));
+    const e2eDb = path.join(e2eDir, "e2e.db");
+    const db = new DatabaseSync(e2eDb);
+    db.exec("CREATE TABLE session (id TEXT, time_updated INTEGER); CREATE TABLE part (session_id TEXT, time_created INTEGER, message_id TEXT, data TEXT); CREATE TABLE message (id TEXT, data TEXT);");
+    const now = Date.now();
+    const insS = db.prepare("INSERT INTO session (id, time_updated) VALUES (?, ?)");
+    const insP = db.prepare("INSERT INTO part (session_id, time_created, message_id, data) VALUES (?, ?, ?, ?)");
+    insS.run("s1", now);
+    const part = (sid, ts, obj) => insP.run(sid, ts, "m1", JSON.stringify(obj));
+    part("s1", now - 400000, { type: "tool", tool: "edit", state: { status: "completed", input: { filePath: "E:/repo/src/a.ts" } } });
+    part("s1", now - 300000, { type: "tool", tool: "bash", state: { status: "completed", input: { command: "node scripts/test-a.mjs" }, metadata: { exit: 1 } } });
+    part("s1", now - 200000, { type: "tool", tool: "edit", state: { status: "completed", input: { filePath: "E:/repo/src/a.ts" } } });
+    part("s1", now - 100000, { type: "tool", tool: "bash", state: { status: "completed", input: { command: "node scripts/test-a.mjs" }, metadata: { exit: 0 } } });
+    part("s1", now - 90000, { type: "tool", tool: "dual_review", state: { status: "completed", output: "## 裁决\n不通过\n## 必须修复项\n1. x" } });
+    db.close();
+    const kmCli = path.join(ROOT, "scripts", "kilo-metrics.mjs");
+    const r = spawnSync(process.execPath, [kmCli, "--json", "--days", "1", "--sessions", "10", "--db", e2eDb, "--data-dir", e2eDir], { encoding: "utf8" });
+    let parsed = null;
+    try { parsed = JSON.parse(String(r.stdout || "")); } catch { /* 下面断言报错 */ }
+    t("kilo-metrics：端到端 DB 汇总代码会话/验证一次通过率/返工/审查裁决/逃生门占比（exit 0）",
+      () => r.status === 0 && parsed?.delivery?.codeSessions === 1 && parsed.delivery.verifySessions === 1
+        && parsed.delivery.firstPassRate === 0 && parsed.delivery.failedVerifications === 1 && parsed.delivery.reworkSessions === 1
+        && parsed.delivery.reviews.total === 1 && parsed.delivery.reviews.fail === 1 && parsed.delivery.gate.escapeShare === 0.5,
+      `status=${r.status} err=${String(r.stderr || "").slice(0, 200)}`);
+    fs.rmSync(e2eDir, { recursive: true, force: true });
   }
 }
 

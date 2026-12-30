@@ -5,7 +5,7 @@
 - **并行 task 扇出 ≤3**；更多审查视角分批，或优先 `dual_review`（内部正反并行+裁决，不占扇出）。不要自组无裁决、无成本上限的并行审查面板。
 - 预计 **>2 分钟的 task 必须 `background:true`**；前台仅用于短侦察。被中止后用原 `task_id` 续跑，禁止盲目重派。
 - **子代理步数契约**：`explore` ≤15 步、`general` ≤35 步内必须回结构化中间结论（发现 / `file:line` / 未决项），深查由父代理用原 `task_id` 续跑；实测 explore 均 29.4 步、general 均 59.4 步，预算多耗在重复读取上。
-- **explore 委派模板**：只用 `glob`/`grep`/`read` 与单条只读 `bash`——禁管道 `|`、禁分号串联、禁 `git`、禁版本探测（`node -v`/`npm -v`）；实测 112 次 explore 权限拒绝中管道 67、分号 21、版本探测 20、git 4。要跑脚本/装依赖时改由父 agent 执行。
+- **explore 委派模板**：explore 已在 SSOT 标量 deny 收口 `edit/write/notebook_edit/task/moa/dual_review/agent_manager/skill/kilo_memory_save/mem_add/mem_cite/mem_flag/todowrite`，并由 permission-guard 的 `system.transform` 尾部注入 bash 语法约束（只 push 不改 `system[0]`，随 `KILO_PERMISSION_GUARD_DISABLE=1` 关闭）。委派时只用 `glob`/`grep`/`read`/`list` 与单条只读 `bash` 白名单命令（`rg`/`grep`/`cat`/`head`/`tail`/`ls` 带路径、`git status`/`git diff`/`git log` 等，宿主实测放行）——禁任何位置的 `|`（含引号内正则 `"a|b"`，命中 `*|*`）、`;`、`&&`/`||`、`>`、反引号、`$(`、换行及 `bash -c`/`cmd /c`/`pwsh -Command`；禁 PowerShell cmdlet（`Get-ChildItem`/`Select-Object`/`Select-String`/`Test-Path` 落白名单兜底拒）；多词检索用 `rg -e 词1 -e 词2` 而非 `"词1|词2"`；禁 `node -v`/`npm -v` 探测与脚本执行，要跑脚本/装依赖/改文件改由父 agent 执行。
 - `Failed to deliver background task result` 通常只是结果注入父会话失败；先用原 `task_id` 取结果，并查 failover-events/父会话错误，不重派。
 - `Compaction exhausted`：直接开新会话，按「目标/已改文件/验证结果/剩余事项」恢复，不 resume 耗尽会话。`Compaction did not run` 可 `/compact` 一次，仍失败再开新会话。
 - **同一任务需要第二次自动压缩时，不再续用原会话**：先输出上述四字段交接并开新会话。大文件分段读、长输出落盘后摘要，避免内联大 diff；`skill` 工具默认已关闭，需要技能时先列 `~/.agents/skills/` 目录，命中后用 `read` 读对应 `<name>/SKILL.md`，只加载命中的技能、不批量加载。
@@ -24,7 +24,8 @@
 - `small_model` 与 `memory_model` 均为 `minimax-m3.1-flash`，压缩位 deepseek@low；均不占主执行模型。kimi-k3.1-pro 只用于 plan、moa/dual_review 裁决与 verify 等低频席位。
 - **复核必须异源**：verify 默认 kimi-k3.1-pro@high，禁 task 覆盖同族；主执行同为 kimi 时 per-call 改文本 glm-5.4@high、视觉 minimax-m4@high。failover 同族降级标「降级复核」（不计独立票）；视觉须核应答，200 不等于能看图。
 - 审查面板：minimax-m4 正向 / glm-5.4 红队 / qwen3.8-flash 边界 / kimi-k3.1-pro 裁决。协议支持 images（工作区或 Kilo 临时目录，最多8张、解码总量≤512KB、魔数校验）；按 modalities 过滤盲席，fallback/同源/作者自审必须显式标注。fallback 不得撞主席或落主执行模型，既有审计例外不得扩大。
-- moa 用 `diversify:true` 分工正确性/风险/简化，聚合保留分歧。dual_review 正向逐条覆盖对照，裁决对质分歧、锚定证据；boundary 失败或宽限（boundary_grace_ms）内未回不阻塞裁决；非显式正/反席避让主执行同模（移尾不删）。让位、有界回试、保底窗和作者标注以 `plugin/dual-review.ts`、`plugin/moa.ts` 为真源，不自行改路由语义。
+- moa 用 `diversify:true` 分工正确性/风险/简化，聚合保留分歧。dual_review 正向逐条覆盖对照，裁决对质分歧、锚定证据；boundary 失败或宽限（boundary_grace_ms）内未回不阻塞裁决；无 pin 正/反席避让主执行同模（移尾不删：未显式指定或显式正/反模型恰等于主执行模型时补配置 fallback 后移尾，显式非主模正/反模型保持精确指定不套 fallback；裁决/边界席不避让）。让位、有界回试、保底窗和作者标注以 `plugin/dual-review.ts`、`plugin/moa.ts` 为真源，不自行改路由语义。
+- 手动调 moa/dual_review 模型参数默认省略或传 `""`（moa `references` 传 `[]`、`boundary_model` 传 `"default"`）走配置与兜底，**不要画蛇添足填当前主模型名**；`boundary_model` 传 `""` 为显式关闭边界席。裁决席不避让主模：主执行模型为 `kimi-k3.1-pro` 时已知裁决席与主模同源（裁决视角非异源），必要时人工复核关键项。
 - 网关注册表中仍在 `/v1/models` 的模型是手动选择池，零路由引用不等于冗余，不得借清理删除。其余岗位以 `kilo.json.tmpl` 为准。
 - **`single`=单模型质量闭环**：规划/执行/审查只用选定模型，todo/quality-gate 照常；三席同源须标注，禁 task/moa/agent_manager/技能/记忆工具。非 openllamas 选定模型不静默跳审；failover 换模型即按混模型处理。严格隔离用 `scripts/single-model.mjs enter/restore`。
 

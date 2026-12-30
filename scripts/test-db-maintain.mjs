@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // db-maintain.sh 离线回归：全部在临时目录里跑，靠伪造的 kilo.exe 桩离线应答每条 SQL，
 // 并用 XDG_DATA_HOME 把末段 storage-maintain 关进沙箱——绝不触碰真实 kilo.db 与数据目录。
-// 用法：node scripts/test-db-maintain.mjs
+// 用法：node scripts/test-db-maintain.mjs            （默认 4 个独立沙箱子进程 worker 分片并行，167+ 项断言）
+//       node scripts/test-db-maintain.mjs --serial   （单进程串行跑全部 16 组，便于调试；等价 KILO_DBMT_SHARDS=1）
+//       KILO_DBMT_SHARDS=2 node scripts/test-db-maintain.mjs   （1..8 调整并行分片数）
 // 覆盖：写者门禁降级（不中止）/ VACUUM 阈值门控 / --status 报告 / 参数校验 /
 //       storage-maintain 调用的 MSYS 路径转换（cygpath -m，此前 MODULE_NOT_FOUND）/
 //       真实 SQLite 金标准组（node:sqlite 真库，不用镜像 WHERE 的桩）
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -54,9 +56,84 @@ function resolveCygpath() {
 }
 const CYGPATH = resolveCygpath();
 
+// ── 分片并行协调（2026-12-29 P1-2）──────────────────────────────────────────────
+// 16 个测试组默认拆成 4 个独立 node 子进程 worker 并行跑（KILO_DBMT_SHARDS=1..8 可调；=1 或 --serial
+// 在单进程内串行跑全部组，便于本地调试）。
+// 隔离保证：
+// - 每个 worker 有独立进程内存与独立 mkdtemp `sand`（LOG/S3LOG/ORPHAN/DATA/HOME 全部落在各自 `sand` 下），
+//   互不读写共享文件；父进程自身不执行任何分组，只并发拉起 worker、聚合与覆盖对账；
+// - 每组开始前 beginGroup() 清空共享 HOME 下的维护状态目录（stats/flag/intent/history）与桩日志/孤儿计数，
+//   消除组间 failStreak/stats 顺序耦合（如 2e 的 failStreak=1 不再依赖 2d 恰好先跑成功）；
+// - 父进程强制对账：16 组各恰好执行 1 次、每组至少 1 条断言、groupTried 合计 = pass+fail 且 ≥150；
+//   任一 worker 超时/崩溃/缺哨兵结果行或 exit 非 0 却报 fail=0 一律判失败，绝不静默丢组/少跑断言。
+const SELF_FILE = fileURLToPath(import.meta.url);
+const GROUP_IDS = ["1", "1b", "2", "2b", "2c", "2d", "2e", "2f", "3", "4", "5", "5b", "6", "7", "8", "8b"];
+const MIN_ASSERTIONS = 150;
+const WORKER_SENTINEL = "__DBMT_WORKER_RESULT__";
+// 各组基线实测耗时（秒，来自 concurrency=1 串行 wall=388.8s 分组计时），仅用于 db-maintain 内部按章节分桶；
+// 组内顺序保持 GROUP_IDS 原顺序，不做组内或跨 run-all-tests 的套件 LPT 重排。
+const GROUP_WEIGHT = {
+  "1": 6.32, "1b": 6.62, "2": 18.13, "2b": 86.09, "2c": 13.61, "2d": 20.18, "2e": 18.41,
+  "2f": 27.2, "3": 10.13, "4": 9.12, "5": 0.19, "5b": 11.95, "6": 45.55, "7": 70.39, "8": 6.56, "8b": 38.3,
+};
+const SHARD_PLAN_4 = [
+  ["1", "2c", "4", "7"],
+  ["1b", "2b", "8"],
+  ["2", "2d", "5b", "6"],
+  ["2e", "2f", "3", "5", "8b"],
+];
+function buildShardPlan(kRaw) {
+  const nRaw = Number(String(kRaw ?? "4").trim());
+  const k = Number.isInteger(nRaw) && nRaw >= 1 ? Math.min(8, GROUP_IDS.length, nRaw) : 4;
+  if (k <= 1) return [GROUP_IDS.slice()];
+  let plan;
+  if (k === 4) {
+    plan = SHARD_PLAN_4.map((arr) => arr.slice());
+  } else {
+    const bins = Array.from({ length: k }, () => ({ sum: 0, idxs: [] }));
+    const order = GROUP_IDS.map((id, idx) => ({ id, idx, w: GROUP_WEIGHT[id] || 10 }))
+      .sort((a, b) => b.w - a.w || a.idx - b.idx);
+    for (const it of order) {
+      let best = bins[0];
+      for (const b of bins) if (b.sum < best.sum - 1e-9) best = b;
+      best.sum += it.w;
+      best.idxs.push(it.idx);
+    }
+    const nonEmpty = bins.filter((b) => b.idxs.length > 0)
+      .sort((a, b) => Math.min(...a.idxs) - Math.min(...b.idxs));
+    plan = nonEmpty.map((b) => b.idxs.sort((a, c) => a - c).map((i) => GROUP_IDS[i]));
+  }
+  const flat = plan.flat();
+  const sortedFlat = [...flat].sort().join(",");
+  const sortedAll = [...GROUP_IDS].sort().join(",");
+  if (flat.length !== GROUP_IDS.length || sortedFlat !== sortedAll || plan.some((s) => s.length === 0)) {
+    throw new Error(`db-maintain 分片方案非法：${JSON.stringify(plan)}`);
+  }
+  return plan;
+}
+
+const WORKER_SPEC = String(process.env.KILO_DBMT_WORKER ?? "").trim();
+const IS_WORKER = WORKER_SPEC.length > 0;
+const RUN_DIRECT = IS_WORKER || process.argv.includes("--serial") || String(process.env.KILO_DBMT_SHARDS ?? "").trim() === "1";
+const WORKER_WANT = IS_WORKER ? new Set(WORKER_SPEC.split(",").map((s) => s.trim()).filter(Boolean)) : new Set();
+if (IS_WORKER && (WORKER_WANT.size === 0 || [...WORKER_WANT].some((id) => !GROUP_IDS.includes(id)))) {
+  throw new Error(`KILO_DBMT_WORKER 含未知或空分组 id：${JSON.stringify(WORKER_SPEC)}（合法：${GROUP_IDS.join(",")}）`);
+}
+const want = (id) => (IS_WORKER ? WORKER_WANT.has(id) : RUN_DIRECT);
+
 let pass = 0, fail = 0;
 const failed = [];
+const executedGroups = [];
+const groupTried = Object.fromEntries(GROUP_IDS.map((id) => [id, 0]));
+let currentGroup = null;
+const beginGroup = (id) => {
+  currentGroup = id;
+  if (!executedGroups.includes(id)) executedGroups.push(id);
+  for (const f of [LOG, S3LOG, ORPHAN]) fs.rmSync(f, { force: true });
+  fs.rmSync(path.join(sand, "home", ".local", "state", "kilo", "maintenance"), { recursive: true, force: true });
+};
 const t = (name, cond, extra = "") => {
+  if (currentGroup && Object.prototype.hasOwnProperty.call(groupTried, currentGroup)) groupTried[currentGroup]++;
   if (cond) { pass++; console.log(`  ok: ${name}`); }
   else { fail++; failed.push(name); console.log(`  FAIL: ${name}${extra ? ` — ${extra}` : ""}`); }
 };
@@ -76,9 +153,10 @@ fs.writeFileSync(DB, "SQLite format 3\u0000" + "x".repeat(4096)); // 只要求�
 // VACUUM/checkpoint/DELETE/incremental_vacuum 落 STUB_LOG，供断言「到底执行了什么」。
 fs.writeFileSync(STUB, `#!/bin/bash
 sql="$2"; log="\${STUB_LOG:-/dev/null}"
+if [ -n "\${STUB_SLOW:-}" ]; then sleep "\${STUB_SLOW}"; fi
 case "$sql" in
   *"PRAGMA page_count"*)       printf 'page_count\\n%s\\n' "\${STUB_PC:-1000}" ;;
-  *"PRAGMA freelist_count"*)   printf 'freelist_count\\n%s\\n' "\${STUB_FC:-0}" ;;
+  *"PRAGMA freelist_count"*)   if [ -n "\${STUB_FC_QFILE:-}" ]; then printf 'q\\n' >>"\$STUB_FC_QFILE"; fi; fc="\${STUB_FC:-0}"; if [ -n "\${STUB_FC_FILE:-}" ] && [ -r "\${STUB_FC_FILE}" ]; then fc="$(<"\${STUB_FC_FILE}")"; fi; printf 'freelist_count\\n%s\\n' "\$fc" ;;
   *"PRAGMA page_size"*)        printf 'page_size\\n4096\\n' ;;
   *"PRAGMA auto_vacuum"*)      if [ "\${STUB_AV_RC:-0}" != "0" ]; then echo "auto_vacuum read failed" >&2; exit "\${STUB_AV_RC}"; fi; if [ -f "\${S3_AV_FILE:-}" ]; then printf 'auto_vacuum\\n%s\\n' "$(<"\${S3_AV_FILE}")"; else printf 'auto_vacuum\\n%s\\n' "\${STUB_AV:-0}"; fi ;;
   *"PRAGMA quick_check"*)
@@ -89,7 +167,7 @@ case "$sql" in
       printf 'check\\n%s\\n' "\${STUB_FULL_CHECK:-\${STUB_CHECK:-ok}}" ;;
   *wal_checkpoint*)            echo checkpoint >>"$log"; echo ok ;;
   *VACUUM*)                    echo vacuum >>"$log"; echo ok ;;
-  *incremental_vacuum*)        echo incremental >>"$log"; echo ok ;;
+  *incremental_vacuum*)        echo incremental >>"$log"; if [ -n "\${STUB_IV_RET:-}" ] && [ "\${STUB_IV_RET:-0}" != "0" ]; then pages="\${sql#*incremental_vacuum(}"; pages="\${pages%%)*}"; cur="\${STUB_FC:-0}"; if [ -n "\${STUB_FC_FILE:-}" ] && [ -r "\${STUB_FC_FILE}" ]; then cur="$(<"\${STUB_FC_FILE}")"; fi; nxt=$(( cur > pages ? cur - pages : 0 )); if [ -n "\${STUB_FC_FILE:-}" ]; then printf '%s\\n' "\$nxt" >"\$STUB_FC_FILE"; fi; if [ "\${STUB_IV_RET:-0}" = "1" ]; then printf 'incremental_vacuum\\n%s\\n' "\$nxt"; elif [ "\${STUB_IV_RET:-0}" = "ok-but-dec" ]; then echo ok; elif [ "\${STUB_IV_RET:-0}" = "empty-lines" ]; then for (( _ei=0; _ei<pages; _ei++ )); do printf '\\n'; done; else printf '%s\\n' "\$STUB_IV_RET"; fi; else echo ok; fi; if [ -n "\${STUB_IV_STDERR:-}" ]; then printf '%s\\n' "\$STUB_IV_STDERR" >&2; fi ;;
   *sqlite_master*)             printf 'c\\n1\\n' ;;
   *"COUNT(*) c FROM part WHERE"*)  ofile="\${ORPHAN_FILE:-/tmp/dbmt-orphan.cnt}"; ov="\${STUB_ORPHAN:-0}"; [ -r "$ofile" ] && ov="$(<"$ofile")"; printf 'c\\n%s\\n' "$ov" ;;
   *"COUNT(*) c FROM event"*)       printf 'c\\n%s\\n' "\${STUB_EVENT:-0}" ;;
@@ -143,7 +221,8 @@ function run(args, env = {}) {
 // ── 1) 写者门禁：有 kilo 写者时【降级跳过 VACUUM】而非 exit 1 中止整个脚本 ──
 // 背景（真实事故）：旧实现 exit 1，而 kilo.exe 常驻使 writers 恒 >0 —— DELETE 清理与
 // WAL checkpoint 自 2026-09-27 起从未执行。本组断言的就是「清理必须照跑」。
-{
+if (want("1")) {
+  beginGroup("1");
   console.log("== 1) 写者门禁降级（不中止）==");
   const r = run(["--days", "30"], { KILO_WRITERS: "1" });
   t("退出码 0（旧行为 exit 1）", r.status === 0, `status=${r.status}`);
@@ -160,7 +239,8 @@ function run(args, env = {}) {
 // ── 1b) event 并发写入：残留不判失败（2026-10-26）──
 // 背景：event 是唯一持续写入的表，活跃使用时「删一批又来一批」是常态；旧实现返回非零
 // 导致每日维护恒 exit 1、state.json 不更新。这里用 STUB_EVENT=1 恒定计数模拟并发写入。
-{
+if (want("1b")) {
+  beginGroup("1b");
   console.log("== 1b) event 并发写入不误判失败 ==");
   const r = run(["--days", "30", "--no-vacuum"], { STUB_EVENT: "1" });
   t("退出码 0（并发残留不计失败）", r.status === 0, `status=${r.status}\n${r.out.slice(-800)}`);
@@ -169,7 +249,8 @@ function run(args, env = {}) {
 }
 
 // ── 2) VACUUM 阈值门控：空闲页占比 < VACUUM_MIN_PCT 时不白付独占锁 ──
-{
+if (want("2")) {
+  beginGroup("2");
   console.log("== 2) VACUUM 阈值门控 ==");
   const hi = run(["--days", "30", "--force"], { STUB_PC: "1000", STUB_FC: "400", VACUUM_MIN_PCT: "25", STUB_AV: "0" });
   t("空闲 40% ≥ 25% → 真执行 VACUUM/同连接转换", log().includes("vacuum") || s3log().includes("s3convert"), firstLine(/VACUUM[^\n]*/, hi.out));
@@ -185,7 +266,8 @@ function run(args, env = {}) {
 // ── 2b) auto_vacuum 同连接转换 + incremental_vacuum 闭环（2026-10-08 专项）──
 // kilo db CLI 的 PRAGMA 写不持久化（每调用一条语句即独立连接，实测），转换必须走
 // sqlite3 直连 `PRAGMA auto_vacuum=2; VACUUM;` 一次成型。
-{
+if (want("2b")) {
+  beginGroup("2b");
   console.log("== 2b) auto_vacuum 转换 + incremental_vacuum 闭环 ==");
   // 库当前 auto_vacuum=0 → sqlite3 multi-statement 同连接转换；不重复跑 kilo-CLI VACUUM
   const conv = run(["--days", "30", "--force"], { STUB_PC: "1000", STUB_FC: "400", VACUUM_MIN_PCT: "25", STUB_AV: "0" });
@@ -257,12 +339,112 @@ function run(args, env = {}) {
   const badS3 = run(["--days", "30", "--force"], { STUB_PC: "1000", STUB_FC: "400", VACUUM_MIN_PCT: "25", STUB_AV: "0", KSQLITE3: badS3STUB });
   t("转换失败降级旧 VACUUM（不致命）", log().includes("vacuum") && badS3.status === 0, `status=${badS3.status} log=${log().join(",")}`);
   t("降级路径有告警", /auto_vacuum 转换失败/.test(badS3.out));
+
+  // 2026-12-29 P1-2（2026-12-30 更正口径）：STUB_IV_RET=1 的标量返回仅模拟「显式回标量剩余页数的自定义包装器」；
+  // 原生 kilo db 实测返回 N 行空值（下方 empty-lines 用例），剥尾换行后为空 → 回退 freelist_count 查询同样正确收敛。
+  const ivFastFile = path.join(sand, "iv-fast-fc.txt");
+  const ivFastQ = path.join(sand, "iv-fast-fcq.log");
+  fs.writeFileSync(ivFastFile, "45000\n", "utf8");
+  fs.rmSync(ivFastQ, { force: true });
+  const ivEnv = { STUB_PC: "100000", STUB_FC: "45000", VACUUM_MIN_PCT: "100", STUB_AV: "2", STUB_FC_FILE: ivFastFile, STUB_FC_QFILE: ivFastQ };
+  const ivFast = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "1" });
+  const ivFastLog = log();
+  const ivFastQCount = fs.existsSync(ivFastQ) ? fs.readFileSync(ivFastQ, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+
+  const ivFbFile = path.join(sand, "iv-fb-fc.txt");
+  const ivFbQ = path.join(sand, "iv-fb-fcq.log");
+  fs.writeFileSync(ivFbFile, "45000\n", "utf8");
+  fs.rmSync(ivFbQ, { force: true });
+  const ivFb = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "ok-but-dec", STUB_FC_FILE: ivFbFile, STUB_FC_QFILE: ivFbQ });
+  const ivFbQCount = fs.existsSync(ivFbQ) ? fs.readFileSync(ivFbQ, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+
+  t("incremental_vacuum 数值返回直接收敛（45000→5000，2 趟）",
+    ivFast.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivFast.out) && /，2 趟/.test(ivFast.out)
+      && ivFastLog.filter((l) => l === "incremental").length === 2,
+    `status=${ivFast.status} out=${firstLine(/freelist[^\n]*/, ivFast.out)} log=${ivFastLog.join(",")}`);
+  t("incremental_vacuum 非数字输出回退 freelist_count 仍正确收敛",
+    ivFb.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivFb.out) && /，2 趟/.test(ivFb.out),
+    `status=${ivFb.status} out=${firstLine(/freelist[^\n]*/, ivFb.out)}`);
+  t("数值返回路径每趟省去 1 次 freelist_count 查询（2 趟恰少 2 次 CLI 调用）",
+    ivFbQCount - ivFastQCount === 2, `fastQ=${ivFastQCount} fallbackQ=${ivFbQCount}`);
+  for (const badNum of ["0x10", "12abc"]) {
+    const q = path.join(sand, `iv-bad-${badNum}.log`);
+    fs.writeFileSync(ivFbFile, "45000\n", "utf8");
+    fs.rmSync(q, { force: true });
+    const rBad = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: badNum, STUB_FC_FILE: ivFbFile, STUB_FC_QFILE: q });
+    const qBad = fs.existsSync(q) ? fs.readFileSync(q, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+    t(`incremental_vacuum 非纯数字输出 ${badNum} 不走快路径（回退 freelist_count 收敛）`,
+      rBad.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(rBad.out) && qBad - ivFastQCount === 2,
+      `status=${rBad.status} out=${firstLine(/freelist[^\n]*/, rBad.out)} q=${qBad}`);
+  }
+
+  // 2026-12-29 再次审查补漏：q() 分离 stdout/stderr，数字 stderr 尾行不再污染 incremental_vacuum 返回页数
+  const ivErrFile = path.join(sand, "iv-err-fc.txt");
+  const ivErrQ = path.join(sand, "iv-err-fcq.log");
+  fs.writeFileSync(ivErrFile, "45000\n", "utf8");
+  fs.rmSync(ivErrQ, { force: true });
+  const ivErr = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "1", STUB_IV_STDERR: "1", STUB_FC_FILE: ivErrFile, STUB_FC_QFILE: ivErrQ });
+  const ivErrQCount = fs.existsSync(ivErrQ) ? fs.readFileSync(ivErrQ, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+  t("incremental_vacuum 伴随数字 stderr 尾行仍按真实 stdout 收敛（不虚报回收、不提前停趟）",
+    ivErr.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivErr.out) && /，2 趟/.test(ivErr.out) && ivErrQCount - ivFastQCount === 0,
+    `status=${ivErr.status} out=${firstLine(/freelist[^\n]*/, ivErr.out)} q=${ivErrQCount}`);
+
+  // 超长纯数字防算术溢出：>15 位数字不走快路径，回退 freelist_count 收敛且无回绕
+  const ivBigFile = path.join(sand, "iv-big-fc.txt");
+  const ivBigQ = path.join(sand, "iv-big-fcq.log");
+  fs.writeFileSync(ivBigFile, "45000\n", "utf8");
+  fs.rmSync(ivBigQ, { force: true });
+  const ivBig = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "999999999999999999999999", STUB_FC_FILE: ivBigFile, STUB_FC_QFILE: ivBigQ });
+  const ivBigQCount = fs.existsSync(ivBigQ) ? fs.readFileSync(ivBigQ, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+  t("incremental_vacuum 超长数字输出不走快路径（回退 freelist_count 收敛无溢出）",
+    ivBig.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivBig.out) && /，2 趟/.test(ivBig.out) && ivBigQCount - ivFastQCount === 2,
+    `status=${ivBig.status} out=${firstLine(/freelist[^\n]*/, ivBig.out)} q=${ivBigQCount}`);
+
+  // 第5轮查漏补缺（2026-12-29）：无临时文件回退分支 stderr 不再并回 _QOUT——数字 stderr 尾行
+  // 在回退路径同样不得污染数值解析（旧实现 2>&1 合并会让 _is_uint_last 把 stderr 尾行数字当真实剩余页数）
+  const ivFbErrFile = path.join(sand, "iv-fberr-fc.txt");
+  const ivFbErrQ = path.join(sand, "iv-fberr-fcq.log");
+  fs.writeFileSync(ivFbErrFile, "45000\n", "utf8");
+  fs.rmSync(ivFbErrQ, { force: true });
+  const ivFbErr = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "1", STUB_IV_STDERR: "1", STUB_FC_FILE: ivFbErrFile, STUB_FC_QFILE: ivFbErrQ, TMPDIR: path.join(sand, "no-such-tmpdir") });
+  t("无临时文件回退分支数字 stderr 尾行不污染数值解析（与临时文件路径同口径）",
+    ivFbErr.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivFbErr.out) && /，2 趟/.test(ivFbErr.out),
+    `status=${ivFbErr.status} out=${firstLine(/freelist[^\n]*/, ivFbErr.out)}`);
+
+  // 第5轮查漏补缺：q() 成功路径 CLI stderr 告警透传（旧实现捕获后静默丢弃，上游告警不可观测）
+  const ivWarnFile = path.join(sand, "iv-warn-fc.txt");
+  fs.writeFileSync(ivWarnFile, "45000\n", "utf8");
+  const ivWarn = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "1", STUB_IV_STDERR: "stub-warn-9f3a", STUB_FC_FILE: ivWarnFile });
+  t("成功路径 CLI stderr 告警透传到脚本 stderr（_QOUT 仍仅 stdout 不受污染）",
+    ivWarn.status === 0 && ivWarn.out.includes("stub-warn-9f3a") && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivWarn.out),
+    `status=${ivWarn.status} out=${firstLine(/freelist[^\n]*/, ivWarn.out)}`);
+
+  // 第5轮查漏补缺：_set_int 前导零先剥——16 字符前导零值（值 20000）不再被 15 位长度上限误拒成 0
+  // （旧实现 FL_NOW 误判 0 会直接跳过增量回收段；STUB_FC_FILE 置空让桩直接用 STUB_FC 应答）
+  const ivZero = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_FC: "0000000000020000", STUB_FC_FILE: "" });
+  t("前导零 16 字符 freelist（值 20000）正确解析进入增量回收段（不再误判 0 跳过）",
+    ivZero.status === 0 && /== incremental_vacuum/.test(ivZero.out) && /note: freelist 未下降/.test(ivZero.out),
+    `status=${ivZero.status} out=${firstLine(/freelist[^\n]*/, ivZero.out)}`);
+
+  // 第7轮查漏补缺（2026-12-30 真实 kilo db 协议实测）：原生 `PRAGMA incremental_vacuum(N)` stdout 是 N 个空行，
+  // bash 剥尾换行后 _QOUT 为空 → 走回退 freelist_count 路径正确收敛（不得虚报 0 剩余或提前停趟）
+  const ivRealFile = path.join(sand, "iv-real-fc.txt");
+  const ivRealQ = path.join(sand, "iv-real-fcq.log");
+  fs.writeFileSync(ivRealFile, "45000\n", "utf8");
+  fs.rmSync(ivRealQ, { force: true });
+  const ivReal = run(["--days", "30", "--ivac", "20000"], { ...ivEnv, STUB_IV_RET: "empty-lines", STUB_FC_FILE: ivRealFile, STUB_FC_QFILE: ivRealQ });
+  const ivRealQCount = fs.existsSync(ivRealQ) ? fs.readFileSync(ivRealQ, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+  t("原生 kilo db 空行返回形态（empty-lines）回退 freelist_count 正确收敛且查询次数同回退对照",
+    ivReal.status === 0 && /freelist 45000 -> 5000 页，回收 40000 页/.test(ivReal.out) && /，2 趟/.test(ivReal.out)
+      && ivRealQCount === ivFbQCount,
+    `status=${ivReal.status} out=${firstLine(/freelist[^\n]*/, ivReal.out)} q=${ivRealQCount} fbQ=${ivFbQCount}`);
 }
 
 // ── 2c) 孤儿 part 回收（2026-10-26：kilo db CLI 连接不开外键，删 message 不级联 part，必须显式清）──
 // 桩对 part 带 WHERE 的计数/删除做有状态应答（orphan.cnt 按 LIMIT 递减），真实镜像
 // delete_batched 的收敛循环；不设 STUB_ORPHAN 时计 0，验证「无孤儿零开销」。
-{
+if (want("2c")) {
+  beginGroup("2c");
   console.log("== 2c) 孤儿 part 批量清理 ==");
   const r = run(["--days", "30", "--no-vacuum", "--batch-part", "2"], { STUB_ORPHAN: "5" });
   t("退出码 0", r.status === 0, `status=${r.status}`);
@@ -434,7 +616,8 @@ const column = (file, sql, name) => rowsOf(file, sql).map((r) => r[name]);
 const sameSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean) : []);
 
-{
+if (want("2d")) {
+  beginGroup("2d");
   console.log("== 2d) 真实 SQLite 金标准组 ==");
   seedRealDb(REAL_DB);
   fs.rmSync(REAL_LOG, { force: true });
@@ -474,7 +657,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   t("真实库：首个 kbm DELETE 在首个 board DELETE 前", iKbm >= 0 && iBoard > iKbm, `kbm=${iKbm} board=${iBoard}`);
 }
 
-{
+if (want("2e")) {
+  beginGroup("2e");
   console.log("== 2e) 真实库 kbm 失败注入（跳过 board）==");
   seedRealDb(REAL_FAIL_DB);
   const db = new DatabaseSync(REAL_FAIL_DB);
@@ -513,7 +697,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 // ── 2f) 完整性校验失败必须影响退出码（2026-12-10）──
 // 旧版 quick_check/integrity_check 非 ok 或命令失败只打印告警，stats 仍记 ok、exit 0，
 // 心跳会把“库可能已损坏”当健康。这里钉死 FAILED=1 → stats failed → exit 1。
-{
+if (want("2f")) {
+  beginGroup("2f");
   console.log("== 2f) quick_check/integrity_check 失败必须 exit 1 ==");
   const home = path.join(sand, "home");
   const maintDir = path.join(home, ".local", "state", "kilo", "maintenance");
@@ -542,6 +727,46 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   t("auto_vacuum 读取失败不写假 0，stats 明确 failed",
     r.status === 1 && /^lastResult=failed$/m.test(stats) && /^autoVacuum=$/m.test(stats),
     `status=${r.status} ${stats.replace(/\n/g, " | ")}`);
+
+  // 第7轮查漏补缺：stats 被外部/旧版写入前导零 failStreak=09 时，$(( prev_streak + 1 )) 会把 09 当非法八进制
+  // 触发 value too great for base（set -e 下中止 write_stats / 早失败半写 tmp 残留），必须 10# 十进制归一
+  fs.mkdirSync(maintDir, { recursive: true });
+  fs.writeFileSync(statsFile, "failStreak=09\nlastResult=failed\n", "utf8");
+  r = run(["--days", "30", "--no-vacuum"], { STUB_AV_RC: "1" });
+  stats = fs.existsSync(statsFile) ? fs.readFileSync(statsFile, "utf8") : "";
+  t("write_stats 遇前导零 failStreak=09 按十进制累加为 10 且不中止写盘",
+    r.status === 1 && /^lastResult=failed$/m.test(stats) && /^failStreak=10$/m.test(stats),
+    `status=${r.status} ${stats.replace(/\n/g, " | ")}`);
+  // 第8轮查漏补缺：长度钳制须先剥前导零再查 15 位（与 _set_int 口径一致）——16 字符补零值 8 不得被误归 0
+  fs.writeFileSync(statsFile, "failStreak=000000000000008\nlastResult=failed\n", "utf8");
+  r = run(["--days", "30", "--no-vacuum"], { STUB_AV_RC: "1" });
+  stats = fs.existsSync(statsFile) ? fs.readFileSync(statsFile, "utf8") : "";
+  t("write_stats 遇 16 字符补零 failStreak 剥前导零后按值 8 累加为 9",
+    r.status === 1 && /^failStreak=9$/m.test(stats),
+    `status=${r.status} ${stats.replace(/\n/g, " | ")}`);
+  const tmpPath = `${statsFile}.tmp`;
+  fs.rmSync(tmpPath, { recursive: true, force: true });
+  fs.mkdirSync(tmpPath);
+  fs.writeFileSync(statsFile, "lastResult=failed\nfailStreak=3\n", "utf8");
+  r = run(["--days", "30", "--no-vacuum"], { STUB_AV_RC: "1" });
+  stats = fs.existsSync(statsFile) ? fs.readFileSync(statsFile, "utf8") : "";
+  t("write_stats 写 .tmp 失败（预占为目录）不中止脚本且旧 stats 保留",
+    r.status === 1 && /^failStreak=3$/m.test(stats),
+    `status=${r.status} ${stats.replace(/\n/g, " | ")}`);
+  fs.rmSync(tmpPath, { recursive: true, force: true });
+  const efHome = path.join(sand, "early-fail-octal-home");
+  const efDir = path.join(efHome, ".local", "state", "kilo", "maintenance");
+  fs.mkdirSync(efDir, { recursive: true });
+  fs.writeFileSync(path.join(efDir, "db-stats.txt"), "lastResult=ok\nfailStreak=08\n", "utf8");
+  const efEnv = { ...process.env, HOME: efHome, USERPROFILE: efHome, KILO_EXE: path.join(sand, "missing-kilo-octal.exe"), XDG_DATA_HOME: DATA, KILO_MAINT_STATS: "1" };
+  delete efEnv.KILO_DB;
+  const efRun = spawnSync(BASH, [DBMT, "--days", "30"], { encoding: "utf8", cwd: sand, env: efEnv });
+  const efTxt = fs.existsSync(path.join(efDir, "db-stats.txt")) ? fs.readFileSync(path.join(efDir, "db-stats.txt"), "utf8") : "";
+  t("write_early_failure 遇前导零 failStreak=08 写 failStreak=9 且无 .tmp 残留/半写",
+    efRun.status === 1 && /^lastResult=failed$/m.test(efTxt) && /^failStreak=9$/m.test(efTxt)
+      && !fs.existsSync(path.join(efDir, "db-stats.txt.tmp")),
+    `status=${efRun.status} stats=${efTxt.replace(/\n/g, " | ")}`);
+  fs.rmSync(statsFile, { force: true });
   // item 7：旧注释声称 storage 失败不影响退出码，实际行为已改为 FAILED=1——钉死两者同步。
   const dsrc = fs.readFileSync(DBMT, "utf8");
   t("storage-maintain 失败/缺 node 均置 FAILED=1（注释与行为同步）",
@@ -550,7 +775,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 }
 
 // ── 3) --status：只读体检 + 空闲占比 + 维护建议 ──
-{
+if (want("3")) {
+  beginGroup("3");
   console.log("== 3) --status 体检 ==");
   const r = run(["--status"], { STUB_PC: "2000", STUB_FC: "1000" });
   t("退出码 0", r.status === 0);
@@ -590,7 +816,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 }
 
 // ── 4) 参数校验：非法值必须在动手前被拒 ──
-{
+if (want("4")) {
+  beginGroup("4");
   console.log("== 4) 参数校验 ==");
   t("--days 0 → exit 2（0 会删光当日消息）", run(["--days", "0"]).status === 2);
   t("--batch 0 → exit 2（否则 DELETE…LIMIT 0 死循环）", run(["--batch", "0"]).status === 2);
@@ -669,7 +896,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 // ── 5) storage-maintain 的 MSYS 路径转换 ──
 // 背景（真实事故）：原生 node 收到 /d/work/... 会解析成 D:\d\work\... → MODULE_NOT_FOUND，
 // 回收步骤因此静默失败。断言正向可用 + 反向确实会炸。
-{
+if (want("5")) {
+  beginGroup("5");
   console.log("== 5) storage-maintain 路径转换 ==");
   const src = fs.readFileSync(DBMT, "utf8");
   t("源码经 cygpath -m 转换后调用", /STORAGE_SCRIPT="\$\(cygpath -m /.test(src) && /"\$NODE_BIN" "\$STORAGE_SCRIPT"/.test(src));
@@ -690,7 +918,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 }
 
 // ── 5b) storage-maintain 失败必须进入 stats 与最终退出码 ──
-{
+if (want("5b")) {
+  beginGroup("5b");
   console.log("== 5b) storage 失败可观测 ==");
   const wrapperDir = path.join(sand, "node-fail-storage");
   fs.mkdirSync(wrapperDir, { recursive: true });
@@ -740,8 +969,14 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 }
 
 // ── 6) 引导死锁 flag / db-stats 闭环（2026-11-04 全自动化）──
-{
+if (want("6")) {
+  beginGroup("6");
   console.log("== 6) flag/stats 闭环 ==");
+  // 本组 live 分支（删 KILO_DB）按 XDG_DATA_HOME=$DATA 定位 $DATA/kilo/kilo.db 作为 live 库；
+  // 显式自备该文件，不再隐式依赖组 3 测试 XDG 路径时顺带留下的副本（支持任意分片/任意组序）。
+  const xdgLiveKiloDir = path.join(DATA, "kilo");
+  fs.mkdirSync(xdgLiveKiloDir, { recursive: true });
+  fs.copyFileSync(DB, path.join(xdgLiveKiloDir, "kilo.db"));
   const homeDir = path.join(sand, "home");
   const maintDir = path.join(homeDir, ".local", "state", "kilo", "maintenance");
   const flagFile = path.join(maintDir, "vacuum-needed.flag");
@@ -760,7 +995,7 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const firstDbBytes = (/^dbBytes=(\d+)$/m.exec(stats) || [])[1];
   const firstFreeBytes = (/^freeBytes=(\d+)$/m.exec(stats) || [])[1];
   r = run(["--days", "30"], { STUB_PC: "2000", STUB_FC: "100", STUB_AV: "2", KILO_WRITERS: "3" });
-  stats = fs.readFileSync(statsFile, "utf8");
+  stats = fs.existsSync(statsFile) ? fs.readFileSync(statsFile, "utf8") : "";
   t("stats prev 链：第二轮内嵌 prevBytes=第一轮 dbBytes",
     new RegExp(`^prevBytes=${firstDbBytes}$`, "m").test(stats) && /^prevUpdatedAt=\S+$/m.test(stats),
     stats.split("\n").slice(0, 2).join(" | "));
@@ -801,7 +1036,7 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   fs.writeFileSync(statsLiveFlag, "unresolvedSince=2020-01-01T00:00:00Z\n");
   r = spawnSync(BASH, [DBMT, "--days", "30"], { encoding: "utf8", cwd: sand, env: statsLiveEnv });
   t("live AV=2 run 清掉遗留 flag（自愈闭环另一半）",
-    r.status === 0 && !fs.existsSync(statsLiveFlag), `status=${r.status}`);
+    r.status === 0 && !fs.existsSync(statsLiveFlag), `status=${r.status} out=${((r.stdout || "") + (r.stderr || "")).slice(-800)}`);
 
   // live 从 auto_vacuum=0 成功转换 → 最终实测 2 → 清 flag。旧版在转换前按初始 AV_MODE
   // 清，转换成功路径反而留 stale flag；本用例用可编程 AV 状态文件端到端钉死顺序。
@@ -842,12 +1077,13 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const out = (r.stdout || "") + (r.stderr || "");
   t("死锁态提示已写 flag（不再让用户手动关 Kilo）", /已写 vacuum-needed\.flag/.test(out), firstLine(/已写[^\n]*/, out));
   t("flag 已写入", fs.existsSync(lockFlag));
-  const flag1 = fs.readFileSync(lockFlag, "utf8");
+  const flag1 = fs.existsSync(lockFlag) ? fs.readFileSync(lockFlag, "utf8") : "";
   t("flag 含 unresolvedSince + reason（首帧固定）",
     /^unresolvedSince=\S+$/m.test(flag1) && /^reason=auto_vacuum=0/m.test(flag1), flag1.replace(/\n/g, " | "));
   r = spawnSync(BASH, [DBMT, "--days", "30"], { encoding: "utf8", cwd: sand, env: lockEnv });
-  const flag2 = fs.readFileSync(lockFlag, "utf8");
+  const flag2 = fs.existsSync(lockFlag) ? fs.readFileSync(lockFlag, "utf8") : "";
   t("第二轮不刷新 unresolvedSince（裁决阻断项：按 mtime 判超时会永久卡死）",
+    flag1 !== "" && flag2 !== "" &&
     (/^unresolvedSince=(\S+)$/m.exec(flag1) || [])[1] === (/^unresolvedSince=(\S+)$/m.exec(flag2) || [])[1]
       && /^lastAttempt=/m.test(flag2), flag2.split("\n").filter(Boolean).join(" | "));
 
@@ -860,7 +1096,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 // ── 7) reclaim-intent 意图消费（MoA P0-4，2026-11-04）──
 // 心跳发现「日增 > 回收上限」时原子写 {issuedAt, rounds}；db-maintain 消费侧钉死：
 // clamp 20..40、24h 新鲜度、单次消费（rename 出 consumed-<stamp> 审计副本）。
-{
+if (want("7")) {
+  beginGroup("7");
   console.log("== 7) reclaim-intent 意图消费 ==");
   const homeDir = path.join(sand, "home");
   const maintDir = path.join(homeDir, ".local", "state", "kilo", "maintenance");
@@ -951,7 +1188,8 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   t("--status 不消费意图（只读红线）", fs.existsSync(intentFile), `status=${r.status}`);
 }
 
-{
+if (want("8")) {
+  beginGroup("8");
   console.log("== 8) 提速加固回归（临时文件回退 / 退出清理 / 库大小探测不依赖 $0）==");
   const statusEnv = { STUB_PC: "2000", STUB_FC: "1000", STUB_AV: "0", KILO_WRITERS: "3" };
 
@@ -962,9 +1200,34 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
 
   const tmpDir = fs.mkdtempSync(path.join(sand, "tmpdir-"));
   const r2 = run(["--status"], { ...statusEnv, TMPDIR: tmpDir });
-  const residue = fs.readdirSync(tmpDir).filter((f) => /^kilo-db-maintain\..*qout/.test(f));
-  t("退出后临时输出文件被清理（无 kilo-db-maintain.*qout* 残留）",
+  const residue = fs.readdirSync(tmpDir).filter((f) => /^kilo-db-maintain\..*q(out|err)/.test(f));
+  t("退出后临时输出文件被清理（无 kilo-db-maintain.*qout/qerr* 残留）",
     r2.status === 0 && residue.length === 0, `status=${r2.status} residue=${residue.join(",")}`);
+
+  // 第5轮查漏补缺（2026-12-29）：read_pragma 16 位溢出回落 0 的既有行为钉死（此前无测试覆盖）
+  const rBig = run(["--status"], { ...statusEnv, STUB_PC: "9999999999999999", STUB_FC: "9999999999999999" });
+  t("PRAGMA 16 位数字回落 0（不回绕、不误算可回收体积）",
+    rBig.status === 0 && !/可回收:/.test(rBig.out) && !/FAIL: /.test(rBig.out),
+    `status=${rBig.status} ${firstLine(/可回收[^\n]*/, rBig.out)}`);
+
+  // 第5轮查漏补缺：SIGTERM 中断也必须清理临时文件（bash 对未 trap 的信号直接终止不执行
+  // EXIT trap，旧实现会残留含 SQL 输出的 qout/qerr）；外层 bash 后台起脚本、3s 后 TERM、
+  // 断言 SIGEXIT 143 与零残留（STUB_SLOW 让首个查询睡 10s 制造稳定中断窗口）。
+  const sigTmp = fs.mkdtempSync(path.join(sand, "sig-tmp-"));
+  try {
+    const rSig = spawnSync(BASH, ["-c", '"$0" --status & p=$!; sleep 3; kill -TERM "$p" 2>/dev/null; wait "$p"; echo "SIGEXIT:$?"', DBMT], {
+      encoding: "utf8", cwd: sand, timeout: 30000,
+      env: { ...process.env, KILO_DB: DB, KILO_EXE: STUB, KSQLITE3: S3STUB, STUB_LOG: LOG, S3_LOG: S3LOG, ORPHAN_FILE: ORPHAN,
+        XDG_DATA_HOME: DATA, HOME: path.join(sand, "home"), USERPROFILE: path.join(sand, "home"),
+        KILO_WRITERS: "0", TMPDIR: sigTmp, STUB_SLOW: "10" },
+    });
+    const sigResidue = fs.readdirSync(sigTmp).filter((f) => /^kilo-db-maintain\..*q(out|err)/.test(f));
+    t("SIGTERM 中断也清理 qout/qerr 临时文件（信号 trap exit 复用 EXIT 清理）",
+      /SIGEXIT:143/.test(rSig.stdout || "") && sigResidue.length === 0,
+      `status=${rSig.status} stdoutTail=${(rSig.stdout || "").slice(-120)} residue=${JSON.stringify(sigResidue)}`);
+  } finally {
+    fs.rmSync(sigTmp, { recursive: true, force: true });
+  }
 
   const bigDb = path.join(sand, "big-copy.db");
   fs.writeFileSync(bigDb, Buffer.alloc(12 * 1024 * 1024, 1));
@@ -975,7 +1238,10 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
   const out3 = (r3.stdout || "") + (r3.stderr || "");
   t("标准输入调用（$0 不可 stat）仍读出库大小 0.01 GB",
     r3.status === 0 && /文件: .*\(0\.01 GB/.test(out3), `status=${r3.status} ${firstLine(/文件:[^\n]*/, out3)}`);
+}
 
+if (want("8b")) {
+  beginGroup("8b");
   console.log("== 8b) KILO_MAINT_STATE_HOME 状态根口径（与 ps1 / 心跳 / vacuum-boot 对齐）==");
   const statsIn = (home) => path.join(home, ".local", "state", "kilo", "maintenance", "db-stats.txt");
   const baseEnv = { STUB_PC: "2000", STUB_FC: "100", STUB_AV: "2" };
@@ -1007,8 +1273,148 @@ const sqlLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").sp
     `status=${rFwd.status} stats=${fs.existsSync(statsIn(overrideFwd))} out=${rFwd.out.slice(-300)}`);
 }
 
-fs.rmSync(sand, { recursive: true, force: true });
-console.log(`\n${pass} passed, ${fail} failed`);
-if (fail) { console.log("FAILED:\n" + failed.map((f) => "  " + f).join("\n")); }
-// 不 process.exit：管道/CI 下未 flush 的 stdout 会被截断，失败断言看不到（2026-12-08 实证）。
-process.exitCode = fail ? 1 : 0;
+function runDbmtWorker(ids, timeoutMs) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    let child = null;
+    let timer = null;
+    let graceTimer = null;
+    let forceTimer = null;
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let spawnErr = "";
+    const finish = (code, signal, extra = {}) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (forceTimer) clearTimeout(forceTimer);
+      const m = stdout.match(new RegExp(`^${WORKER_SENTINEL}(\\{.*\\})\\s*$`, "m"));
+      let json = null;
+      if (m) { try { json = JSON.parse(m[1]); } catch { json = null; } }
+      resolve({ ids, code, signal, timedOut, error: extra.error || spawnErr, stdout, stderr, json, wallMs: Date.now() - t0 });
+    };
+    try {
+      child = spawn(process.execPath, [SELF_FILE], {
+        cwd: path.dirname(SELF_FILE),
+        env: { ...process.env, KILO_DBMT_WORKER: ids.join(","), KILO_DBMT_SHARDS: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (e) {
+      finish(null, null, { error: String(e?.message ?? e) });
+      return;
+    }
+    child.stdout?.on("data", (d) => { stdout += String(d); });
+    child.stderr?.on("data", (d) => { stderr += String(d); });
+    child.on("error", (e) => { spawnErr = String(e?.message ?? e); finish(null, null, { error: spawnErr }); });
+    child.on("close", (code, signal) => finish(code, signal));
+    child.on("exit", (code, signal) => {
+      graceTimer = setTimeout(() => finish(code, signal), 1500);
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (process.platform === "win32") {
+          const k = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+          k.on("error", () => { try { child.kill("SIGKILL"); } catch {} });
+        } else child.kill("SIGKILL");
+      } catch { try { child.kill("SIGKILL"); } catch {} }
+      forceTimer = setTimeout(() => finish(null, "SIGKILL"), 3000);
+    }, timeoutMs);
+  });
+}
+
+const cleanSand = () => { try { fs.rmSync(sand, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试结果 */ } };
+process.on("exit", cleanSand);
+
+if (IS_WORKER) {
+  cleanSand();
+  // 哨兵行放最后供父进程解析；失败列表与计数同时带出，任何 fail 使 worker exitCode=1。
+  console.log(WORKER_SENTINEL + JSON.stringify({ groups: executedGroups, groupTried, pass, fail, failed }));
+  // 不 process.exit：管道下未 flush 的 stdout 会被截断（2026-12-08 实证）。
+  process.exitCode = fail ? 1 : 0;
+} else if (RUN_DIRECT) {
+  const missing = GROUP_IDS.filter((id) => !executedGroups.includes(id) || !(groupTried[id] > 0));
+  let totalFail = fail;
+  const failedAll = [...failed];
+  if (missing.length) {
+    totalFail++;
+    failedAll.push(`分组覆盖自检（未执行分组：${missing.join(",")}）`);
+  }
+  const triedSum = Object.values(groupTried).reduce((a, b) => a + b, 0);
+  if (triedSum < MIN_ASSERTIONS || triedSum !== pass + fail) {
+    totalFail++;
+    failedAll.push(`断言总数自检（tried=${triedSum}，pass+fail=${pass + fail}，下限=${MIN_ASSERTIONS}）`);
+  }
+  cleanSand();
+  if (failedAll.length) console.log("FAILED:\n" + failedAll.map((f) => "  " + f).join("\n"));
+  console.log(`\n${pass} passed, ${totalFail} failed`);
+  process.exitCode = totalFail ? 1 : 0;
+} else {
+  (async () => {
+    const wall0 = Date.now();
+    let totalPass = 0;
+    let totalFail = 0;
+    const failedAll = [];
+    try {
+      const plan = buildShardPlan(process.env.KILO_DBMT_SHARDS ?? "4");
+      const workerTimeoutMs = 300_000;
+      const results = await Promise.all(plan.map((ids) => runDbmtWorker(ids, workerTimeoutMs)));
+      for (const w of results) {
+        const lines = String(w.stdout || "").split(/\r?\n/).filter((l) => !l.startsWith(WORKER_SENTINEL));
+        const body = lines.join("\n").trim();
+        if (body) console.log(`--- shard [${w.ids.join(",")}] wall=${(w.wallMs / 1000).toFixed(1)}s ---\n${body}`);
+        if (w.stderr && String(w.stderr).trim()) console.log(`--- shard stderr [${w.ids.join(",")}] ---\n${String(w.stderr).trim()}`);
+      }
+      const seenGroups = new Map();
+      let triedSum = 0;
+      results.forEach((w, wi) => {
+        const ids = plan[wi];
+        if (!w.json) {
+          const why = w.timedOut ? `超时 ${workerTimeoutMs}ms` : w.error ? `启动/运行异常 ${w.error}` : `exit=${w.code} signal=${w.signal}`;
+          const tail = (String(w.stdout || "") + "\n" + String(w.stderr || "")).trim().split(/\r?\n/).slice(-8).join("\n");
+          totalFail++;
+          failedAll.push(`worker[${ids.join(",")}] 未返回有效结果（${why}）\n${tail}`);
+          return;
+        }
+        totalPass += Number(w.json.pass) || 0;
+        totalFail += Number(w.json.fail) || 0;
+        for (const f of (Array.isArray(w.json.failed) ? w.json.failed : [])) failedAll.push(`[${w.ids.join(",")}] ${f}`);
+        if (w.code !== 0 && !(Number(w.json.fail) > 0)) {
+          totalFail++;
+          failedAll.push(`worker[${ids.join(",")}] 结果 fail=0 但进程 exit=${w.code}`);
+        }
+        for (const g of (Array.isArray(w.json.groups) ? w.json.groups : [])) seenGroups.set(g, (seenGroups.get(g) || 0) + 1);
+        for (const id of GROUP_IDS) triedSum += Number(w.json.groupTried?.[id]) || 0;
+        for (const id of ids) {
+          if (!(Number(w.json.groupTried?.[id]) > 0)) {
+            totalFail++;
+            failedAll.push(`worker[${ids.join(",")}] 未实际执行分组 ${id}`);
+          }
+        }
+      });
+      const missingOrDup = GROUP_IDS.filter((id) => (seenGroups.get(id) || 0) !== 1);
+      if (missingOrDup.length || seenGroups.size !== GROUP_IDS.length) {
+        totalFail++;
+        failedAll.push(`分组集合对账失败（未恰好执行 1 次：${missingOrDup.join(",") || "存在未知多余分组"}）`);
+      }
+      if (triedSum < MIN_ASSERTIONS || triedSum !== totalPass + totalFail) {
+        totalFail++;
+        failedAll.push(`断言总数对账失败（groupTried 合计=${triedSum}，pass+fail=${totalPass + totalFail}，下限=${MIN_ASSERTIONS}）`);
+      }
+      const maxWorkerMs = results.length ? Math.max(...results.map((w) => w.wallMs)) : 0;
+      cleanSand();
+      if (failedAll.length) console.log("FAILED:\n" + failedAll.map((f) => "  " + f).join("\n"));
+      console.log(`db-maintain parallel wall=${((Date.now() - wall0) / 1000).toFixed(1)}s shards=${plan.length} maxShard=${(maxWorkerMs / 1000).toFixed(1)}s assertions=${triedSum}`);
+      console.log(`${totalPass} passed, ${totalFail} failed`);
+      process.exitCode = totalFail ? 1 : 0;
+    } catch (e) {
+      cleanSand();
+      console.error(String(e?.stack ?? e));
+      process.exitCode = 1;
+    }
+  })();
+}

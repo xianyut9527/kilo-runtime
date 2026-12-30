@@ -1520,12 +1520,103 @@ function autoUnattendedBlockReason(cmd) {
   return blockAutoWalk(String(cmd ?? ""), 0, safeCwd());
 }
 
+// ── explore 只读语法预教（P0-3）────────────────────────────────────────────
+// 背景：explore 内置 bash 规则以「deny:* + 只读命令白名单 + 尾部 *|*/*;* 等硬拒」构成。
+// 实测白名单放行 rg/grep/cat/head/tail/ls/git status/git diff/git log 等，但任何位置的 |
+// （含引号内正则 "a|b"）命中 *|*，PowerShell cmdlet 落兜底 deny。硬拒来自宿主权限层，
+// permission.ask 钩子翻转有绕过安全层风险（记忆 2myn 禁止做），改走系统提示词尾部追加。
+// 钩子实证（7.11.3 kilo.exe）：experimental.chat.system.transform 入参 {sessionID, model}
+// （部分调用带 agent），宿主会把 output.system.slice(1) 合并进 [0]——只 push 不改 [0]。
+const EXPLORE_SYSTEM_NOTE =
+  "[explore 只读与 bash 约束] 严格只读，不创建/修改任何文件（含 Temp 脚本）。优先 glob/grep/read/list；" +
+  "bash 只跑单条只读白名单命令（rg foo src、rg -e 词1 -e 词2 src、cat/head/tail/ls 带路径参数、git status --short、git diff HEAD、git log -5）。" +
+  "禁任何位置的 |（含引号内正则 \"a|b\"，命中 *|* 拒）、;、&&、||、>、反引号、$(、换行、bash -c/cmd /c/pwsh -Command。" +
+  "禁 PowerShell cmdlet（Get-ChildItem/Select-Object 等被拒），多词检索用 rg -e 词1 -e 词2 而非 \"词1|词2\"。" +
+  "不跑 node/npm -v 探测或脚本执行，留给父代理。步数 ≤15；同一文件用 offset/limit 读新区间，勿整读重读。";
+
+function isExploreAgentName(v) {
+  return typeof v === "string" && v.trim().toLowerCase() === "explore";
+}
+
+function isExploreSessionRow(row) {
+  if (!row || typeof row !== "object") return false;
+  const info = row.data && typeof row.data === "object" ? row.data : row;
+  return isExploreAgentName(info.agent ?? info.mode);
+}
+
+// 纯函数：仅在确认为 explore 且 system 为数组时尾部去重 push，不改 system[0]。
+function appendExploreSystemNote(output, isExplore) {
+  if (!isExplore || !output || !Array.isArray(output.system)) return false;
+  if (!output.system.includes(EXPLORE_SYSTEM_NOTE)) output.system.push(EXPLORE_SYSTEM_NOTE);
+  return true;
+}
+
 // 不得 export：Kilo vE2 加载器会把模块里每个导出的函数都当插件工厂调用一遍
 // （与包装函数不同引用 → 钩子被重复注册两份）。实现保持模块私有，只导出包装后的工厂。
-const PermissionGuardImpl = async () => {
+const PermissionGuardImpl = async (ctx) => {
+  const client = ctx?.client;
+  // sessionID → { v, ts, fail } 缓存（有界 256；正常结果 TTL 10min，超时/请求失败短 TTL 30s），
+  // 同 session in-flight 合并，避免 session.get 挂起时每轮 prompt 重复阻塞 ~1.5s。
+  const exploreSessionCache = new Map();
+  const exploreLookupInflight = new Map();
+  const EXPLORE_CACHE_TTL_MS = 600_000;
+  const EXPLORE_FAIL_TTL_MS = 30_000;
+  const EXPLORE_LOOKUP_TIMEOUT_MS = 1500;
+  const lookupExploreSession = async (sid) => {
+    if (!sid || typeof client?.session?.get !== "function") return false;
+    const key = String(sid);
+    const hit = exploreSessionCache.get(key);
+    if (hit && Date.now() - hit.ts < (hit.fail ? EXPLORE_FAIL_TTL_MS : EXPLORE_CACHE_TTL_MS)) return hit.v;
+    const pending = exploreLookupInflight.get(key);
+    if (pending) return pending;
+    let job;
+    job = (async () => {
+      let timer;
+      try {
+        const timeoutP = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), EXPLORE_LOOKUP_TIMEOUT_MS);
+          if (typeof timer?.unref === "function") timer.unref();
+        });
+        const res = await Promise.race([
+          Promise.resolve().then(() => client.session.get({ path: { id: key } })).catch(() => null),
+          timeoutP,
+        ]);
+        const store = (v, fail) => {
+          if (exploreSessionCache.size >= 256) {
+            const oldest = exploreSessionCache.keys().next().value;
+            exploreSessionCache.delete(oldest);
+          }
+          exploreSessionCache.set(key, { v, ts: Date.now(), fail });
+          return v;
+        };
+        if (!res || typeof res !== "object") return store(false, true);
+        return store(isExploreSessionRow(res), false);
+      } catch {
+        return false;
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (exploreLookupInflight.get(key) === job) exploreLookupInflight.delete(key);
+      }
+    })();
+    exploreLookupInflight.set(key, job);
+    return job;
+  };
+
   // 禁用态每工厂实例 stderr 告警一次：静默放行必须可观测（防变量被环境继承后长期失效）。
   let disabledWarned = false;
   return {
+    "experimental.chat.system.transform": async (input, output) => {
+      try {
+        if (process.env.KILO_PERMISSION_GUARD_DISABLE === "1") return;
+        if (!output || !Array.isArray(output.system)) return;
+        const direct = input?.agent;
+        if (typeof direct === "string" && direct.trim()) {
+          appendExploreSystemNote(output, isExploreAgentName(direct));
+          return;
+        }
+        appendExploreSystemNote(output, await lookupExploreSession(input?.sessionID));
+      } catch { /* fail-open：提示词追加异常绝不阻断对话 */ }
+    },
     "tool.execute.before": async (input, output) => {
       if (process.env.KILO_PERMISSION_GUARD_DISABLE === "1") {
         if (!disabledWarned) {
@@ -1660,4 +1751,11 @@ export const PermissionGuard = async (ctx = {}) => {
 };
 
 // 工具函数经 _export 普通对象暴露（无 server 属性，加载器不当作插件工厂调用）
-export const _export = { unattendedAutoActive, autoUnattendedBlockReason };
+export const _export = {
+  unattendedAutoActive,
+  autoUnattendedBlockReason,
+  isExploreAgentName,
+  isExploreSessionRow,
+  appendExploreSystemNote,
+  EXPLORE_SYSTEM_NOTE,
+};

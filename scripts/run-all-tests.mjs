@@ -8,8 +8,10 @@
 //
 // 用法：node scripts/run-all-tests.mjs    （全绿退出 0；任一失败退出 1 并打印失败尾部）
 // 可选 env：
-//   KILO_TEST_NODE        受支持的 node 绝对路径（默认当前进程 node，入口先探测版本再运行）
-//   KILO_TEST_CONCURRENCY 并发套件数 1..8（默认 1 串行；>8 纯整数钳到 8）
+//   KILO_TEST_NODE        受支持的 node 绝对路径（默认先用当前进程 node；当前 node 不受支持时
+//                         自动发现 hermes/LOCALAPPDATA/PATH 下 Node 22.18+ 并用它跑所有套件）
+//   KILO_TEST_CONCURRENCY 并发套件数 1..8（默认 4 并发，完成一套立即打印进度 [已完成/总数]；
+//                         设 1 回到串行；>8 纯整数钳到 8）
 //   KILO_TEST_ONLY        逗号分隔 label 子串，只跑匹配套件（无匹配直接报错，不静默假绿）
 //   KILO_TEST_SKIP        逗号分隔 label 子串，显式豁免（先 ONLY 过滤、后 SKIP 豁免；
 //                         豁免后 0 个套件可执行时同样报错退出 1，不输出 0 通过假绿）
@@ -21,12 +23,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertTestRuntime } from "./runtime-guard.mjs";
-import { resolveTestNode, parseConcurrency, concurrencyWarning, filterJobs, formatDurationMs } from "./runtime-guard.mjs";
+import { resolveTestNode, parseConcurrency, concurrencyWarning, filterJobs, formatDurationMs, supportsTestRuntime } from "./runtime-guard.mjs";
 
 // 版本守卫（2026-12-10）：与 test-plugin-contract 对齐到 22.18+/23.6+/24+。
-// 本机 PATH 默认 node 14.17，直接跑会造成环境性假红；版本边界由 test-runtime-guard 覆盖。
-// 显式 KILO_TEST_NODE 时改由 main 内 resolveTestNode 探测目标 node 版本后校验（不跳过校验）。
-if (!process.env.KILO_TEST_NODE?.trim()) assertTestRuntime();
+// 2026-12-29 P1-2：当前进程 node 已受支持且未显式指定 KILO_TEST_NODE 时照旧直接 assertTestRuntime 放行；
+// 当前进程 node 不受支持（如 PATH node14）且未设 KILO_TEST_NODE 时不再模块加载即 exit，交由 main →
+// resolveTestNode 自动发现本机 Node 22（发现失败则清晰报错 exit 1）；显式 KILO_TEST_NODE 同样由 main 探测校验。
+if (!process.env.KILO_TEST_NODE?.trim() && supportsTestRuntime()) assertTestRuntime();
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // .../scripts
 const ROOT = path.dirname(HERE);                            // 仓库根
@@ -190,8 +193,11 @@ function runOneJob(job, { node, env, timeoutDefaultMs, exitDrainGraceMs, spawnIm
 }
 
 // 执行一批 job。options: { node, concurrency, timeoutDefaultMs, env, spawnImpl, log }
-// - concurrency <= 1：串行，每个 job 完成立即打印结果行（保留即时体验）。
-// - concurrency > 1：受限 worker 池（最多 concurrency 个在飞），全部完成后按 jobs 原顺序统一打印。
+// - concurrency <= 1：串行，每个 job 完成立即打印结果（格式与历史逐字节一致）。
+// - concurrency > 1：受限 worker 池（最多 concurrency 个在飞），每个 job 完成立即打印进度
+//   （行尾追加 [完成序号/总数]，保留行首 "  PASS  "/"  FAIL  " 与 label 位置便于外部解析）；
+//   单条结果（含 FAIL 尾部多行）拼成单个字符串一次 log 调用，避免并发完成时不同套件尾部交织。
+//   返回的 results 数组始终按 jobs 原顺序填充（不受完成先后影响）。
 export async function runJobs(jobs = [], options = {}) {
   const node = options.node ?? process.execPath;
   const env = options.env ?? process.env;
@@ -202,20 +208,22 @@ export async function runJobs(jobs = [], options = {}) {
   const spawnImpl = options.spawnImpl ?? spawn;
   const log = options.log ?? console.log;
 
-  const printResult = (r) => {
+  const printResult = (r, tag = "") => {
     const dur = formatDurationMs(r.durationMs).padStart(7);
+    const suffix = tag ? `  ${tag}` : "";
     if (r.pass) {
-      log(`  PASS  ${r.label.padEnd(40)} ${dur} ${summaryLine(r.output).slice(0, 56)}`);
+      log(`  PASS  ${r.label.padEnd(40)} ${dur} ${summaryLine(r.output).slice(0, 56)}${suffix}`);
       return;
     }
     const why = r.timedOut
       ? `timeout ${r.timeoutMs}ms`
       : r.spawnError ? "spawn error" : r.signal ? `signal ${r.signal}` : `exit ${r.code}`;
-    log(`  FAIL  ${r.label.padEnd(40)} ${dur} (${why})`);
+    const lines = [`  FAIL  ${r.label.padEnd(40)} ${dur} (${why})${suffix}`];
     const all = nonEmptyLines(r.output);
     const tail = all.slice(-12);
-    if (all.length > tail.length) log(`        …（省略前 ${all.length - tail.length} 行，共 ${all.length} 行输出）`);
-    tail.forEach((l) => log(`        ${l}`));
+    if (all.length > tail.length) lines.push(`        …（省略前 ${all.length - tail.length} 行，共 ${all.length} 行输出）`);
+    tail.forEach((l) => lines.push(`        ${l}`));
+    log(lines.join("\n"));
   };
 
   const runCtx = { node, env, timeoutDefaultMs, exitDrainGraceMs, spawnImpl };
@@ -231,16 +239,19 @@ export async function runJobs(jobs = [], options = {}) {
   }
 
   let nextIndex = 0;
+  let completed = 0;
   const workerCount = Math.min(concurrency, Math.max(1, jobs.length));
   const workers = Array.from({ length: workerCount }, async () => {
     for (;;) {
       const idx = nextIndex++;
       if (idx >= jobs.length) return;
-      results[idx] = await runOneJob(jobs[idx], runCtx);
+      const r = await runOneJob(jobs[idx], runCtx);
+      results[idx] = r;
+      // JS 单线程：自增 completed 与 printResult 之间无 await，序号即完成顺序 1..N 连续无重号。
+      printResult(r, `[${++completed}/${jobs.length}]`);
     }
   });
   await Promise.all(workers);
-  results.forEach(printResult);
   return results;
 }
 
@@ -275,7 +286,10 @@ export async function main(env = process.env, deps = {}) {
   const skipPatterns = String(env?.KILO_TEST_SKIP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const skipped = [];
   const activeJobs = [];
-  log(`== 统一离线测试：${jobs.length} 个（node ${testNode.version ?? process.versions.node}${testNode.explicit ? `，KILO_TEST_NODE=${testNode.node}` : ""}，concurrency=${concurrency}）==`);
+  const nodeNote = testNode.explicit
+    ? `，KILO_TEST_NODE=${testNode.node}`
+    : testNode.autoDetected ? `，自动发现 ${testNode.node}` : "";
+  log(`== 统一离线测试：${jobs.length} 个（node ${testNode.version ?? process.versions.node}${nodeNote}，concurrency=${concurrency}）==`);
   for (const j of jobs) {
     const skipHit = skipPatterns.find((p) => j.label.includes(p));
     if (skipHit) {
@@ -297,12 +311,45 @@ export async function main(env = process.env, deps = {}) {
   }
 
   const startedAt = Date.now();
+  // 子任务 env 同步受支持 node：前置其目录到 PATH（Windows 尊重既有 Path 键名避免双 PATH 键）
+  // 并注入 KILO_TEST_NODE（runtime-guard / QG node22Bin），不改入参 env；显式 KILO_NODE 不覆盖。
+  const jobEnv = { ...env };
+  // 大小写变体 PATH/Path 的值不丢弃而是去重合并（Git-Bash/MSYS 父进程可能同时存在两键，旧实现
+  // delete 掉非选中键会整段丢失其值，子套件 spawnSync 的 where/tasklist/powershell 等系统依赖
+  // ENOENT 假失败）；合并逐段剥引号/空白、丢空段（防空段把子进程 bin 解析扩到 cwd）、
+  // win32 大小写不敏感去重；目标 node 目录前置且不重复（已在 PATH 中则移到首位）。
+  const pathKeys = Object.keys(jobEnv).filter((k) => k.toUpperCase() === "PATH");
+  const pathKey = "PATH" in jobEnv ? "PATH" : (pathKeys[0] ?? (process.platform === "win32" ? "Path" : "PATH"));
+  const normSeg = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const segSeen = new Set();
+  const segs = [];
+  const pushSeg = (raw) => {
+    const seg = String(raw ?? "").trim().replace(/^"|"$/g, "");
+    const key = normSeg(seg);
+    if (!seg || segSeen.has(key)) return;
+    segSeen.add(key);
+    segs.push(seg);
+  };
+  for (const seg of String(jobEnv[pathKey] ?? "").split(path.delimiter)) pushSeg(seg);
+  for (const k of pathKeys) {
+    if (k === pathKey) continue;
+    for (const seg of String(jobEnv[k] ?? "").split(path.delimiter)) pushSeg(seg);
+    delete jobEnv[k];
+  }
+  const nodeDir = path.dirname(testNode.node);
+  const nodeIdx = segs.findIndex((s) => normSeg(s) === normSeg(nodeDir));
+  if (nodeIdx >= 0) segs.splice(nodeIdx, 1);
+  else segSeen.add(normSeg(nodeDir));
+  segs.unshift(nodeDir);
+  jobEnv[pathKey] = segs.join(path.delimiter);
+  jobEnv.KILO_TEST_NODE = testNode.node;
   const results = await runJobs(activeJobs, {
     node: testNode.node,
     concurrency,
     timeoutDefaultMs: TEST_TIMEOUT_MS,
-    env,
+    env: jobEnv,
     spawnImpl: deps.spawnImpl,
+    log,
   });
   const wallMs = Date.now() - startedAt;
   const pass = results.filter((r) => r.pass).length;

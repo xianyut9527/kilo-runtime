@@ -133,6 +133,36 @@ try {
     try { return { text: await ask({ ...askBase, ...extra }) }; } catch (e) { return { err: e }; }
   };
 
+  // P0-4：带图请求 + CRLF/无空格 data/event 头 SSE + UTF-8 多字节跨 TCP chunk 切分
+  const visionText = "印章识别🚀：清晰✅";
+  let visionContent = null;
+  const sseVisionURL = await startServer((parsed, res) => {
+    visionContent = parsed.messages?.[0]?.content ?? null;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const wire = Buffer.from(
+      ": ping\r\nevent: message\r\n"
+      + `data:${JSON.stringify({ choices: [{ delta: { content: visionText } }] })}\r\n\r\n`
+      + "data: [DONE]\r\n\r\n",
+      "utf8",
+    );
+    const step = Math.max(7, Math.floor(wire.length / 7)); // 切在多字节汉字/emoji 中间
+    const slices = [];
+    for (let o = 0; o < wire.length; o += step) slices.push(wire.subarray(o, Math.min(wire.length, o + step)));
+    let k = 0;
+    const send = () => {
+      if (k >= slices.length) { res.end(); return; }
+      res.write(slices[k++]);
+      setTimeout(send, 3);
+    };
+    send();
+  });
+  const vOut = await ask({
+    baseURL: sseVisionURL, key: "test-key", model: "m1", prompt: "看图", images: ["data:image/png;base64,AAA"],
+    timeoutMs: 5000, idleMs: 2000, attempts: 1,
+  }).catch((e) => `ERR:${String(e?.message ?? e)}`);
+  t("带图请求 + CRLF/无空格 data SSE + UTF-8 多字节跨 chunk → 图像请求与文本还原均正确",
+    () => vOut === visionText && Array.isArray(visionContent) && visionContent.some((p) => p.type === "image_url"));
+
   // 超时归一单点（timeoutsOf/attemptOnce/ask 共用）：`Number(x) > 0` 会放行 Infinity 与 >2^31-1 的值，
   // setTimeout 溢出成 1ms → 请求必然被「总时长超过 Infinityms」立即中止。
   t("positiveTimeoutMs: 有限正数/数字串原样，Infinity/超界/NaN/负数/0 回落兜底", () => {
@@ -394,10 +424,11 @@ try {
       && !/降级复核：反向 nblind→nvis2/.test(slowOkOut);
   });
 
-  // 会话执行模型同模标注与 B2 避让（2026-12-27 更新）：
-  // - main_model 命中某一席实际模型 → 输出显式标注「作者自审」；
-  // - 显式 per-call negative_model（或 single pin）时 main_model 只标注不改变排席；
-  // - 未显式指定该席且无 pin 时 main_model 触发该席候选「移尾不删除」避让（主动避让不算降级复核）。
+  // 会话执行模型同模标注与 B2 / P1-1 避让（2026-12-29 更新）：
+  // - main_model 命中某一席实际模型（如显式席无 fallback 可避让而落回 main_model，或裁决/边界席命中）→ 输出显式标注「作者自审」；
+  // - 显式 per-call negative_model 在无配置 fallback 时仍落 n1（main_model 不改变排席）；single pin 永不避让；
+  // - 无 pin 且未显式指定该席、或显式正/反席恰等于 main_model（自审）且配置有 fallback 时，补 fallback 后「移尾不删除」避让（主动避让不算降级复核）；
+  // - 显式指定非 main_model 的正/反席仍精确使用该模型（不套 fallback、不避让）。
   process.env.KILO_CONFIG_DIR = drCfgDir; // CONFIG_DIR 在 bundle import 期求值，须先设再 bundle
   const authorMod = await bundle(path.join(ROOT, "plugin", "dual-review.ts"));
   drSeen.length = 0;
@@ -431,6 +462,32 @@ try {
     const pinOut = await avMod._export.runDualReview(subject, { main_model: "n1", single_model: "n1" });
     t("dual_review B2：pin（single_model）优先级最高 → 全席钉扎 n1 不避让（同源复核标注）",
       () => pinOut.includes("同源复核：正/反/裁决均为 n1") && !drSeen.some((x) => x.model === "n2"));
+
+    // P1-1（2026-12-29）：显式正/反席恰等于 main_model 时补配置 fallback 并移尾避让；
+    // 显式非 main_model 的正/反席仍精确指定（不套 fallback、不避让）。
+    const posOf = (rows) => rows.filter((x) => JSON.stringify(x.content ?? "").includes("正向审查者"));
+    const negOf = (rows) => rows.filter((x) => JSON.stringify(x.content ?? "").includes("反向审查者"));
+    drSeen.length = 0;
+    const expSelfNeg = await avMod._export.runDualReview(subject, { main_model: "n1", negative_model: "n1" });
+    const expSelfNegModels = [...new Set(negOf(drSeen).map((x) => x.model))];
+    t("dual_review P1-1：显式 negative_model=n1 == main_model=n1 时补 negative_fallbacks 并移尾 → 首选 n2、不标自审/降级",
+      () => expSelfNegModels.length === 1 && expSelfNegModels[0] === "n2" &&
+        /n2 反向/.test(expSelfNeg) && !/作者自审/.test(expSelfNeg) && !/降级复核/.test(expSelfNeg) &&
+        /## 裁决\n通过/.test(expSelfNeg));
+    drSeen.length = 0;
+    const expSelfPos = await avMod._export.runDualReview(subject, { main_model: "p1", positive_model: "p1" });
+    const expSelfPosModels = [...new Set(posOf(drSeen).map((x) => x.model))];
+    t("dual_review P1-1：显式 positive_model=p1 == main_model=p1 时补 positive_fallbacks 并移尾 → 首选 p2、不标自审/降级",
+      () => expSelfPosModels.length === 1 && expSelfPosModels[0] === "p2" &&
+        /p2 正向/.test(expSelfPos) && !/作者自审/.test(expSelfPos) && !/降级复核/.test(expSelfPos) &&
+        /## 裁决\n通过/.test(expSelfPos));
+    drSeen.length = 0;
+    const expOther = await avMod._export.runDualReview(subject, { main_model: "n1", negative_model: "n-other" });
+    const expOtherNegModels = [...new Set(negOf(drSeen).map((x) => x.model))];
+    t("dual_review P1-1：显式 negative_model=n-other ≠ main_model=n1 → 精确用 n-other（不套 n2/n3 fallback、不避让）",
+      () => expOtherNegModels.length === 1 && expOtherNegModels[0] === "n-other" &&
+        !drSeen.some((x) => x.model === "n1" && JSON.stringify(x.content ?? "").includes("反向审查者")) &&
+        /## 裁决\n通过/.test(expOther));
     const av = avMod._export.avoidMainModel;
     t("avoidMainModel 纯函数：移尾不删除、保持其余候选顺序、pin/空主模/单候选不动", () => {
       return JSON.stringify(av(["n1", "n2", "n1"], "n1", null)) === JSON.stringify(["n2", "n1", "n1"]) &&

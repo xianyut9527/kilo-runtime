@@ -632,6 +632,138 @@ console.log(JSON.stringify({ rejected, errMsg, elapsed }));
       && failEvents.length >= 1 && !!idleFail
       && idleFail.kind === "hx-client");
   }
+
+  // ── 第7轮查漏补缺：JSON / !res.ok 预读 res.text() 不得吞掉内部总超时或外部 abort（防误报「非 SSE 响应」并白烧重试预算）──
+  const jsonHangScript = `
+import http from "node:http";
+import { ask } from ${JSON.stringify(MOD_URL)};
+const counts = { jsonHang: 0, errHang: 0, extAbort: 0 };
+const srv = http.createServer((req, res) => {
+  req.on("data", () => {});
+  req.on("end", () => {
+    const u = String(req.url ?? "");
+    if (u.includes("/json-hang/")) {
+      counts.jsonHang++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"phase":"wor'); // 发半截 JSON 后挂起，不 end
+    } else if (u.includes("/err-hang/")) {
+      counts.errHang++;
+      res.writeHead(500, { "content-type": "application/json" });
+      res.write('{"error":"part'); // 非 ok 错误体挂起
+    } else {
+      counts.extAbort++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"queued":');
+    }
+  });
+});
+await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+const root = "http://127.0.0.1:" + srv.address().port;
+const out = { counts };
+try { await ask({ baseURL: root + "/json-hang/v1", key: "test", model: "m-json-hang", prompt: "hi", timeoutMs: 500, idleMs: 5000, attempts: 3 }); }
+catch (e) { out.aMsg = String(e?.message ?? e); }
+try { await ask({ baseURL: root + "/err-hang/v1", key: "test", model: "m-err-hang", prompt: "hi", timeoutMs: 500, idleMs: 5000, attempts: 3 }); }
+catch (e) { out.bMsg = String(e?.message ?? e); out.bStatus = e?.statusCode ?? null; }
+try { await ask({ baseURL: root + "/ext-abort/v1", key: "test", model: "m-ext-abort", prompt: "hi", timeoutMs: 5000, idleMs: 5000, attempts: 3, signal: AbortSignal.timeout(100) }); }
+catch (e) { out.cMsg = String(e?.message ?? e); }
+srv.closeAllConnections?.();
+await new Promise((r) => srv.close(r));
+console.log(JSON.stringify(out));
+`;
+  {
+    const data = path.join(tmpRoot, "data-json-hang");
+    const res = runChild(jsonHangScript, isolatedEnv({
+      kiloConfigDir: path.join(tmpRoot, "cfg-unused"),
+      xdgConfigHome: path.join(tmpRoot, "xdg-unused"),
+      xdgDataHome: data,
+      home,
+    }));
+    const events = readEvents(data);
+    const aFail = events.filter((e) => e.action === "ask_fail" && e.model === "m-json-hang");
+    const bFail = events.filter((e) => e.action === "ask_fail" && e.model === "m-err-hang");
+    const cFail = events.filter((e) => e.action === "ask_fail" && e.model === "m-ext-abort");
+    const cAbort = events.filter((e) => e.action === "ask_deadline_abort" && e.model === "m-ext-abort");
+    t("200 JSON body 挂死触发总超时：报「总时长超过」、attempts=3 也不重试（请求仅 1 次）且记 timeout_total",
+      () => res.status === 0 && res.parsed?.counts?.jsonHang === 1
+        && /总时长超过/.test(res.parsed?.aMsg ?? "") && !/非 SSE 响应/.test(res.parsed?.aMsg ?? "")
+        && aFail.some((e) => e.error === "timeout_total"));
+    t("500 错误体挂死触发总超时：透出超时原因（非空 HTTP 500 伪装）且不白烧重试（请求仅 1 次）",
+      () => res.status === 0 && res.parsed?.counts?.errHang === 1
+        && /总时长超过/.test(res.parsed?.bMsg ?? "")
+        && bFail.some((e) => e.error === "timeout_total"));
+    t("JSON body 挂死期间外部 signal 取消：不吞 abort、不记 ask_fail、记 ask_deadline_abort",
+      () => res.status === 0 && res.parsed?.counts?.extAbort === 1
+        && !/非 SSE 响应/.test(res.parsed?.cMsg ?? "")
+        && cFail.length === 0 && cAbort.length >= 1);
+  }
+
+  // ── P0-4：SSE event:error 帧反复失败 → 同模型重试受 attempts 与墙钟预算双重约束 ──
+  const sseErrBudgetScript = `
+import http from "node:http";
+import { ask } from ${JSON.stringify(MOD_URL)};
+const counts = Object.create(null);
+const srv = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => { body += c; });
+  req.on("end", () => {
+    let m = "";
+    try { m = JSON.parse(body).model; } catch {}
+    counts[m] = (counts[m] || 0) + 1;
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"PARTIAL"}}]}\\n\\n');
+      res.write('event: error\\ndata: {"error":{"code":"rate_limit_exceeded","message":"RES_LEAK_SECRET"}}\\n\\n');
+      res.write('data: [DONE]\\n\\n');
+      res.end();
+    }, 450);
+  });
+});
+await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+const baseURL = "http://127.0.0.1:" + srv.address().port + "/v1";
+const out = { counts };
+const b1T0 = Date.now();
+try {
+  await ask({ baseURL, key: "test", model: "m-sse-err-budget", prompt: "hi", timeoutMs: 2000, idleMs: 1000, attempts: 10 });
+  out.b1Returned = true;
+} catch (e) { out.b1StreamIncomplete = e?.streamIncomplete === true; out.b1Msg = String(e?.message ?? e); }
+out.b1Elapsed = Date.now() - b1T0;
+try {
+  await ask({ baseURL, key: "test", model: "m-sse-err-a1", prompt: "hi", timeoutMs: 10000, idleMs: 2000, attempts: 1 });
+  out.a1Returned = true;
+} catch (e) { out.a1StreamIncomplete = e?.streamIncomplete === true; }
+srv.closeAllConnections?.();
+await new Promise((r) => srv.close(r));
+console.log(JSON.stringify(out));
+`;
+  {
+    const data = path.join(tmpRoot, "data-sse-err-budget");
+    const res = runChild(sseErrBudgetScript, isolatedEnv({
+      kiloConfigDir: path.join(tmpRoot, "cfg-unused"),
+      xdgConfigHome: path.join(tmpRoot, "xdg-unused"),
+      xdgDataHome: data,
+      home,
+    }));
+    const o = res.parsed ?? {};
+    const b1Count = o.counts?.["m-sse-err-budget"] ?? 0;
+    const b1Bounded = res.status === 0 && !o.b1Returned && o.b1StreamIncomplete === true
+      && b1Count >= 2 && b1Count <= 3
+      && typeof o.b1Elapsed === "number" && o.b1Elapsed < 5000;
+    if (!b1Bounded) {
+      console.error("  详情:", JSON.stringify(o));
+    }
+    t("event:error 反复失败 + attempts=10：受墙钟预算封顶（timeout=2000 时重试 2-3 次而非 10，耗时有界 <5s），抛 streamIncomplete 且不返回半截",
+      () => b1Bounded);
+    t("event:error 失败 + attempts=1：零重试恰好请求 1 次并抛 streamIncomplete",
+      () => !o.a1Returned && o.a1StreamIncomplete === true && o.counts?.["m-sse-err-a1"] === 1);
+    const eventsRaw = (() => {
+      const f = path.join(data, "kilo", "failover-events.jsonl");
+      return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+    })();
+    const failEvents = readEvents(data).filter((e) => e.model === "m-sse-err-budget" && e.action === "ask_fail");
+    t("event:error 终局遥测仅 1 条 stream_incomplete，且上游 error.message 原文不泄漏",
+      () => failEvents.length === 1 && failEvents[0].error === "stream_incomplete"
+        && !eventsRaw.includes("RES_LEAK_SECRET") && !String(o.b1Msg ?? "").includes("RES_LEAK_SECRET"));
+  }
 } finally {
   for (const srv of servers) {
     try { srv.closeAllConnections?.(); } catch { /* 忽略 */ }

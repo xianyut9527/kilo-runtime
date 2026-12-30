@@ -226,15 +226,21 @@ write_early_failure() {
   if [ "$MODE" != "run" ]; then return 0; fi
   if [ "${KILO_MAINT_STATS:-0}" != "1" ] && [ "$IS_LIVE" != "1" ]; then return 0; fi
   mkdir -p "$MAINT_DIR" 2>/dev/null || return 0
-  local prev_streak at bytes
-  prev_streak=$(sed -n 's/^failStreak=//p' "$STATS_FILE" 2>/dev/null | tail -1 | tr -d '\r' || true)
-  case "$prev_streak" in ''|*[!0-9]*) prev_streak=0 ;; esac
+  local prev_streak="" at bytes line
+  # 纯 bash 取最后一次出现的 failStreak（2026-12-29 P1-2 降 fork；旧写法 sed|tail|tr 每次早失败起 3 个进程）
+  if [ -r "$STATS_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line//$'\r'/}"
+      case "$line" in failStreak=*) prev_streak="${line#failStreak=}" ;; esac
+    done < "$STATS_FILE" 2>/dev/null || true
+  fi
+  case "$prev_streak" in ''|*[!0-9]*) prev_streak=0 ;; esac; while [ "${#prev_streak}" -gt 1 ] && [ "${prev_streak:0:1}" = "0" ]; do prev_streak="${prev_streak:1}"; done; [ "${#prev_streak}" -le 15 ] || prev_streak=0
   at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   bytes=$(size_bytes "$DB")
   {
     printf 'updatedAt=%s\ndbBytes=%s\nfreeBytes=0\nfreePct=0\nautoVacuum=\nwriters=0\n' "$at" "$bytes"
-    printf 'lastResult=failed\nfailStreak=%s\nfailedAt=%s\n' "$(( prev_streak + 1 ))" "$at"
-  } > "$STATS_FILE.tmp" 2>/dev/null && mv "$STATS_FILE.tmp" "$STATS_FILE" 2>/dev/null || true
+    printf 'lastResult=failed\nfailStreak=%s\nfailedAt=%s\n' "$(( 10#$prev_streak + 1 ))" "$at"
+  } > "$STATS_FILE.tmp" 2>/dev/null && mv "$STATS_FILE.tmp" "$STATS_FILE" 2>/dev/null || { rm -f "$STATS_FILE.tmp" 2>/dev/null || true; }
 }
 
 write_early_failure_if_missing() {
@@ -259,24 +265,36 @@ fi
 # 结果写全局 _QOUT（q 不再打印 stdout），调用方直接用 _QOUT，省掉调用点的 $(...) 子 shell。
 # 临时文件用 mktemp 原子独占创建（不可预测名，防共享 /tmp 预创建抢占/符号链接竞态），每次运行仅起一次
 # 进程（相对一轮 30+ 次 q 调用可忽略）；mktemp 缺失或 TMPDIR 不可写时回退 ""（走下方命令替换分支）。
+# trap 先于 mktemp 安装：消除「mktemp 成功到 trap 安装之间」的残留窗口；INT/TERM/HUP 显式 trap
+# （bash 对未 trap 的信号直接终止、不执行 EXIT trap）——维护计划任务停止/用户 Ctrl-C 中断也必须
+# 清理含 SQL 输出的 qout/qerr 临时文件，信号 trap 内 exit 让 EXIT trap 复用同一段清理。
+trap 'if [ -n "${_Q_TMP:-}" ]; then rm -f "$_Q_TMP" 2>/dev/null || true; fi; if [ -n "${_Q_ERR:-}" ]; then rm -f "$_Q_ERR" 2>/dev/null || true; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 _Q_TMP="$(umask 077; mktemp "${TMPDIR:-/tmp}/kilo-db-maintain.qout.XXXXXX" 2>/dev/null || true)"
+_Q_ERR="$(umask 077; mktemp "${TMPDIR:-/tmp}/kilo-db-maintain.qerr.XXXXXX" 2>/dev/null || true)"
 if [ -z "$_Q_TMP" ] || [ -L "$_Q_TMP" ] || [ ! -f "$_Q_TMP" ]; then _Q_TMP=""; fi
-trap 'if [ -n "${_Q_TMP:-}" ]; then rm -f "$_Q_TMP" 2>/dev/null || true; fi' EXIT
+if [ -z "$_Q_ERR" ] || [ -L "$_Q_ERR" ] || [ ! -f "$_Q_ERR" ]; then _Q_ERR=""; fi
 
 # 单条语句：退出码即真相（失败时把 CLI 的真实错误写到 stderr，去掉 ANSI 与 Bun 栈帧噪声）
-# 成功时输出在全局 _QOUT（调用方不再用 $(q ...) 捕获）。
+# 成功时 stdout 在全局 _QOUT（与 stderr 分离，防 stderr 尾行污染数值解析；stderr 不吞：
+# 临时文件路径成功时透传 _qerr，回退路径 stderr 直通脚本 stderr）。
 q() {
-  local rc=0 out
-  if [ -n "$_Q_TMP" ] && : >"$_Q_TMP" 2>/dev/null; then
-    run_timeout 600 "$EXT" db "$1" --format tsv --pure >"$_Q_TMP" 2>&1 || rc=$?
-    _QOUT="$(<"$_Q_TMP")"
+  local rc=0 out _qerr=""
+  if [ -n "$_Q_TMP" ] && [ -n "$_Q_ERR" ] && : >"$_Q_TMP" 2>/dev/null && : >"$_Q_ERR" 2>/dev/null; then
+    run_timeout 600 "$EXT" db "$1" --format tsv --pure >"$_Q_TMP" 2>"$_Q_ERR" || rc=$?
+    _QOUT="$(<"$_Q_TMP")"; _qerr="$(<"$_Q_ERR")"
   else
-    out="$(run_timeout 600 "$EXT" db "$1" --format tsv --pure 2>&1)" || rc=$?
+    # 回退（无临时文件）：命令替换只收 stdout（与临时文件路径同口径，数字 stderr 尾行不污染
+    # 数值解析——旧写法 2>&1 并回会让 _is_uint_last 把 stderr 尾行数字当真实剩余页数）；
+    # stderr 不重定向即直通脚本 stderr：上游告警/错误文本不吞，失败诊断仍可见。
+    out="$(run_timeout 600 "$EXT" db "$1" --format tsv --pure)" || rc=$?
     _QOUT="$out"
   fi
   if [ "$rc" -ne 0 ]; then
     echo "  FAIL: $1" >&2
-    printf '%s\n' "$_QOUT" \
+    { printf '%s\n' "$_QOUT"; [ -z "$_qerr" ] || printf '%s\n' "$_qerr"; } \
       | sed 's/\x1b\[[0-9;]*m//g' \
       | grep -v '^[[:space:]]*at ' \
       | grep -v '^[[:space:]]*[0-9]*[[:space:]]*|' \
@@ -285,12 +303,18 @@ q() {
       | head -3 >&2 || true
     return "$rc"
   fi
+  # 成功但 CLI stderr 有内容（上游告警）：透传脚本 stderr，不静默吞（与回退分支直通口径一致）
+  [ -z "$_qerr" ] || printf '%s\n' "$_qerr" >&2 || true
 }
 
 # 纯 bash 数值解析助手（2026-12-24 提速）：旧写法 `printf | tail -n1 | tr -d '\r' | awk '{print $1+0}'`
 # 每处每次调用起 3 个进程；Windows/MSYS 实测单次进程创建 ~50-60ms，一轮维护的计数/PRAGMA 解析累计数秒。
 # 等价语义（结果写全局 _INT，不建子 shell）：取输出最后一行 → 去掉所有 \r → 取首个空白分隔字段 →
 # 以数字开头的取十进制前缀（等价 awk `$1+0`，去前导零），否则 0。
+# 前导零先剥再查长度上限（"0000000000020000" 值为 20000；不剥会被 15 位上限误拒成 0，read_pragma
+# 同口径）。非法或超 15 位一律置 _INT=0 且**恒返回 0**：调用方多为 set -e 下未守卫的独立语句，
+# 函数返回非零会中止整个脚本（2026-12-29 曾因 return 1 连炸转换降级 / auto_vacuum 读取 / stats
+# 三条路径）；需要区分「真实 0」与「不可解析」的调用方用 _is_uint_last / read_pragma。
 # COUNT(*)/PRAGMA page_count/freelist_count/page_size/auto_vacuum 恒为非负整数。
 _set_int() {
   local s="$1" d
@@ -303,7 +327,25 @@ _set_int() {
     [0-9]*) d="${s%%[!0-9]*}" ;;
     *) d="" ;;
   esac
-  if [ -n "$d" ]; then _INT=$((10#$d)); else _INT=0; fi
+  while [ "${#d}" -gt 1 ] && [ "${d:0:1}" = "0" ]; do d="${d:1}"; done
+  if [ -n "$d" ] && [ "${#d}" -le 15 ]; then _INT=$((10#$d)); else _INT=0; fi
+}
+
+# 判定 TSV 输出「最后一行首字段」是否为非负整数（返回码 0/1，纯 bash 零进程）。
+# 注（2026-12-30 实测）：原生 kilo db 的 incremental_vacuum 返回 N 行空值、bash 剥尾换行后为空，
+# 实际走 freelist_count 回退；本函数仅兼容自定义包装器显式回标量数字的场景（_set_int 会抹平非数字）。
+_is_uint_last() {
+  local s="$1"
+  s="${s%$'\n'}"
+  s="${s##*$'\n'}"
+  s="${s//$'\r'/}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%%[[:space:]]*}"
+  case "$s" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  while [ "${#s}" -gt 1 ] && [ "${s:0:1}" = "0" ]; do s="${s:1}"; done
+  [ "${#s}" -le 15 ]
 }
 
 # 标量计数（--format tsv 的第一行是列名，取最后一行为值）
@@ -477,6 +519,7 @@ echo "  kilo 写者:  $(writers) 个进程"
 # 空串进 `[ -gt 0 ]` 会打 integer expression expected 噪声，故 awk 前先兜底空输入，
 # 保证 PAGE_COUNT 恒为数字（失败=0 → 整块静默跳过）。
 # 读 PRAGMA 标量（纯 bash 零进程，2026-12-24）：取最后一行首字段，必须纯数字（否则返回 1、无输出）；
+# 前导零先剥再查长度上限（与 _set_int 同口径，16 字符前导零值不再被误拒成 0）；
 # q 失败同样返回 1、无输出——等价旧管道 `q | tail -n1 | tr -d '\r' | awk '$1 ~ /^[0-9]+$/ {print $1+0; found=1} END{if(!found)exit 1}'`。
 # 结果写全局 _PRAGMA（不打印；调用方零子 shell 读取，旧写法 $(read_pragma ...) 每次多 fork 一个子 shell）。
 read_pragma() {
@@ -490,6 +533,8 @@ read_pragma() {
   f="${s#"${s%%[![:space:]]*}"}"
   f="${f%%[[:space:]]*}"
   case "$f" in ''|*[!0-9]*) return 1 ;; esac
+  while [ "${#f}" -gt 1 ] && [ "${f:0:1}" = "0" ]; do f="${f:1}"; done
+  [ "${#f}" -le 15 ] || return 1
   _PRAGMA="$((10#$f))"
 }
 read_pragma 'PRAGMA page_count' || _PRAGMA=0; PAGE_COUNT=$_PRAGMA
@@ -554,7 +599,7 @@ write_stats() {
   fi
   case "$prev_bytes" in ''|*[!0-9]*) prev_bytes=""; prev_at="" ;; esac
   case "$prev_free"   in ''|*[!0-9]*) prev_free="" ;; esac
-  case "$prev_streak" in ''|*[!0-9]*) prev_streak=0 ;; esac
+  case "$prev_streak" in ''|*[!0-9]*) prev_streak=0 ;; esac; while [ "${#prev_streak}" -gt 1 ] && [ "${prev_streak:0:1}" = "0" ]; do prev_streak="${prev_streak:1}"; done; [ "${#prev_streak}" -le 15 ] || prev_streak=0
   local bytes pc fc ps av w at free last_result fail_streak failed_at stats_ok=0 stats_read_failed=0
   bytes=$(size_bytes "$DB")
   if read_pragma 'PRAGMA page_count'; then pc=$_PRAGMA; else pc=0; stats_read_failed=1; fi
@@ -568,7 +613,7 @@ write_stats() {
   if [ "${FAILED:-0}" = "0" ]; then
     last_result=ok; fail_streak=0; failed_at=""
   else
-    last_result=failed; fail_streak=$(( prev_streak + 1 )); failed_at="$at"
+    last_result=failed; fail_streak=$(( 10#$prev_streak + 1 )); failed_at="$at"
   fi
   { [ -n "$prev_bytes" ] && printf 'prevBytes=%s\nprevUpdatedAt=%s\n' "$prev_bytes" "$prev_at"
     [ -n "$prev_free" ] && printf 'prevFreeBytes=%s\n' "$prev_free"
@@ -579,7 +624,7 @@ write_stats() {
       "$av" "$w"
     printf 'lastResult=%s\nfailStreak=%s\nfailedAt=%s\n' "$last_result" "$fail_streak" "$failed_at"
   } > "$STATS_FILE.tmp" 2>/dev/null && mv "$STATS_FILE.tmp" "$STATS_FILE" 2>/dev/null && stats_ok=1 \
-    || echo "  ⚠ db-stats.txt 写失败（不影响清理结果）" >&2
+    || { rm -f "$STATS_FILE.tmp" 2>/dev/null || true; echo "  ⚠ db-stats.txt 写失败（不影响清理结果）" >&2; }
   if [ "$stats_ok" = "1" ]; then
     # PRAGMA 读取失败时 free=0 是占位值，不能作为「≥24h 前基线」喂给心跳（会让空闲页
     # 收敛判定永久跳过）；写 null 让消费侧 typeof number 检查自然跳过该基线。
@@ -610,9 +655,19 @@ write_stats() {
 # 与 write_stats 同门（IS_LIVE=1 才真消费；KILO_MAINT_STATS=1 离线回归注入）。
 consume_reclaim_intent() {
   [ -f "$INTENT_FILE" ] || return 0
-  local rounds issued fresh=0 iss now
-  issued=$(sed -n 's/.*"issuedAt"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$INTENT_FILE" 2>/dev/null | head -1 || true)
-  rounds=$(sed -n 's/.*"rounds"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$INTENT_FILE" 2>/dev/null | head -1 || true)
+  local rounds="" issued="" fresh=0 iss now iline got_issued=0 got_rounds=0
+  # 纯 bash 读取 intent 字段（2026-12-29 P1-2 降 fork；旧写法 2 条 sed|head 管道每次消费起 4 个进程）：
+  # 同旧 sed `head -1` 语义取首个命中行；即使该值匹配为空串也视为已命中（不回退去读后续行的伪造字段）。
+  while IFS= read -r iline || [ -n "$iline" ]; do
+    iline="${iline//$'\r'/}"
+    if [ "$got_issued" = "0" ] && [[ "$iline" =~ \"issuedAt\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+      issued="${BASH_REMATCH[1]}"; got_issued=1
+    fi
+    if [ "$got_rounds" = "0" ] && [[ "$iline" =~ \"rounds\"[[:space:]]*:[[:space:]]*([0-9][0-9]*) ]]; then
+      rounds="${BASH_REMATCH[1]}"; got_rounds=1
+    fi
+    if [ "$got_issued" = "1" ] && [ "$got_rounds" = "1" ]; then break; fi
+  done < "$INTENT_FILE" 2>/dev/null || true
   if [ -n "$issued" ]; then
     # 无法解析时保留意图到下一轮，不能在「node 不存在」的机器上把新鲜意图误记为已消费。
     if ! node_ok "$NODE_BIN"; then
@@ -947,12 +1002,19 @@ if [ "$VACUUM_DONE" = "0" ]; then
     while [ "$ROUND" -lt "$ROUND_LIMIT" ] && [ "${FL_NOW:-0}" -ge "$IVAC_PAGES" ]; do
       ROUND=$((ROUND + 1))
       BEFORE="$FL_NOW"
+      # 结果解析（2026-12-30 实测更正）：原生 kilo db 的 `PRAGMA incremental_vacuum(N)` 每回收 1 页返回 1 行空值
+      # （实测 50 行全为 "\n"，无数字），bash 剥尾换行后 _QOUT 恒为空 → 走回退再查一次 freelist_count 拿真实剩余页；
+      # 仅当自定义包装器显式输出标量数字时（_is_uint_last）才省去该次 freelist_count（失败沿用 BEFORE 终止本轮）。
       if ! q "PRAGMA incremental_vacuum($IVAC_PAGES)" >/dev/null; then
         echo "  ⚠ 第 $ROUND 趟 incremental_vacuum 失败（下轮重试，不影响清理结果）" >&2
         break
       fi
-      q 'PRAGMA freelist_count' && _qo="$_QOUT" || _qo="$BEFORE"
-      _set_int "$_qo"; FL_NOW="$_INT"
+      if _is_uint_last "$_QOUT"; then
+        _set_int "$_QOUT"; FL_NOW="$_INT"
+      else
+        q 'PRAGMA freelist_count' && _qo="$_QOUT" || _qo="$BEFORE"
+        _set_int "$_qo"; FL_NOW="$_INT"
+      fi
       RECLAIMED=$((BEFORE - FL_NOW))
       if [ "$RECLAIMED" -le 0 ]; then
         echo "  note: freelist 未下降（并发写入中），停止本轮增量回收" >&2

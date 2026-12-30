@@ -40,7 +40,7 @@ try {
 }
 
 // 工具函数经 _export 命名空间暴露（非顶层导出——Kilo vE2 会把每个导出函数当工厂调用）
-const { parseReviewVerdict, VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks, mergeFixEntries, isPlaceholderFix,
+const { parseReviewVerdict, VERIFY_CMD_RE, VERIFY_NOOP_RE, isVerifyCmd, HIGH_RISK_RE, SELF_CRITICAL_RE, isHighRiskFile, riskTierOf, reviewSubject, exitCodeOf, exitMasked, hasVerified, verifyFailureOf, hasSkipMarker, hasAcceptMarker, verificationDue, isComplexDelivery, diagCoversLastEdit, providerEditsOf, distStaleOf, residualFixupLine, insertUnderHeading, degradationSummary, staleDeployOf, moduleBasenamesOf, hasTestRefFor, eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, todoAnchorLines, unreviewedMarkerLine, driftCheckDue, diagRunFailureOf, isDelegateCall, reviewFailPrefix, todosIncomplete, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks, mergeFixEntries, isPlaceholderFix,
     pendingChildrenOf, childUnsettledText, registerChildUnsettled, removeChildUnsettled, childAgeLabel,
     setFileCheck, addHighRisk, rememberCommand, MAX_FILE_CHECKS, MAX_HIGH_RISK, SLEEP_CMD_RE,
     outputShowsFailure, backgroundVerifyUpdate, hasRanVerify, npxInvocation,
@@ -375,6 +375,11 @@ t("字母前接复合不命中 borderline.ts", !HIGH_RISK_RE.test("borderline.ts
 t("auth-utils.ts 混合分隔符复合仍命中", HIGH_RISK_RE.test("auth-utils.ts"));
 t("multi-seg 复合仍命中 auth-service-impl.ts", HIGH_RISK_RE.test("auth-service-impl.ts"));
 
+// ── 自身关键路径高风险（2026-12-30）：门禁/双审/安装器本身改动不得绕过自动审查 ──
+const criticalHits = ["plugin/quality-gate.ts", "E:\\AI\\agent\\kilo-runtime\\plugin\\dual-review.ts", "lib/hx-client.ts", "scripts/runtime-guard.mjs", "install.ps1", "install.manifest", "db-maintain.sh", "kilo.json.tmpl", "provider/hx-failover/src/index.js"];
+t("isHighRiskFile：自身关键路径/Windows 绝对路径/根级安装器全部命中", () => criticalHits.every((f) => isHighRiskFile(f)));
+t("isHighRiskFile：其它项目泛 plugin/普通文件/相似后缀不误命中", () => ["other-project/plugin/foo.ts", "src/utils/helper.ts", "README.md", "plugin/quality-gate.ts.bak", "my-install.ps1", "scripts/random.mjs"].every((f) => !isHighRiskFile(f)));
+t("SELF_CRITICAL_RE：仓库内任意层级路径段命中", () => SELF_CRITICAL_RE.test("E:/AI/agent/kilo-runtime/scripts/kilo-maintenance.ps1"));
 // ── exitCodeOf：退出码三段契约防御 ──
 t("exitCodeOf：output.exitCode 显式字段", exitCodeOf({ exitCode: 1 }) === 1);
 t("exitCodeOf：output.exit 显式字段", exitCodeOf({ exit: 0 }) === 0);
@@ -1441,6 +1446,13 @@ t("isComplexDelivery：高风险命中 + codeEdits 为空 → 仍触发（与代
 })());
 t("isComplexDelivery：0 文件编辑 + 高风险空 → false", isComplexDelivery({ highRisk: new Set(), edited: new Set() }, []) === false);
 
+// ── riskTierOf：三档风险分类（explore / routine / critical）──
+const sevenFiles = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"];
+t("riskTierOf：无代码编辑→explore，1~7 普通文件→routine，≥8 或高风险→critical", () =>
+  riskTierOf({ highRisk: new Set() }, []) === "explore" && riskTierOf({ highRisk: new Set() }, ["a.ts"]) === "routine"
+  && riskTierOf({ highRisk: new Set() }, sevenFiles) === "routine" && riskTierOf({ highRisk: new Set() }, [...sevenFiles, "h.ts"]) === "critical"
+  && riskTierOf({ highRisk: new Set(["plugin/quality-gate.ts"]) }, []) === "critical" && riskTierOf({ highRisk: new Set(["plugin/quality-gate.ts"]) }, ["plugin/quality-gate.ts"]) === "critical");
+t("isComplexDelivery：与 riskTierOf=critical 同口径", () => { const s = { highRisk: new Set(["plugin/quality-gate.ts"]) }; return isComplexDelivery(s, ["plugin/quality-gate.ts"]) === (riskTierOf(s, ["plugin/quality-gate.ts"]) === "critical"); });
 // ── diagCoversLastEdit：交付冲刷新鲜度判定（2026-09-22 三模型裁决必须项）──
 // 与层 2 hasVerified「末次编辑后」语义同构：冲刷等待期间又编辑 → 诊断不覆盖末次编辑
 const dcls = (over) => diagCoversLastEdit({ codeEditV: 2, pendingDiags: new Set(), diagBusy: false, ...over }, 2);
@@ -1466,7 +1478,7 @@ t("diagCovers：文档编辑不数（editVersion 变但 codeEditV 不变）→ �
   const fpA = await drT.reviewerFingerprint(fpCfg({ positive: "m-a", negative: "m-b", aggregator: "m-c" }));
   t("指纹含版本与模型路由（含 fallback 空位）", /^v=\S+\|p=m-a\|pf=\|n=m-b\|nf=\|a=m-c\|af=$/.test(fpA));
   t("提示词协议修订已递增审查器版本（旧协议缓存失效）",
-    fpA.startsWith("v=dr-2026-12-27.1|"));
+    fpA.startsWith("v=dr-2026-12-29.1|"));
   t("换任一模型 → 指纹变（缓存即失效）",
     fpA !== (await drT.reviewerFingerprint(fpCfg({ positive: "m-x", negative: "m-b", aggregator: "m-c" }))));
   t("换 fallback → 指纹变（兜底路由同样参与缓存键）",
@@ -4511,9 +4523,10 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
       && /async function exitGateCheck\(sid\)[\s\S]{0,120}?if \(qgDisabled\(\)\) return;/.test(src)
       && /if \(qgDisabled\(\)\) return;[^\n]*\n[\s\S]{0,400}?await client\.session\.promptAsync/.test(src)
       && guards.length >= 8);
-  t("D3：层 3 自动审查阈值源码为 ≥8 代码文件（isComplexDelivery）",
-    () => /function isComplexDelivery\(s, codeEdits\) \{\s*return \(s\?\.highRisk\?\.size \?\? 0\) > 0 \|\| \(codeEdits\?\.length \?\? 0\) >= 8;/.test(src)
-      && !/codeEdits\?\.length \?\? 0\) >= 3/.test(src));
+  t("D3：层 3 自动审查阈值源码为 ≥8 代码文件（isComplexDelivery→riskTierOf）",
+    () => /function riskTierOf\(s, codeEdits\) \{[^\n]*>= 8 \? "critical" : "routine"/.test(src)
+      && /function isComplexDelivery\(s, codeEdits\) \{ return riskTierOf\(s, codeEdits\) === "critical"; \}/.test(src)
+      && !/>=\s*3\b/.test(src.slice(src.indexOf("function riskTierOf("), src.indexOf("function riskTierOf(") + 260)));
 }
 
 // ── 第 10 轮查漏补缺（2026-12-28）：跨项目根路径状态隔离（进程级缓存按根分桶）──

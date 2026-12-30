@@ -683,6 +683,21 @@ try {
   t("moa 空 references 数组保持旧行为 = 使用配置参考席",
     () => JSON.stringify(refEmpty.seen) === JSON.stringify(["ref-b", "agg-x"]));
 
+  const refDefaultKw = await runRef(
+    { references: ["ref-down", "ref-b"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" },
+    { args: { references: ["default", "ref-b", " DEFAULT "], aggregator: "default" } },
+  );
+  t("moa \"default\" 哨兵：references 剔除 \"default\" 后按精确参考席、aggregator \"default\" 回落配置",
+    () => JSON.stringify(refDefaultKw.seen) === JSON.stringify(["ref-b", "agg-x"]) &&
+      /## MoA 结论/.test(refDefaultKw.out) && !refDefaultKw.seen.some((m) => /^default$/i.test(m)));
+  const refAllDefaultKw = await runRef(
+    { references: ["ref-down", "ref-b"], reference_fallbacks: ["ref-fb"], aggregator: "agg-x" },
+    { args: { references: ["default"], aggregator: " default " } },
+  );
+  t("moa 全 \"default\" references 视同未覆盖：回落配置参考席并保留 reference_fallbacks",
+    () => /降级视角：ref-down→ref-fb/.test(refAllDefaultKw.out) && refAllDefaultKw.seen.includes("ref-b") &&
+      refAllDefaultKw.seen.includes("agg-x") && !refAllDefaultKw.seen.some((m) => /^default$/i.test(m)));
+
   const refPinned = await runRef(
     { references: ["ref-b"], aggregator: "agg-x" },
     { args: { references: ["ref-down"], aggregator: "agg-x" }, singleModel: "openllamas/pin-model" },
@@ -1052,9 +1067,10 @@ try {
     { sessionID: "ses-test" },
   );
   t("sessionModelOf 与 latestModelIdOf 同源（会话封装不改变取法）", () => smViaSession === "new-model");
-  t("normalizeModelPin 拒绝序列化哨兵 null/undefined/none（含空白与大小写）", () =>
-    ["null", "NULL", "undefined", "None", " NULL ", "\tundefined\n"].every((v) => smMod.normalizeModelPin(v) === "")
+  t("normalizeModelPin 拒绝序列化哨兵 null/undefined/none（含空白/大小写/openllamas 前缀）", () =>
+    ["null", "NULL", "undefined", "None", " NULL ", "\tundefined\n", "openllamas/null", "openllamas/undefined", " openllamas/None ", "openllamas/openllamas/null", "OpenLlamas/null", "openllamas/OpenLlamas/none"].every((v) => smMod.normalizeModelPin(v) === "")
       && smMod.normalizeModelPin("openllamas/minimax-m4") === "minimax-m4"
+      && smMod.normalizeModelPin("openllamas/OpenLlamas/minimax-m4") === "minimax-m4"
       && smMod.normalizeModelPin("minimax-m4") === "minimax-m4");
 
   // ── single_model 全席钉扎（2026-11-11 单模型质量闭环）：正/反/裁决三席全部只用指定模型，
@@ -1194,6 +1210,28 @@ try {
     () => /× b-ok 边界 → agg-x 裁决/.test(bndOn.out) && bndOn.out.includes("### 边界\n边界未发现实质问题") &&
       /## 原始结论\n\n<details><summary>原始结论<\/summary>/.test(bndOn.out));
 
+  // P1-1（2026-12-29）：boundary_model "default" 哨兵走配置（不关闭、不套精确覆盖语义），"" 仍显式关闭，具体名仍精确指定。
+  const bndDefault = await runBnd({ ...bndBase, boundary: "b-ok", boundary_fallbacks: ["b2"] }, { boundary_model: "default" });
+  const bndDefaultCase = await runBnd({ ...bndBase, boundary: "b-ok", boundary_fallbacks: ["b2"] }, { boundary_model: " DEFAULT " });
+  t("boundary per-call \"default\"（大小写/空白不敏感）与省略等价：走配置 boundary + fallback（4 次调用，非关闭）",
+    () => bndDefault.seen.length === 4 && bndDefaultCase.seen.length === 4 &&
+      bndDefault.seen.some((r) => r.model === "b-ok") && bndDefaultCase.seen.some((r) => r.model === "b-ok") &&
+      /× b-ok 边界 → agg-x 裁决/.test(bndDefault.out) && /× b-ok 边界 → agg-x 裁决/.test(bndDefaultCase.out));
+  const bndDefaultPrefixed = await runBnd({ ...bndBase, boundary: "b-ok", boundary_fallbacks: ["b2"] }, { boundary_model: "openllamas/default" });
+  const bndNullPrefixed = await runBnd({ ...bndBase, boundary: "b-ok", boundary_fallbacks: ["b2"] }, { boundary_model: "openllamas/null" });
+  t("第6轮：boundary_model 带 openllamas/ 前缀的 default/null 哨兵仍视同未覆盖（走配置 boundary，不发请求名 default）",
+    () => bndDefaultPrefixed.seen.length === 4 && bndNullPrefixed.seen.length === 4 &&
+      bndDefaultPrefixed.seen.some((r) => r.model === "b-ok") && bndNullPrefixed.seen.some((r) => r.model === "b-ok") &&
+      !bndDefaultPrefixed.seen.some((r) => r.model === "default") && !bndNullPrefixed.seen.some((r) => r.model === "null" || r.model === ""));
+  const bndDefaultFallback = await runBnd({ ...bndBase, boundary: "b-fail", boundary_fallbacks: ["b2"] }, { boundary_model: "default" });
+  t("boundary_model \"default\" 保留配置 boundary_fallbacks：b-fail 失败后落 b2 并标降级复核",
+    () => bndDefaultFallback.seen.some((r) => r.model === "b2") && /降级复核：.*边界 b-fail→b2/.test(bndDefaultFallback.out));
+  const bndSpecificNoFb = await runBnd({ ...bndBase, boundary: "b-ok", boundary_fallbacks: ["b2"] }, { boundary_model: "b-fail" });
+  t("boundary per-call 具体模型名仍精确指定：b-fail 失败不套配置 b2/b-ok，边界缺席但裁决照常",
+    () => !bndSpecificNoFb.seen.some((r) => r.model === "b2" || r.model === "b-ok") &&
+      bndSpecificNoFb.seen.some((r) => r.model === "b-fail") && bndSpecificNoFb.out.includes("边界席缺席：") &&
+      /## 裁决\n通过/.test(bndSpecificNoFb.out));
+
   const bndFail = await runBnd({ ...bndBase, boundary: "b-fail" });
   t("boundary 失败不短路正反：裁决仍落地 + 缺席显式标注（图纸必修③⑤）",
     () => bndFail.seen.length === 4 && /## 裁决\n通过/.test(bndFail.out) &&
@@ -1291,6 +1329,61 @@ try {
       JSON.stringify(av(["m1", "m2"], "", null)) === JSON.stringify(["m1", "m2"]) &&
       JSON.stringify(av(["m1"], "m1", null)) === JSON.stringify(["m1"]);
   });
+  // ── P1-1（2026-12-29）：正/反非单模型作者自审治理 + "default"/"" 哨兵 + 工具参数描述契约 ──
+  const srCfg = { positive: "p1", positive_fallbacks: ["p-fb"], negative: "n1", negative_fallbacks: ["n-fb"], aggregator: "agg-x" };
+  const seatModels = (seen, marker) => [...new Set(seen.filter((r) => r.prompt.includes(marker)).map((r) => r.model))];
+  const srPos = await runBnd({ ...srCfg }, { main_model: "minimax-m4", positive_model: "minimax-m4" });
+  t("P1-1 正席自审避让：main_model=positive_model=minimax-m4（非 pin）→ 首选请求模型=p-fb ≠ minimax-m4，不标自审/降级",
+    () => JSON.stringify(seatModels(srPos.seen, "正向审查者")) === JSON.stringify(["p-fb"]) &&
+      !srPos.seen.some((r) => r.model === "minimax-m4") &&
+      /## 双向审查裁决（p-fb 正向 × n1 反向 → agg-x 裁决）/.test(srPos.out) &&
+      !srPos.out.includes("作者自审") && !srPos.out.includes("降级复核") && /## 裁决\n通过/.test(srPos.out));
+  const srNeg = await runBnd({ ...srCfg }, { main_model: "n1", negative_model: "n1" });
+  t("P1-1 反席自审避让：main_model=negative_model=n1（非 pin）→ 反席首选 n-fb（来自 negative_fallbacks），n1 零请求",
+    () => JSON.stringify(seatModels(srNeg.seen, "反向审查者")) === JSON.stringify(["n-fb"]) &&
+      !srNeg.seen.some((r) => r.model === "n1") &&
+      /## 双向审查裁决（p1 正向 × n-fb 反向 → agg-x 裁决）/.test(srNeg.out) &&
+      !srNeg.out.includes("作者自审") && !srNeg.out.includes("降级复核") && /## 裁决\n通过/.test(srNeg.out));
+  const srOther = await runBnd({ ...srCfg }, { main_model: "p1", positive_model: "p-fb", negative_model: "n-only" });
+  t("P1-1 显式非主模覆盖仍精确：positive_model=p-fb≠main 不用 p1、negative_model=n-only 不套 n-fb fallback",
+    () => JSON.stringify(seatModels(srOther.seen, "正向审查者")) === JSON.stringify(["p-fb"]) &&
+      JSON.stringify(seatModels(srOther.seen, "反向审查者")) === JSON.stringify(["n-only"]) &&
+      !srOther.seen.some((r) => r.model === "p1" || r.model === "n1") &&
+      /## 双向审查裁决（p-fb 正向 × n-only 反向 → agg-x 裁决）/.test(srOther.out));
+  const srSentinel = await runBnd({ ...srCfg }, { positive_model: "default", negative_model: " DEFAULT ", aggregator: "" });
+  t("P1-1 positive_model/negative_model/aggregator 的 \"default\"/\"\" 哨兵视同未覆盖：走配置模型且不请求 \"default\"",
+    () => /## 双向审查裁决（p1 正向 × n1 反向 → agg-x 裁决）/.test(srSentinel.out) &&
+      !srSentinel.seen.some((r) => /default/i.test(r.model)) && /## 裁决\n通过/.test(srSentinel.out));
+  const srDefaultAvoid = await runBnd({ ...srCfg }, { positive_model: "default", main_model: "p1" });
+  t("P1-1 positive_model \"default\" + main_model=p1：视同未覆盖并触发 B2 主模型避让 → 正席首选 p-fb",
+    () => JSON.stringify(seatModels(srDefaultAvoid.seen, "正向审查者")) === JSON.stringify(["p-fb"]) &&
+      /## 双向审查裁决（p-fb 正向 × n1 反向 → agg-x 裁决）/.test(srDefaultAvoid.out));
+  const srPinUnchanged = await runBnd({ ...srCfg }, { main_model: "p1", positive_model: "p1", single_model: "n1" });
+  t("P1-1 single pin 优先级不变：pin=n1 时全席钉扎 n1 且不避让、不套 fallback",
+    () => srPinUnchanged.seen.length === 3 && srPinUnchanged.seen.every((r) => r.model === "n1") &&
+      /同源复核：正\/反\/裁决均为 n1/.test(srPinUnchanged.out));
+  {
+    const drFactory = bndOff.mod.DualReview ?? bndOff.mod.default;
+    const drArgs = (await drFactory({})).tool.dual_review.args;
+    const moaModArgs = await bundle(path.join(ROOT, "plugin", "moa.ts"));
+    const moaFactory = moaModArgs.Moa ?? moaModArgs.default;
+    const moaArgs = (await moaFactory({})).tool.moa.args;
+    t("P1-1 工具参数描述明确路由后果（dual_review 四席 + moa references/aggregator）",
+      () => /default/.test(drArgs.positive_model.description) && /主模型避让/.test(drArgs.positive_model.description) &&
+        drArgs.positive_model.description.includes("不套 fallback") &&
+        /default/.test(drArgs.negative_model.description) && /主模型避让/.test(drArgs.negative_model.description) &&
+        drArgs.negative_model.description.includes("不套 fallback") &&
+        drArgs.aggregator.description.includes("default") && drArgs.aggregator.description.includes("裁决席不做主模型避让") &&
+        drArgs.boundary_model.description.includes("default") && drArgs.boundary_model.description.includes('传 "" 会显式关闭边界席') &&
+        drArgs.boundary_model.description.includes("不套 fallback") &&
+        moaArgs.references.description.includes("[]") && moaArgs.references.description.includes("reference_fallbacks") &&
+        moaArgs.aggregator.description.includes("default") && moaArgs.aggregator.description.includes("aggregator_fallbacks") &&
+        (() => {
+          const ins = fs.readFileSync(path.join(ROOT, "INSTRUCTIONS.md"), "utf8");
+          return ins.includes('`boundary_model` 传 `"default"`') || (ins.includes('"default"') && ins.includes("不要画蛇添足填当前主模型名") && ins.includes("裁决视角非异源"));
+        })());
+  }
+
   const { POSITIVE_PROMPT, NEGATIVE_PROMPT, AGGREGATE_PROMPT, BOUNDARY_PROMPT } = bndOff.mod._export;
   const tagX = { s: "s1", p: "p1", n: "n1", b: "b1" };
   t("POSITIVE 含覆盖对照 + 不可判定保底（图纸必修②：不得静默漏项）", () => {
@@ -1315,14 +1408,16 @@ try {
     return !off.includes("边界视角审查结论") && on.includes("边界视角审查结论") &&
       on.includes("<b1>") && on.includes("边界报告文本");
   });
-  t("BOUNDARY lens 覆盖边界/安全/回归三域", () => {
+  t("BOUNDARY lens 覆盖边界/安全/回归三域且篇幅收紧至 ≤600 字要点清单", () => {
     const p = BOUNDARY_PROMPT("素材", "t");
-    return p.includes("边界条件") && p.includes("安全") && p.includes("回归");
+    return p.includes("边界条件") && p.includes("安全") && p.includes("回归") &&
+      p.includes("总长 ≤600 字要点清单") && p.includes("必须修法与证据锚点优先") &&
+      POSITIVE_PROMPT("素材", "t").includes("总长 ≤1200 字") && NEGATIVE_PROMPT("素材", "t").includes("总长 ≤800 字");
   });
-  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2..6）／审查口径统一（dr-2026-12-23.1）／原始结论 H2 边界（dr-2026-12-24.1）／B1 边界宽限 + B2 主模型避让（dr-2026-12-27.1）──
-  t("审查器版本递增到 dr-2026-12-27.1（B1 边界宽限 + B2 同模避让口径变更，旧缓存失效）",
-    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-27.1" &&
-      fpOff.startsWith("v=dr-2026-12-27.1|"));
+  // ── 判定硬条款收敛（dr-2026-12-22.1）／解析口径变更（dr-2026-12-22.2..6）／审查口径统一（dr-2026-12-23.1）／原始结论 H2 边界（dr-2026-12-24.1）／B1 边界宽限 + B2 主模型避让（dr-2026-12-27.1）／P1-1 参数哨兵 + 自审避让扩展 + 边界篇幅（dr-2026-12-29.1）──
+  t("审查器版本递增到 dr-2026-12-29.1（P1-1 参数契约与作者自审避让口径/prompt 变更，旧缓存失效）",
+    () => bndOff.mod._export.REVIEWER_VERSION === "dr-2026-12-29.1" &&
+      fpOff.startsWith("v=dr-2026-12-29.1|"));
   t("各席一致硬条款：仅三类必修 / 证据形式·措辞·报告结构·偏好·非必需测试只建议 / 已关闭项须新证据重开 / 不可判定不计覆盖不单独必修 / 无法裁决不写通过 / 裁决段仅裁决席输出", () => {
     const agg = AGGREGATE_PROMPT("素材", "正", "反", tagX);
     const all = [POSITIVE_PROMPT("素材", "t"), NEGATIVE_PROMPT("素材", "t"), agg, BOUNDARY_PROMPT("素材", "t")];

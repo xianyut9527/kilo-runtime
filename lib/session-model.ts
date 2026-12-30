@@ -20,10 +20,11 @@ export function modelIdOf(info) {
 export function normalizeModelPin(value) {
   const raw = typeof value === "string" ? value : value?.model;
   let id = typeof raw === "string" ? raw.trim() : "";
-  // 工具参数/序列化可能把缺失值写成字符串 "null"/"undefined"：一律视为未指定，
-  // 否则会真的向上游请求名为 null 的模型（404 NO_ROUTE_CANDIDATE）。
+  while (/^openllamas\//i.test(id)) id = id.slice("openllamas/".length).trim();
+  // 工具参数/序列化可能把缺失值写成字符串 "null"/"undefined"（含 openllamas/ 前缀形态）：
+  // 一律视为未指定，否则会真的向上游请求名为 null 的模型（404 NO_ROUTE_CANDIDATE）。
   if (/^(null|undefined|none)$/i.test(id)) id = "";
-  return id.startsWith("openllamas/") ? id.slice("openllamas/".length) : id;
+  return id;
 }
 
 // 会话级提取：以最近一条用户消息的 agent/mode 判定是否单模型会话（切换模式后旧消息

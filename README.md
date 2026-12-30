@@ -96,6 +96,7 @@ API Key 不进入仓库。修改 Key 不需要重新 install；共享分析客�
 | 三层交付检查 | 防止“声称做了但没做”、代码改完未验证，以及复杂改动漏审 |
 | 双向异源审查 | 正向查遗漏、反向找错，再由裁决席给出终审结论 |
 | 危险命令防护 | 在静态权限之外拦截破坏磁盘、覆盖凭证等高风险操作 |
+| 探索子代理只读收口 | explore 硬禁写文件与编排工具，并自动预教 bash 白名单语法以减少权限拒绝空转 |
 | 记忆与经验复用 | 项目记忆自动启用，跨项目通用经验可检索、复盘和沉淀 |
 
 具体模型名、降级顺序和审查席位**只看 `kilo.json.tmpl`**，文档不复制这些会频繁变化的绑定。
@@ -152,6 +153,20 @@ Kilo GUI / VS Code 扩展 / CLI ──▶ OpenLlamas 网关 ──▶ 模型
 - **准备修改 provider**：先读完整指南的开发章节；仅执行 `npm run build` 的位置不对会构建失败。
 - **门禁或权限守护疑似误拦**：仅排障时在宿主进程环境设置 `KILO_QG_DISABLE=1` 或 `KILO_PERMISSION_GUARD_DISABLE=1`（仅精确值 `1` 生效），排障后删除并重启宿主，勿常态开启。
 - **Windows 维护超期或自启缺失**：运行中的 Kilo 由维护心跳自动补跑 `scripts\kilo-maintenance.ps1 -AutoIfDue`（state 缺失或清理/DB 距今 ≥24h 且过 6h 冷却期（解释器启动失败或脚本非零退出失败均按失败后 15min 重试，不白等 6h；脚本非零退出同步写入 `error.log`）；脚本位置按维护状态目录 `repo-root.txt` 锚点优先、回退插件同仓 `scripts/` 定位；`KILO_MAINT_STATE_HOME` 在心跳/ps1/`db-maintain.sh`/`vacuum-boot.ps1`/`install.ps1` 间同口径生效；state/`db-stats.txt` 时间戳晚于当前时钟超 5min 视为异常（不当健康/回收依据），24h–7d 到期未补跑且脚本缺失或上次失败会在告警与 `-Status`（`[AUTO]` 锚点/自动补跑标记）可见；设 `KILO_MAINT_AUTOHEAL_DISABLE=1` 或 `vacuum-bootstrap.disabled` 哨兵则不触发）。需要 Kilo 未运行时也在登录时维护，执行 `scripts\kilo-maintenance.ps1 -InstallStartup`；`install.ps1` 不会替用户新增或注册计划任务。
+
+## 离线测试
+
+不联网、不起 Kilo 实例的回归套件统一由 `scripts/run-all-tests.mjs` 编排（自动发现 `scripts/test-*.mjs` 与 `provider/hx-failover/test-*.mjs`；需 Node 22.18+/23.6+/24+）：
+
+```powershell
+node scripts/run-all-tests.mjs
+```
+
+- **Node 自动发现**：默认 PATH 的 `node` 版本不受支持（如 Node 14 或低于 22.18 的 Node 22.14）时，自动探测 `HERMES_HOME` / `LOCALAPPDATA` / 用户目录下 hermes 与 PATH 中的候选 Node，选中首个满足版本窗的 Node 跑全部套件；全部不满足则报错退出 1（不回退旧 Node 假跑）。也可显式 `KILO_TEST_NODE=<node 绝对路径>` 指定（探测版本不符同样拒绝）。
+- **默认并发 4、完成即报**：默认 `KILO_TEST_CONCURRENCY=4` 并发跑套件，每完成一套立即打印一行并附 `[已完成/总数]` 进度（FAIL 含尾部诊断一次性整块输出）；`KILO_TEST_CONCURRENCY=1` 回到串行，合法范围 1..8。
+- **筛选与豁免**：`KILO_TEST_ONLY=a,b` 只跑 label 含子串的套件（无匹配报错退出 1）；`KILO_TEST_SKIP=c` 显式豁免（全部豁免同样报错退出 1）。
+- **db-maintain 分片**：`scripts/test-db-maintain.mjs` 默认将 16 个测试组拆成 4 个独立沙箱子进程分片并行（`KILO_DBMT_SHARDS=1..8` 可调，`--serial` 或 `KILO_DBMT_SHARDS=1` 单进程串行调试），父进程对账 16 组恰好各执行一次且断言数 ≥150，杜绝丢组/少跑假绿。
+- 日常单跑维护与插件回归：`node scripts/test-db-maintain.mjs`、`node scripts/test-quality-gate.mjs`、`node scripts/test-plugin-contract.mjs`、`node scripts/audit-config.mjs`。
 
 ## 继续阅读
 

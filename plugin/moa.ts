@@ -89,10 +89,10 @@ const MoaImpl = async (_ctx = {}) => {
           task: { type: "string", description: "交给多模型分析的任务描述（含必要上下文与约束）" },
           references: {
             type: "array",
-            description: `参考模型 id 列表（可选，默认取配置；最多 ${MAX_REFS} 个）`,
+            description: `参考模型 id 列表（可选）。留空数组 [] 或省略（推荐）时使用配置参考席并保留 reference_fallbacks 回退；仅在明确要求固定参考席时传具体 id 列表（精确指定不套 reference_fallbacks，单候选失败即缺席；勿填当前主模型名）。最多 ${MAX_REFS} 个`,
             items: { type: "string" },
           },
-          aggregator: { type: "string", description: "聚合模型 id（可选，默认取配置）" },
+          aggregator: { type: "string", description: "聚合模型 id（可选）。留空（传 \"\"）或 \"default\" 时使用配置聚合模型并保留 aggregator_fallbacks（推荐）；仅在明确要求固定模型时传具体 id（传具体名会关闭 fallback）" },
         },
         // ⚠️ execute 契约（2026-09-22 两次工具路径崩溃实证钉死，详见 lib/hx-client.ts
         // 契约注释）：必须返回 Promise<string>——async 函数原生满足。
@@ -110,18 +110,19 @@ const MoaImpl = async (_ctx = {}) => {
           const effortOf = (v) => (typeof v === "string" ? v.trim() : "");
           const refEffort = effortOf(cfgMoa.reference_effort);
           const aggEffort = effortOf(cfgMoa.aggregator_effort);
-          // 工具参数可能把缺失值序列化成 "null"/"undefined"/"none"：先归一再判断覆盖，
+          // 工具参数可能把缺失值序列化成 "null"/"undefined"/"none"/"default"：先归一再判断覆盖，
           // 混合数组逐项剔除哨兵；空数组/全哨兵与未指定同义，有效显式 references 不套 fallback。
           const pin = normalizeModelPin(cfg.singleModel);
           const cleanRefs = (list) => (Array.isArray(list) ? list : [])
-            .filter((m) => typeof m === "string").map(normalizeModelPin).filter(Boolean);
+            .filter((m) => typeof m === "string").map(normalizeModelPin).filter((m) => m && !/^default$/i.test(m));
           const argRefs = cleanRefs(args?.references);
           const hasRefOverride = argRefs.length > 0;
           // 去重后再截断：["m","m","m"] 这类重复配置/参数不得绕过 MAX_REFS 成本红线（审查必须项）
           const refs = pin ? [pin] : [...new Set(
             hasRefOverride ? argRefs : cleanRefs(cfgMoa.references)
           )].slice(0, MAX_REFS);
-          const aggOverride = normalizeModelPin(args?.aggregator);
+          const rawAggOverride = normalizeModelPin(args?.aggregator);
+          const aggOverride = /^default$/i.test(rawAggOverride) ? "" : rawAggOverride;
           const aggregator = pin || aggOverride || normalizeModelPin(cfgMoa.aggregator);
           // per-call 有效覆盖视为精确指定，不再套配置 fallback。
           const aggModels = modelRoutes(aggregator, aggOverride ? [] : cfgMoa.aggregator_fallbacks, pin);

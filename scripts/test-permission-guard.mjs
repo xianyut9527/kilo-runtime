@@ -1055,6 +1055,201 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
   }
 }
 
+// ── P0-3：explore 标量只读收口 + system.transform 语法提示 + ScheduledTask 规则收窄 ──
+{
+  const {
+    EXPLORE_SYSTEM_NOTE,
+    isExploreAgentName,
+    isExploreSessionRow,
+    appendExploreSystemNote,
+  } = mod._export ?? {};
+  const prevDis = process.env.KILO_PERMISSION_GUARD_DISABLE;
+  try {
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    t("P0-3 EXPLORE_SYSTEM_NOTE 为非空精炼提示（100–600 字符）",
+      typeof EXPLORE_SYSTEM_NOTE === "string" && EXPLORE_SYSTEM_NOTE.length >= 100 && EXPLORE_SYSTEM_NOTE.length <= 600);
+    t("P0-3 提示覆盖 rg -e、优先原生工具、禁引号内 | 与步数预算",
+      EXPLORE_SYSTEM_NOTE.includes("rg -e") && EXPLORE_SYSTEM_NOTE.includes("glob/grep/read/list") &&
+      EXPLORE_SYSTEM_NOTE.includes("a|b") && EXPLORE_SYSTEM_NOTE.includes("≤15"));
+
+    t("P0-3 isExploreAgentName 精确匹配 explore（忽略大小写/空白）",
+      isExploreAgentName("explore") && isExploreAgentName(" Explore ") &&
+      !isExploreAgentName("explore2") && !isExploreAgentName("general") && !isExploreAgentName(undefined));
+    t("P0-3 isExploreSessionRow 兼容裸行与 {data} 包装及 mode 回退",
+      isExploreSessionRow({ agent: "explore" }) && isExploreSessionRow({ data: { agent: "explore" } }) &&
+      isExploreSessionRow({ data: { mode: "explore" } }) && !isExploreSessionRow({ agent: "general" }) &&
+      !isExploreSessionRow(null) && !isExploreSessionRow({}));
+
+    const sys = ["HEAD-SYSTEM"];
+    t("P0-3 appendExploreSystemNote 非 explore 不改数组", appendExploreSystemNote({ system: sys }, false) === false && sys.length === 1);
+    t("P0-3 appendExploreSystemNote 尾部 push、不改 [0]、重复调用去重",
+      appendExploreSystemNote({ system: sys }, true) === true && sys[0] === "HEAD-SYSTEM" &&
+      sys.length === 2 && sys[1] === EXPLORE_SYSTEM_NOTE &&
+      appendExploreSystemNote({ system: sys }, true) === true && sys.length === 2);
+    t("P0-3 appendExploreSystemNote 非数组 fail-open", appendExploreSystemNote({}, true) === false && appendExploreSystemNote(null, true) === false);
+
+    let calls = 0;
+    const byId = { "s-exp": { data: { agent: "explore" } }, "s-exp2": { data: { agent: "explore" } }, "s-code": { agent: "code" } };
+    const client = {
+      session: {
+        get: async (req) => {
+          calls++;
+          const id = req?.path?.id;
+          if (id === "s-boom") throw new Error("session api down");
+          if (id === "s-hang" || id === "s-hang2") return new Promise(() => {});
+          return byId[id];
+        },
+      },
+    };
+    const p2 = await mod.PermissionGuard({ client });
+    const stHook = p2["experimental.chat.system.transform"];
+    t("P0-3 工厂同时返回 system.transform 与 tool.execute.before 钩子",
+      typeof stHook === "function" && typeof p2["tool.execute.before"] === "function");
+
+    const outDirect = { system: ["A", "B"] };
+    await stHook({ sessionID: "s-any", agent: "explore" }, outDirect);
+    t("P0-3 input.agent=explore 直接命中且不查 session.get（output.system[0] 不变）",
+      calls === 0 && outDirect.system.length === 3 && outDirect.system[0] === "A" && outDirect.system[1] === "B" &&
+      outDirect.system[2] === EXPLORE_SYSTEM_NOTE);
+    await stHook({ sessionID: "s-any", agent: "explore" }, outDirect);
+    t("P0-3 同一 output 重复触发不重复 push", outDirect.system.length === 3);
+
+    const outGen = { system: ["A"] };
+    await stHook({ sessionID: "s-exp", agent: "general" }, outGen);
+    t("P0-3 input.agent=general 不追加也不查 session.get", outGen.system.length === 1 && calls === 0);
+
+    const outExp1 = { system: ["S0"] };
+    await stHook({ sessionID: "s-exp", model: {} }, outExp1);
+    t("P0-3 缺 input.agent 时经 session.get 查到 explore 并追加", outExp1.system.length === 2 && outExp1.system[1] === EXPLORE_SYSTEM_NOTE && calls === 1);
+    await stHook({ sessionID: "s-exp", model: {} }, { system: ["S1"] });
+    t("P0-3 同 sessionID 第二次命中缓存（session.get 仅调用 1 次）", calls === 1);
+
+    const outCode1 = { system: ["C0"] };
+    await stHook({ sessionID: "s-code" }, outCode1);
+    const callsAfterCode = calls;
+    await stHook({ sessionID: "s-code" }, outCode1);
+    t("P0-3 非 explore 会话不追加且缓存否定结果", outCode1.system.length === 1 && calls === callsAfterCode && callsAfterCode === 2);
+
+    const outBlank = { system: ["B0"] };
+    await stHook({ sessionID: "s-exp2", agent: "   " }, outBlank);
+    t("P0-3 input.agent 为空白字符串时回退查 session（不因 blank 短路丢提示）",
+      outBlank.system.length === 2 && outBlank.system[1] === EXPLORE_SYSTEM_NOTE && calls === 3);
+    const outObj = { system: ["O0"] };
+    await stHook({ sessionID: "s-exp2", agent: { name: "explore" } }, outObj);
+    t("P0-3 input.agent 为非字符串对象时回退查 session（命中缓存）",
+      outObj.system.length === 2 && outObj.system[1] === EXPLORE_SYSTEM_NOTE && calls === 3);
+
+    const outBoom = { system: ["E0"] };
+    await stHook({ sessionID: "s-boom" }, outBoom);
+    t("P0-3 session.get 抛错时 fail-open 不抛异常不追加", outBoom.system.length === 1);
+
+    const tHangStart = Date.now();
+    const outHang = { system: ["H0"] };
+    // 插件超时计时器 unref（不拖宿主进程退出）；测试顶层 await 期间需 ref 句柄模拟宿主长驻事件循环，防 Node 提前排空退出 13。
+    const keepAlive = setTimeout(() => {}, 4000);
+    try {
+      await stHook({ sessionID: "s-hang" }, outHang);
+    } finally {
+      clearTimeout(keepAlive);
+    }
+    const hangElapsed = Date.now() - tHangStart;
+    t(`P0-3 session.get 挂起超时（~1.5s，实测 ${hangElapsed}ms）后 fail-open 返回`, outHang.system.length === 1 && hangElapsed >= 1400 && hangElapsed < 4000);
+
+    const callsBeforeHang = calls;
+    const tHang2Start = Date.now();
+    const outHang2a = { system: ["H2a"] }, outHang2b = { system: ["H2b"] };
+    const keepAlive2 = setTimeout(() => {}, 4000);
+    try {
+      await Promise.all([stHook({ sessionID: "s-hang2" }, outHang2a), stHook({ sessionID: "s-hang2" }, outHang2b)]);
+    } finally {
+      clearTimeout(keepAlive2);
+    }
+    const hang2Elapsed = Date.now() - tHang2Start;
+    t("P0-3 session.get 挂起时同 session 并发查询合并且共用 1.5s 预算（仅 1 次请求）",
+      calls - callsBeforeHang === 1 && hang2Elapsed >= 1400 && hang2Elapsed < 2800 &&
+      outHang2a.system.length === 1 && outHang2b.system.length === 1);
+    const tNegStart = Date.now();
+    await stHook({ sessionID: "s-hang2" }, { system: ["H2c"] });
+    t("P0-3 超时/失败结果短 TTL 负缓存：窗口内同 session 再查直接返回不重复阻塞",
+      Date.now() - tNegStart < 300 && calls - callsBeforeHang === 1);
+
+    const pNoClient = await mod.PermissionGuard({});
+    await pNoClient["experimental.chat.system.transform"]({ sessionID: "s-exp" }, outCode1);
+    await pNoClient["experimental.chat.system.transform"]({ sessionID: "s-exp" }, null);
+    await pNoClient["experimental.chat.system.transform"](null, { system: null });
+    t("P0-3 无 client / 非法 output 均不抛异常", outCode1.system.length === 1);
+
+    process.env.KILO_PERMISSION_GUARD_DISABLE = "1";
+    const callsBeforeDis = calls;
+    const outDis = { system: ["D0"] };
+    await p2["experimental.chat.system.transform"]({ sessionID: "s-exp", agent: "explore" }, outDis);
+    await p2["experimental.chat.system.transform"]({ sessionID: "s-new-exp" }, outDis);
+    t("P0-3 KILO_PERMISSION_GUARD_DISABLE=1 跳过 system.transform（含缓存未命中路径）",
+      outDis.system.length === 1 && calls === callsBeforeDis);
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+  } finally {
+    if (prevDis === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDis;
+  }
+
+  // SSOT 模板结构断言（离线 JSONC 解析，不含 bash 键以免破坏宿主内置规则顺序）
+  const parseJsonc = (text) => {
+    let out = "", i = 0, inStr = false;
+    const skipComment = (pos) => {
+      if (text[pos] === "/" && text[pos + 1] === "/") {
+        let j = pos + 2; while (j < text.length && text[j] !== "\n") j++; return j;
+      }
+      if (text[pos] === "/" && text[pos + 1] === "*") {
+        let j = pos + 2; while (j < text.length && !(text[j] === "*" && text[j + 1] === "/")) j++; return j + 2;
+      }
+      return -1;
+    };
+    while (i < text.length) {
+      const c = text[i];
+      if (inStr) {
+        out += c;
+        if (c === "\\") { out += text[i + 1] ?? ""; i += 2; continue; }
+        if (c === '"') inStr = false;
+        i++; continue;
+      }
+      if (c === '"') { inStr = true; out += c; i++; continue; }
+      const nc = skipComment(i);
+      if (nc !== -1) { i = nc; continue; }
+      if (c === ",") {
+        let j = i + 1;
+        for (;;) {
+          while (j < text.length && /\s/.test(text[j])) j++;
+          const nc2 = skipComment(j);
+          if (nc2 !== -1) { j = nc2; continue; }
+          break;
+        }
+        if (text[j] === "}" || text[j] === "]") { i++; continue; }
+      }
+      out += c; i++;
+    }
+    return JSON.parse(out);
+  };
+  const tpl = parseJsonc(fs.readFileSync(path.join(ROOT, "kilo.json.tmpl"), "utf8"));
+  const expPerm = tpl.agent?.explore?.permission ?? {};
+  const expectedDenyKeys = ["edit", "write", "notebook_edit", "task", "moa", "dual_review", "agent_manager", "skill", "kilo_memory_save", "mem_add", "mem_cite", "mem_flag", "todowrite"];
+  t("P0-3 模板 agent.explore.permission 恰为 13 项标量 deny（含记忆/待办写侧）且不含 bash 键",
+    JSON.stringify(Object.keys(expPerm).sort()) === JSON.stringify(expectedDenyKeys.slice().sort()) &&
+    expectedDenyKeys.every((k) => expPerm[k] === "deny") && !("bash" in expPerm));
+  t("P0-3 模板 agent.explore.model/variant 未变",
+    tpl.agent?.explore?.model === "openllamas/deepseek-v4.1-flash-1214" && tpl.agent?.explore?.variant === "low");
+  t("P0-3 模板全文不再有宽匹配 *et-ScheduledTask*",
+    !JSON.stringify(tpl).includes("*et-ScheduledTask*"));
+  t("P0-3 全局 bash 保留 Set/Register/schtasks 写操作硬拒且收窄到 *Set-ScheduledTask*",
+    tpl.permission?.bash?.["*Set-ScheduledTask*"] === "deny" &&
+    tpl.permission?.bash?.["*egister-ScheduledTask*"] === "deny" &&
+    tpl.permission?.bash?.["schtasks /*reate*"] === "deny" &&
+    !("*et-ScheduledTask*" in (tpl.permission?.bash ?? {})));
+  t("P0-3 verify agent bash 同样收窄且保留 Set/Register 硬拒",
+    tpl.agent?.verify?.permission?.bash?.["*Set-ScheduledTask*"] === "deny" &&
+    tpl.agent?.verify?.permission?.bash?.["*egister-ScheduledTask*"] === "deny" &&
+    !("*et-ScheduledTask*" in (tpl.agent?.verify?.permission?.bash ?? {})));
+}
+
 console.log(`\n${fail === 0 ? "✅" : "❌"} permission-guard 回归：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) console.log(`失败用例：\n  - ${failed.join("\n  - ")}`);
 process.exit(fail === 0 ? 0 : 1);

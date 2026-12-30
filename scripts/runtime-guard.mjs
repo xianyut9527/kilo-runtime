@@ -28,13 +28,96 @@ export function assertTestRuntime(version = process.versions.node) {
 
 // ── run-all-tests 可测纯函数（2026-12-24：显式 node 选择、可选并发、套件过滤、耗时格式）──
 
-// 解析测试运行用的 node：未设置 KILO_TEST_NODE（或全空白）→ 当前进程 node，explicit=false；
-// 显式设置时必须是绝对路径且指向存在的常规文件，并以其真实版本校验 supportsTestRuntime。
-// deps.spawnSync 仅用于单测注入版本探测（默认 node:child_process.spawnSync）。
-// 失败一律抛带可读中文原因（含收到路径/版本）的 Error，由调用方决定 stderr + exitCode=1。
+// 未设置 KILO_TEST_NODE 时自动发现候选 node 路径（有序、去重、纯函数，不访问文件系统）：
+// HERMES_HOME → LOCALAPPDATA/USERPROFILE/HOME 下 hermes 布局 → PATH 各目录；仅返回绝对路径。
+export function nodeCandidatePaths(env = process.env) {
+  const isWin = process.platform === "win32";
+  const exe = isWin ? "node.exe" : "node";
+  const out = [];
+  const seen = new Set();
+  const push = (p) => {
+    if (!p || typeof p !== "string") return;
+    const cleaned = p.trim().replace(/^"|"$/g, "");
+    if (!cleaned || !path.isAbsolute(cleaned)) return;
+    const key = isWin ? path.normalize(cleaned).toLowerCase() : path.normalize(cleaned);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(cleaned);
+  };
+  const hermesHome = String(env?.HERMES_HOME ?? "").trim();
+  if (hermesHome) {
+    push(path.join(hermesHome, "node", exe));
+    if (!isWin) push(path.join(hermesHome, "node", "bin", "node"));
+  }
+  const localAppData = String(env?.LOCALAPPDATA ?? "").trim();
+  if (localAppData) push(path.join(localAppData, "hermes", "node", exe));
+  for (const base of [env?.USERPROFILE, env?.HOME]) {
+    const b = String(base ?? "").trim();
+    if (!b) continue;
+    push(path.join(b, "AppData", "Local", "hermes", "node", "node.exe"));
+    push(path.join(b, ".hermes", "node", exe));
+  }
+  const pathEnv = [env?.PATH, env?.Path].filter((v) => typeof v === "string" && v).join(path.delimiter);
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const d = dir.trim().replace(/^"|"$/g, "");
+    if (d && path.isAbsolute(d)) push(path.join(d, exe));
+  }
+  return out;
+}
+
+function probeCandidateVersion(candidate, spawnSyncImpl) {
+  try {
+    const probe = spawnSyncImpl(candidate, ["-p", "process.versions.node"], { encoding: "utf8", timeout: 5000, windowsHide: true });
+    if (!probe || probe.error || probe.status !== 0) return "";
+    return String(probe.stdout ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+// 解析测试运行用的 node：
+// - 显式 KILO_TEST_NODE（非空白）：必须是绝对路径且指向存在的常规文件，并以其真实版本校验 supportsTestRuntime；
+//   返回 { node, explicit: true, version }。
+// - 未设置（或全空白）且当前进程 node 已受支持：返回 { node: process.execPath, explicit: false }（零探测开销）。
+// - 未设置且当前进程 node 不受支持（如本机 PATH 默认 node 14）：自动发现 hermes / LOCALAPPDATA / PATH
+//   下的候选 node，逐个真实探测版本，选中首个满足 supportsTestRuntime 者，返回
+//   { node, explicit: false, version, autoDetected: true }（调用方 spawn 测试 job 时使用该 node）；
+//   全部候选均不满足时抛带 testRuntimeError 原因与已探测候选数的 Error，绝不回退用不支持版本跑测试。
+// deps.spawnSync / deps.currentVersion / deps.execPath / deps.candidates / deps.isFile 仅用于单测注入。
 export function resolveTestNode(env = process.env, deps = {}) {
   const raw = String(env?.KILO_TEST_NODE ?? "").trim();
-  if (!raw) return { node: process.execPath, explicit: false };
+  if (!raw) {
+    const execPath = deps?.execPath ?? process.execPath;
+    const currentVersion = deps?.currentVersion ?? process.versions.node;
+    if (supportsTestRuntime(currentVersion)) return { node: execPath, explicit: false };
+    const spawnSyncImpl = deps?.spawnSync ?? nodeSpawnSync;
+    const isFile = deps?.isFile ?? ((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+    const candidates = Array.isArray(deps?.candidates) ? deps.candidates : nodeCandidatePaths(env);
+    const selfKey = process.platform === "win32"
+      ? path.normalize(String(execPath)).toLowerCase()
+      : path.normalize(String(execPath));
+    const tried = new Set();
+    let checked = 0;
+    for (const cand of candidates) {
+      const c = String(cand ?? "").trim();
+      if (!c || !path.isAbsolute(c)) continue;
+      const key = process.platform === "win32" ? path.normalize(c).toLowerCase() : path.normalize(c);
+      if (tried.has(key) || key === selfKey) continue;
+      tried.add(key);
+      let fileOk = false;
+      try { fileOk = !!isFile(c); } catch { fileOk = false; }
+      if (!fileOk) continue;
+      checked++;
+      const version = probeCandidateVersion(c, spawnSyncImpl);
+      if (version && supportsTestRuntime(version)) {
+        return { node: c, explicit: false, version, autoDetected: true };
+      }
+    }
+    throw new Error(
+      `${testRuntimeError(currentVersion)}\n` +
+      `  已自动探测 ${checked} 个本机候选 node 均未满足要求；请设置 KILO_TEST_NODE=<受支持 node 绝对路径> 后重跑。`
+    );
+  }
   if (!path.isAbsolute(raw)) {
     throw new Error(`[run-all-tests] KILO_TEST_NODE 必须是绝对路径：收到 "${raw}"`);
   }
@@ -75,13 +158,14 @@ export function resolveTestNode(env = process.env, deps = {}) {
   return { node: raw, explicit: true, version };
 }
 
-// 解析 KILO_TEST_CONCURRENCY：空/未设置 → 1；严格纯数字且 1..8 → 原值；
+// 解析 KILO_TEST_CONCURRENCY：空/未设置 → 4（2026-12-29 P1-2 默认并发：concurrency=4 实测全绿
+// 较串行 wall 快 ≥33%）；严格纯数字且 1..8 → 原值；
 // 纯整数 >8 按上界钳到 8（仍视为越界并由 concurrencyWarning 提示）；其余非法值（0/-1/2.5/abc）
 // 回退 1。为了让调用方只提示一次且不改变本函数纯数值签名，提示文案由配套导出
 // concurrencyWarning(env) 提供：合法或空返回 ""，非法/越界返回一行可写 stderr 的提示。
 export function parseConcurrency(env = process.env) {
   const raw = String(env?.KILO_TEST_CONCURRENCY ?? "").trim();
-  if (!raw) return 1;
+  if (!raw) return 4;
   if (!/^\d+$/.test(raw)) return 1;
   const n = Number(raw);
   if (n >= 1 && n <= 8) return n;
