@@ -1047,6 +1047,226 @@ function reasoningMsHas(parts, s) {
   check("relay-reject-retryable :", err !== null && err.isRetryable === true && call === 1 && gate);
 }
 
+// ── 增量 reasoningGate 扫描器回归（createGateScanner + pull 接力）────────────
+// 键名与冒号间 3000 空格 + finish=length：空白折叠后仍须识别缺口 A 死亡并自动重试救活
+{
+  let call = 0;
+  const spacedFinish = 'data: {"choices":[{"delta":{},"finish_reason"' + " ".repeat(3000) + ':"length"}]}\n\ndata: [DONE]\n\n';
+  const fakeFetch = async () => {
+    call++;
+    const body = call === 1
+      ? `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "长思考无正文" } }] })}\n\n` + spacedFinish
+      : sseOk("[rescued-ws]");
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: true,
+  });
+  const { stream } = await provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  });
+  const text = await consume(stream);
+  check("spaced-finish-gapA-retry :", call === 2 && text.includes("[rescued-ws]"));
+}
+
+// ~1MB SSE 切成 ~20B 细片（~5.4 万片）：pull 接力 + 增量扫描线性吞吐，绝不丢帧
+{
+  const frames = [];
+  for (let i = 0; i < 10000; i++) {
+    frames.push(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "r".repeat(30) } }] })}\n\n`);
+  }
+  frames.push(sseOk("[tail-ok]"));
+  const enc = new TextEncoder();
+  const whole = enc.encode(frames.join(""));
+  const slices = [];
+  for (let i = 0; i < whole.length; i += 20) slices.push(whole.subarray(i, Math.min(whole.length, i + 20)));
+  let idx = 0;
+  const fakeFetch = async () => new Response(new ReadableStream({
+    pull(controller) {
+      if (idx < slices.length) controller.enqueue(slices[idx++]);
+      else controller.close();
+    },
+  }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: { retries: 0 },
+  });
+  const t0 = Date.now();
+  const { stream } = await provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: true,
+  });
+  let text = "", rawChunks = 0;
+  for await (const part of stream) {
+    if (part.type === "text-delta") text += part.delta ?? part.textDelta ?? "";
+    else if (part.type === "raw") rawChunks++;
+  }
+  const dt = Date.now() - t0;
+  check("pull-relay-20b-throughput:", text.includes("[tail-ok]") && rawChunks === 10002 && dt < 4000 && slices.length > 40000);
+}
+
+// ── 终审必修 A 回归锁：content 值超 carry 窗口（>128 非空白）跨 chunk 仍须 latch text/actionable ──
+// 反例形态：片1 = "content":" + 150a（carry 只剩 128 个 a、锚点已被淘汰），片2 = 10a + 闭合引号。
+// 窗口正则漏报 → finish=length 且 actionable=false 被误判缺口 A 死亡流 → 无谓救援重试（call===2）；
+// 值区 DFA 以 O(1) 状态跨轮承接「值非空 + 闭合引号」→ actionable=true → 不重试（call===1）且长正文放行。
+{
+  let call = 0;
+  const enc = new TextEncoder();
+  const fakeFetch = async () => {
+    call += 1;
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode(`data: {"choices":[{"delta":{"content":"` + "a".repeat(150)));
+        controller.enqueue(enc.encode("a".repeat(10) + `"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`));
+        controller.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: true,
+  });
+  const { stream } = await provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  });
+  const text = await consume(stream);
+  check("long-content-carry-latch :", call === 1 && text.includes("a".repeat(160)));
+}
+
+// 同锚点空值（"content":""）负例：DFA 值区空 → 不 latch text/actionable，缺口 A 照常触发救援
+// （与 HEAD 的 [^"]+ 空值不匹配口径一致，防 DFA 修过头把空值也 latch）。
+{
+  let call = 0;
+  const fakeFetch = async () => {
+    call += 1;
+    const body = call === 1
+      ? `data: {"choices":[{"delta":{"content":""}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`
+      : sseOk("[rescued-empty]");
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: true,
+  });
+  const { stream } = await provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  });
+  const text = await consume(stream);
+  check("empty-content-still-gapA :", call === 2 && text.includes("[rescued-empty]"));
+}
+
+// 查漏补缺（2026-12-30 复审）：GATE_ACTIONABLE 的 [^"]+ 非空字符串分支同时覆盖 content 与 tool_calls。
+// 旧版 DFA 锚点只认 "content" → "tool_calls":"..."（字符串值）被误判 !actionable → 缺口 A 误救援重试。
+// 此处 tool_calls 非空字符串 + finish=length：actionable=true 抑制缺口 A（call 恒为 1，不返回救援正文）；
+// 长值 200 字符（>128 非空白 carry 窗）+ 7B 细切分，同时压跨 chunk 长值 DFA 不丢状态。
+{
+  let call = 0;
+  const enc = new TextEncoder();
+  const full = `data: {"choices":[{"delta":{"tool_calls":"${"x".repeat(200)}"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`;
+  const bytes = enc.encode(full);
+  const fakeFetch = async () => {
+    call += 1;
+    if (call > 1) return new Response(sseOk("[rescued-tcstr]"), { status: 200, headers: { "content-type": "text/event-stream" } });
+    let i = 0;
+    const body = new ReadableStream({
+      pull(c) {
+        if (i < bytes.length) { c.enqueue(bytes.slice(i, i + 7)); i += 7; } else c.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: { retries: 1 }, sseGuard: false,
+  });
+  const { stream } = await provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  });
+  const text = await consume(stream);
+  check("tool-calls-str-no-gapA    :", call === 1 && !text.includes("[rescued-tcstr]"));
+}
+
+// tool_calls 非空字符串只置 actionable、绝不置 text：probe 不得因它提前 text_released。
+// 用「上游只发首块且不 close」区分两条路径：若误置 text，doStream 会在上游关闭前提前 resolve；
+// 正确实现则继续等待后续块，直到手动推入终局帧并 close 才 resolve（期间也不触发救援重试）。
+{
+  const enc = new TextEncoder();
+  let ctrl = null;
+  let call = 0;
+  const fakeFetch = async () => {
+    call += 1;
+    if (call > 1) return new Response(sseOk("[rescued]"), { status: 200, headers: { "content-type": "text/event-stream" } });
+    const body = new ReadableStream({ start(c) { ctrl = c; } });
+    queueMicrotask(() => {
+      ctrl.enqueue(enc.encode(`data: {"choices":[{"delta":{"tool_calls":"abc"}}]}\n\n`));
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: { retries: 1, holdMs: 60000, toolHoldMs: 60000 }, sseGuard: false,
+  });
+  const dsPromise = provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  }).then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+  const early = await Promise.race([
+    dsPromise.then(() => true),
+    new Promise((r) => setTimeout(() => r(false), 150)),
+  ]);
+  ctrl.enqueue(enc.encode(`data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n`));
+  ctrl.close();
+  const settled = await dsPromise;
+  let drained = false;
+  if (settled.ok) {
+    try { for await (const _ of settled.v.stream) { void _; } } catch { /* 字符串 tool_calls 预期触发 schema error part/异常 */ }
+    drained = true;
+  }
+  check("tool-calls-str-not-text   :", early === false && settled.ok && call === 1 && drained);
+}
+
+// 重叠锚点负例回归：共享开引号形态 `"tool_calls":"content":"<长值>"`——
+// HEAD GATE_TEXT 从重叠的第二个 " 起匹配 "content":"…" 为真（text=true），
+// 若锚点枚举用 exec 默认 lastIndex（跳到 match 尾）会漏掉重叠锚点 → text=false → 不提前放行。
+// 此处同样不 close 上游，doStream 须在 1s 内自行 text_released resolve。
+{
+  const enc = new TextEncoder();
+  let ctrl = null;
+  let call = 0;
+  const fakeFetch = async () => {
+    call += 1;
+    const body = new ReadableStream({ start(c) { ctrl = c; } });
+    queueMicrotask(() => {
+      ctrl.enqueue(enc.encode(`data: {"tool_calls":"content":"` + "z".repeat(150) + `"}\n\n`));
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch,
+    failover: { chain: { models: [] } }, reasoningGate: { retries: 1, holdMs: 60000, toolHoldMs: 60000 }, sseGuard: false,
+  });
+  const dsPromise = provider.languageModel("kimi-k2.6").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  }).then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+  const releasedEarly = await Promise.race([
+    dsPromise.then(() => true),
+    new Promise((r) => setTimeout(() => r(false), 1000)),
+  ]);
+  ctrl.close();
+  const settled = await dsPromise;
+  if (settled.ok) {
+    try { for await (const _ of settled.v.stream) { void _; } } catch { /* 非规范 JSON 帧可能产生错误输出，忽略 */ }
+  }
+  check("overlap-str-anchor-text   :", releasedEarly === true && settled.ok && call === 1);
+}
+
 const failed = results.filter(([, ok]) => !ok);
 console.log("");
 console.log(failed.length === 0 ? `ALL ${results.length} PASS` : `${failed.length} FAILED: ${failed.map(([n]) => n).join(", ")}`);

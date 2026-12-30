@@ -407,6 +407,23 @@ async function makeStream(fetchFn, extra = {}) {
   check("eof-limit-exact-trailing-cr-ok :", noFailClosed);
 }
 
+// ── 13q. 空 piece（UTF-8 多字节首字节流式解码为空）零扰动挂起 CR（终审必修 C 回归锁）──
+// "好"(0xE5 0xA5 0xBD) 首字节单独成片 → decode({stream:true}) 得空 piece：守卫必须原样
+// 保持 hasTailCR，随后 \n 仍与挂起 \r 配成单次 CRLF 断行——错把空片当「非 \n 前件」会把
+// \r\n 拆成 CR+LF 两次断行。残字节 EOF flush 为 U+FFFD 残行（unknown 行，派发无扰）。
+{
+  const hao = Buffer.from("好", "utf8");
+  const parts = [
+    contentFrame("前帧"),
+    "data: " + JSON.stringify({ choices: [{ delta: { content: "尾帧" } }] }) + "\r",
+    new Uint8Array([hao[0]]), // 空 piece：hasTailCR 必须保持，不得按孤立 CR 提前断行
+    "\n\n" + finishFrame + doneFrame, // \n 与挂起 \r 配 CRLF：帧闭合 + 空行事件边界
+  ];
+  const stream = await makeStream(async () => sseResponse(streamOf(parts)));
+  const text = await consume(stream).catch(() => null);
+  check("empty-piece-keeps-pending-cr :", text !== null && text.includes("前帧") && text.includes("尾帧"));
+}
+
 // ── 13d. 中途 cancel 不崩溃、不误报（cancel 竞态回归）────────────────────
 {
   await new Promise((r) => setTimeout(r, 200)); // 等此前用例的事件写队列落盘
@@ -427,6 +444,34 @@ async function makeStream(fetchFn, extra = {}) {
   await new Promise((r) => setTimeout(r, 150));
   const after = await eventCount();
   check("cancel-midstream-safe    :", after === before);
+}
+
+// ── 14. 增量守卫解析器回归：event 大小写/空白、多行 data 拼接、60 万字节长行细切 ──
+{
+  const evUpper = "event:   ErRoR  \r\ndata: {\"code\":429}\r\n\r\n";
+  const stream = await makeStream(async () => sseResponse(evUpper));
+  const { ok, err } = await consumeExpectError(stream);
+  check("event-name-case-space   :", !ok && retryable(err));
+}
+{
+  // SSE 规范多行 data 以 \n 拼接后为合法 JSON {"error":\n{"code":429}} → 必须命中守卫而非漏检
+  const multi = 'data: {"error":\ndata: {"code":429}}\n\ndata: [DONE]\n\n';
+  const halves = [multi.slice(0, 9), multi.slice(9, 27), multi.slice(27)];
+  const stream = await makeStream(async () => sseResponse(streamOf(halves)));
+  const { ok, err } = await consumeExpectError(stream);
+  check("multiline-data-error    :", !ok && retryable(err));
+}
+{
+  // 590KB 单行按 50B 切片（跨 \r\n 边界）：旧逐片 join 正则呈 O(n²)（~3.6s），增量行缓冲应线性完成
+  const bigText = "a".repeat(590000);
+  const raw = new TextEncoder().encode(contentFrame(bigText) + finishFrame + doneFrame);
+  const slices = [];
+  for (let i = 0; i < raw.length; i += 50) slices.push(raw.subarray(i, Math.min(raw.length, i + 50)));
+  const t0 = Date.now();
+  const stream = await makeStream(async () => sseResponse(streamOf(slices)));
+  const text = await consume(stream);
+  const dt = Date.now() - t0;
+  check("long-line-50b-slices    :", text === bigText && dt < 2500);
 }
 
 // ── 汇总 ────────────────────────────────────────────────────────────────

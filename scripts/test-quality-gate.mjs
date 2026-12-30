@@ -4550,8 +4550,9 @@ t("vE2 契约：_export 含手动预算终态判定 reviewBudgetActive",
 // 口径：按 "\n" 切分后的长度（CRLF 的 \r 随上一行保留、末行换行符额外产生末尾空段，规则固定即可复现）；
 // 基线为落地当日实测行数，硬顶 = 基线 +15% 取整。超限处理流程：优先抽出独立模块/拆测试文件，
 // 确属必要增长时在人工确认后上调 CEILING 常量并在本注释记录理由。禁止运行时动态改基线（基线漂移失效）。
+// 2026-12-30 人工确认上调 quality-gate.ts max 4939→5000（base 不变）：O(n) pipefail/echo 状态预计算净增 ~25 行核心逻辑。
 const LINE_CEILINGS = [
-  { file: path.join(ROOT, "plugin", "quality-gate.ts"), base: 4294, max: 4939 },
+  { file: path.join(ROOT, "plugin", "quality-gate.ts"), base: 4294, max: 5000 },
   { file: path.join(ROOT, "scripts", "test-quality-gate.mjs"), base: 3996, max: 4596 },
 ];
 for (const { file, base, max } of LINE_CEILINGS) {

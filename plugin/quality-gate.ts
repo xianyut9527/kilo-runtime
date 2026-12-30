@@ -523,24 +523,21 @@ function lastCommandSegment(c) {
 // 显式 pipefail 启用判定：只认命令位 `set` 的 -o pipefail（含 `set -euo pipefail`
 // 合并旗标形态）与 `-o pipefail` 链式写法；`set +o pipefail`（关闭）与引号内文本不算，
 // 多个 set 按出现顺序求最终状态。
+function pipefailFoldArgs(args, enabled) {
+  let lastOpt = "";
+  for (const w of args.trim().split(/\s+/).filter(Boolean)) {
+    if (w === "-o" || w === "+o") { lastOpt = w; continue; }
+    const dm = /^([+-])([A-Za-z]+)$/.exec(w);
+    if (dm) { if (dm[2].includes("o")) lastOpt = `${dm[1]}o`; continue; }
+    if (w === "pipefail" && (lastOpt === "-o" || lastOpt === "+o")) enabled = lastOpt === "-o";
+    lastOpt = "";
+  }
+  return enabled;
+}
 function pipefailEnabled(prefix) {
   let enabled = false;
   const cmdRe = /(?:^|[;|&()\r\n])\s*set(?![\w-])\s+([^;|&\r\n]*)/gi;
-  let m;
-  while ((m = cmdRe.exec(String(prefix ?? ""))) !== null) {
-    let lastOpt = "";
-    for (const w of m[1].trim().split(/\s+/).filter(Boolean)) {
-      if (w === "-o" || w === "+o") { lastOpt = w; continue; }
-      const dm = /^([+-])([A-Za-z]+)$/.exec(w);
-      if (dm) {
-        if (dm[2].includes("o")) lastOpt = `${dm[1]}o`;
-        continue;
-      }
-      if (lastOpt === "-o" && w === "pipefail") enabled = true;
-      else if (lastOpt === "+o" && w === "pipefail") enabled = false;
-      lastOpt = "";
-    }
-  }
+  for (let m; (m = cmdRe.exec(String(prefix ?? ""))) !== null;) enabled = pipefailFoldArgs(m[1], enabled);
   return enabled;
 }
 function exitMasked(cmd) {
@@ -566,7 +563,8 @@ function exitMaskedWith(cmd, verifyFn) {
   if (/\btry\s*\{[\s\S]*?\}\s*catch\b/i.test(c)) return true;
   // 分号/换行链最终退出码由最后一个逻辑命令决定：该段以成功命令开头，且所有 && 接续段
   // 都是成功命令（true && echo ok 整链退出码 0 吞掉前段失败）——遮蔽。
-  const tail = lastCommandSegment(c);
+  const allSegs = commandSegments(c);
+  const tail = allSegs.length ? allSegs[allSegs.length - 1] : "";
   const segs = tail.split(/&&/i);
   if (SUCCESS_TAIL.test(tail) && segs.every((seg) => SUCCESS_TAIL.test(seg.trim()))) return true;
   // 显式保码尾段：exit $LASTEXITCODE / PowerShell `if ($LASTEXITCODE -ne 0) { exit N }`。
@@ -604,7 +602,6 @@ function exitMaskedWith(cmd, verifyFn) {
   // 多条逻辑命令（; 或换行）串联：前一条验证失败会被后一条的退出码覆盖。
   // 仅当尾段本身是验证命令且之前没有验证命令（如 `cd pkg; npm test`）时不遮蔽；
   // 其他任何尾段（git status / npm run lint / cd .. / Write-Host / 变量语句…）默认遮蔽。
-  const allSegs = commandSegments(c);
   if (allSegs.length > 1) {
     const verifyFlags = allSegs.map((seg) => verifyFn(seg));
     if (verifyFlags.some(Boolean)) {
@@ -617,9 +614,14 @@ function exitMaskedWith(cmd, verifyFn) {
   // 前段成功，不再按意图豁免。逐条单 | 分别求该管道建立时刻的 pipefail 状态——
   // 只看首个管道会漏判 `set -o pipefail; ...; set +o pipefail; cmd | tee` 的后续管道。
   const pipeRe = /(?<!\|)\|(?!\|)/g;
-  let pm;
-  while ((pm = pipeRe.exec(c)) !== null) {
-    if (!pipefailEnabled(c.slice(0, pm.index))) return true;
+  // 单遍游标维护各管道建立时刻的 pipefail 状态，替代逐管道 slice(0, pm.index) 全前缀重扫（O(P·n)）。
+  // 等价依据：m[1] 不含 |，起点 < pm.index 的 set 匹配必完整结束于 <= pm.index，且在 [0, pm.index) 内左起匹配一致；
+  // 以当前 | 为前导分隔符的后续 set（m.index === pm.index）不在 slice(0, pm.index) 内，不提前生效。
+  const setRe = /(?:^|[;|&()\r\n])\s*set(?![\w-])\s+([^;|&\r\n]*)/gi;
+  let setM = setRe.exec(c), pipefailOn = false;
+  for (let pm; (pm = pipeRe.exec(c)) !== null;) {
+    while (setM !== null && setM.index + setM[0].length <= pm.index) { pipefailOn = pipefailFoldArgs(setM[1], pipefailOn); setM = setRe.exec(c); }
+    if (!pipefailOn) return true;
   }
   return false;
 }
@@ -942,16 +944,59 @@ const ECHO_CMD_AT_RE = /(?:^|[;(\r\n]|(?<!\|)\|(?!\|)|(?<![&<>])&(?![&>]))\s*ech
 function maskShellText(raw, keepQuotes) { // 长度保持掩码：注释词首扩展至 shell 元字符（# 换 ";" 作段边界）；keepQuotes 保留引号内容仅掩注释
   return String(raw ?? "").replace(/"(?:\\.|`.|[^"\\])*"|'(?:''|[^'])*'|(^|[\s;|&()<>])(#[^\r\n]*)/g, (m, pre) => pre !== undefined ? pre + (keepQuotes ? " " : ";") + " ".repeat(m.length - pre.length - 1) : (keepQuotes ? m : " ".repeat(m.length)));
 }
+const BRACE_OPEN_PREV_RE = /[\s;|&(\r\n]/;
+// rememberCommand 用两个 payloadRe 连调 echoMarkerHit，单条缓存复用掩码与括号状态表（<=256KB 防驻留巨串）。
+// stateAt[k]=(depth<<1)|bt：原 stk.pop 空栈不动 ⟺ depth>0 才减；stateAt[m.index]===0 ⟺ 原 bt===false && stk.length===0。
+const ECHO_PREP_CACHE_MAX = 262144;
+let echoPrepKey = "", echoPrepVal = null;
+function echoPrepOf(rawKey) {
+  if (echoPrepVal !== null && rawKey.length <= ECHO_PREP_CACHE_MAX && rawKey === echoPrepKey) return echoPrepVal;
+  const rawSrc = stripHeredocs(rawKey).replace(/\\[ \t]*(?:\r?\n)+[ \t]*/g, " ").replace(/(\|\||&&|\|)[ \t]*(?:\r?\n)+[ \t]*/g, "$1 ");
+  if (/\\'/.test(rawSrc)) return null; // 与 HEAD 同对象同顺序：剥离 heredoc+折叠续行后的 rawSrc（体内 \' 不误拒）
+  const src = maskShellText(rawSrc, true), masked = maskShellText(rawSrc), n = masked.length;
+  const stateAt = new Int32Array(n + 1), nextDelim = new Int32Array(n + 1).fill(n);
+  let depth = 0, bt = 0;
+  for (let k = 0; k < n; k++) {
+    stateAt[k] = (depth << 1) | bt;
+    const ch = masked[k], prev = masked[k - 1];
+    if (ch === "`") bt ^= 1; else if (ch === "(" && prev !== "\\") depth += 1; else if (ch === "{" && (k === 0 || BRACE_OPEN_PREV_RE.test(prev))) depth += 1;
+    else if ((ch === ")" || ch === "}") && prev !== "\\" && prev !== "`" && depth > 0) depth -= 1;
+  }
+  for (let k = n - 1; k >= 0; k--) { const c = masked[k]; if (c === ";" || c === "\r" || c === "\n" || c === "|" || c === "&" || c === "<" || c === ">") nextDelim[k] = k; else nextDelim[k] = nextDelim[k + 1]; }
+  const prep = { src, masked, stateAt, nextDelim };
+  if (rawKey.length <= ECHO_PREP_CACHE_MAX) { echoPrepKey = rawKey; echoPrepVal = prep; }
+  return prep;
+}
+// `(echo` 左界判定（等价 /^\s*$|[\r\n]$|(?<=[^\s\\;]);$/.test(masked.slice(0,k).replace(/[ \t]+$/,""))）：
+// 去空白后末位为换行 / 非 `\`/`;`/空白字符后的 `;` / 全空白前缀即真命令位；零 slice 常数级查位，消除多 `(echo` 候选的 O(n²) 切串。
+const ECHO_LEFT_WS_RE = /\s/;
+function echoParenLeftOk(masked, k) {
+  let j = k - 1;
+  while (j >= 0 && (masked.charCodeAt(j) === 32 || masked.charCodeAt(j) === 9)) j -= 1;
+  if (j < 0) return true;
+  const c = masked[j];
+  if (c === "\r" || c === "\n") return true;
+  if (c === ";") {
+    if (j === 0) return false;
+    const p = masked[j - 1];
+    return p !== "\\" && p !== ";" && !ECHO_LEFT_WS_RE.test(p);
+  }
+  if (ECHO_LEFT_WS_RE.test(c)) {
+    for (let i = 0; i <= j; i += 1) if (!ECHO_LEFT_WS_RE.test(masked[i])) return false;
+    return true;
+  }
+  return false;
+}
 function echoMarkerHit(raw, payloadRe) {
   // 第5/7/8轮加固：悬挂续行拼回同一逻辑行；控制流关键字/函数定义体一律拒；转义括号不弹栈；`(` 仅真命令位视为独立子壳；`'\''`/ANSI-C `\'` 掩码错位整拒；子壳/分组体内 echo 一律拒；`\;`/`;;`/行首裸 `;` 伪命令位拒。
-  const rawSrc = stripHeredocs(String(raw ?? "")).replace(/\\[ \t]*(?:\r?\n)+[ \t]*/g, " ").replace(/(\|\||&&|\|)[ \t]*(?:\r?\n)+[ \t]*/g, "$1 "), src = maskShellText(rawSrc, true), masked = maskShellText(rawSrc), re = new RegExp(ECHO_CMD_AT_RE.source, "gi");
-  if (/\\'/.test(rawSrc)) return false;
+  const prep = echoPrepOf(String(raw ?? ""));
+  if (prep === null) return false;
+  const { src, masked, stateAt, nextDelim } = prep, re = new RegExp(ECHO_CMD_AT_RE.source, "gi");
   if (/(?:^|[;&|(\r\n])\s*(?:if|then|elif|else|fi|while|until|for|do|done|foreach|case|esac|switch|try|catch|function|filter)\b(?![\w-])|(?:^|[;&|(\r\n])\s*[A-Za-z_][\w.-]*\s*\(\s*\)\s*[\{(]/i.test(masked)) return false;
   for (let m; (m = re.exec(masked)) !== null;) {
-    if (masked[m.index] === "(" && !/^\s*$|[\r\n]$|(?<=[^\s\\;]);$/.test(masked.slice(0, m.index).replace(/[ \t]+$/, ""))) continue; // 拒 `&& (`/`|| (`/参数位后的 `(echo` 与 `\;`/`;;`/行首裸 `;` 伪命令位（echo 实际未执行/语法错误）
-    const stk = []; let bt = false; for (let k = 0; k < m.index; k++) { const ch = masked[k]; if (ch === "`") bt = !bt; else if (ch === "(" && masked[k - 1] !== "\\") stk.push(true); else if (ch === "{" && /[\s;|&(\r\n]/.test(masked[k - 1] ?? "\n")) stk.push(true); else if ((ch === ")" || ch === "}") && masked[k - 1] !== "\\" && masked[k - 1] !== "`") stk.pop(); }
-    if (bt || stk.length > 0) continue;
-    let end = m.index + m[0].length; while (end < masked.length && !/[;\r\n|&<>]/.test(masked[end])) end++; const tail = masked.slice(end).trim();
+    if (masked[m.index] === "(" && !echoParenLeftOk(masked, m.index)) continue; // 拒 `&& (`/`|| (`/参数位后的 `(echo` 与 `\;`/`;;`/行首裸 `;` 伪命令位（echo 实际未执行/语法错误）
+    if (stateAt[m.index] !== 0) continue;
+    const end = nextDelim[m.index + m[0].length], tail = masked.slice(end).trim();
     if (payloadRe.test(src.slice(m.index + m[0].length, end)) && (!tail || /^(?:[;\r\n]|&&)/.test(tail))) return true;
   }
   return false;
@@ -3632,7 +3677,8 @@ function extractUserAsks(list) {
     // 去重必须基于完整归一化原话；先展示截断再去重会把仅尾部不同的修订请求合并。
     if (seen.has(t)) continue;
     seen.add(t);
-    const cp = Array.from(t);
+    // 只需判 >240 码点并取前 240 码点：前 240 码点最多占 480 个 UTF-16 码元，切 481 码元即可覆盖第 241 码点首码元，免全文 Array.from。
+    const cp = Array.from(t.slice(0, 240 * 2 + 1));
     asks.push(cp.length > 240 ? cp.slice(0, 240).join("") + "…" : t);
   }
   // 封顶窗口（层0 查漏补缺 2026-10-13）：超 12 条时保 首 4（任务起源簇）+ 尾 8（新近追加簇）。

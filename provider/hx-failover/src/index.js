@@ -146,9 +146,31 @@ function looksLikeQueuedAck(response) {
   if (!response || response.status !== 200) return false;
   const ct = String(response.headers?.get?.("content-type") ?? "");
   if (!/json/i.test(ct)) return false;
-  return response
-    .clone()
-    .text()
+  // 只读前 4097 码元判定：排队回执本身 <=4096，大 JSON（如非流式长补全）一旦超 4096 即可排除，
+  // 之后停止累计（内存峰值 O(1)，clone().text() 为全文字符串）但继续 drain 到流自然终结：
+  // 中途流错误照常 reject（由下方 .catch(() => null) 收口）——settle 路径与 HEAD clone().text()
+  // 完全同构（HEAD 全读遇错同样 reject→null），错误传播绝无吞改。tee 分支不 cancel，原 body 不受影响。
+  const readHeadText = async () => {
+    const cloned = response.clone();
+    const reader = cloned?.body?.getReader?.();
+    if (!reader) return cloned.text();
+    const dec = new TextDecoder();
+    let text = "";
+    let over = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) { if (!over) text += dec.decode(); break; }
+        if (over) continue; // 已排除 queued ack：仅保持消费与错误传播，不再累计
+        text += dec.decode(value, { stream: true });
+        if (text.length > 4096) over = true; // UTF-16 码元口径（与 HEAD text().length 一致）
+      }
+    } finally {
+      // 无需 cancel：drain 到 done 自然释放；错误路径 reader 已 errored，cancel 幂等冗余
+    }
+    return text;
+  };
+  return readHeadText()
     .then((text) => {
       if (text.length > 4096) return null;
       const trimmed = text.trim();
@@ -230,9 +252,7 @@ const GUARD_LINE_LIMIT = 1 << 20; // 单行/事件块聚合封顶（JS 字符串
 const GUARD_DATA_LINES_MAX = 10000; // 单事件块 data 行数封顶（防御空 data 行洪泛）
 const LINE_BREAK = /\r\n|\r|\n/g; // SSE 规范三种行终止（CR-only 流不得退化为 EOF 兜底；同步循环内独占，无重入）
 
-function guardErrorOf(payload) {
-  let json;
-  try { json = JSON.parse(payload); } catch { return null; } // 非法/非 JSON 载荷忽略（对齐 hx-client:781；[DONE] 等天然跳过）
+function guardErrorHitOfJson(json) {
   const err = json?.error;
   if (!err) return null; // 顶层 error 真值判定（对齐 hx-client:784）；null/false/缺省不命中
   const of = typeof err === "object" && err !== null ? err : {};
@@ -240,6 +260,23 @@ function guardErrorOf(payload) {
     code: typeof of.code === "string" || typeof of.code === "number" ? String(of.code) : undefined,
     type: typeof of.type === "string" ? of.type : undefined,
   };
+}
+function guardErrorOf(payload) {
+  let json;
+  try { json = JSON.parse(payload); } catch {
+    // 拼接后不是单个 JSON（同一事件块多行 data，如 error JSON + [DONE] 混块）：逐行兜底检 error，
+    // 与 lib/hx-client.ts createSseParser dispatch 的逐行兜底同规则；非多行或各行均非 error JSON 返回 null。
+    if (typeof payload === "string" && payload.includes("\n")) {
+      for (const line of payload.split("\n")) {
+        try {
+          const hit = guardErrorHitOfJson(JSON.parse(line));
+          if (hit) return hit;
+        } catch { /* 单行非合法 JSON（如 [DONE]）跳过 */ }
+      }
+    }
+    return null;
+  }
+  return guardErrorHitOfJson(json);
 }
 
 // 守卫流：pull 模式持有上游 reader。先检后转（裁决必修项：同 chunk 内
@@ -251,7 +288,11 @@ function guardErrorOf(payload) {
 function sseGuardStream(body, meta) {
   const reader = body.getReader();
   const dec = new TextDecoder();
-  let lineBuf = "";
+  // 当前未完成行按片段收集：正则只在当次解码片段 piece 上跑，绝不对累积行串反复 exec/拼接
+  // （避免 V8 cons-string 每 chunk 被 RegExp.exec 整体扁平化造成 O(行长) 拷贝 × N chunk 的隐性 O(n²)）。
+  let lineParts = [];
+  let lineChars = 0;  // 当前未完成行字符数（UTF-16 码元口径，与原 lineBuf.length 一致；不含挂起的尾 \r）
+  let hasTailCR = false; // 上一片段末尾有未消费的孤立 \r：概念行串恒为 lineParts.join("") + (hasTailCR ? "\r" : "")
   let finished = false;
   let dataLines = [];
   let aggLen = 0;
@@ -282,7 +323,7 @@ function sseGuardStream(body, meta) {
   // 派发事件块：多行 data 以 \n 拼接后 parse（多行 error JSON 不漏检）；
   // event:error 事件名即失败；event 重复后值覆盖（SSE last-wins）。
   const dispatch = () => {
-    const isErrEvent = eventName === "error";
+    const isErrEvent = String(eventName ?? "").trim().toLowerCase() === "error"; // 事件名归一 trim+小写（对齐 hx-client）
     const hit = isErrEvent
       ? { code: undefined, type: "event:error" }
       : (dataLines.length ? guardErrorOf(dataLines.join("\n")) : null);
@@ -315,6 +356,14 @@ function sseGuardStream(body, meta) {
     if (field === "event") { eventName = value; return false; }
     return false; // id/retry/未知字段不参与判定
   };
+  // 派发当前已完成行（lineParts/lineChars 恰为不含行终止符的正文）：每行最多 join 一次
+  const emitBufferedLine = (controller) => {
+    const len = lineChars;
+    const raw = lineParts.length === 1 ? lineParts[0] : lineParts.join("");
+    lineParts = []; lineChars = 0;
+    if (len > GUARD_LINE_LIMIT) { failClosedLimit(controller); return true; }
+    return processLine(controller, raw);
+  };
   return new ReadableStream({
     async pull(controller) {
       if (finished) return;
@@ -323,13 +372,13 @@ function sseGuardStream(body, meta) {
       catch (err) { if (finished) return; finished = true; try { controller.error(err); } catch { /* 已终态 */ } return; }
       if (finished) return; // cancel 竞态：await 期间下游取消，丢弃本 chunk 不再判定/转发
       if (r.done) {
-        // EOF 冲刷：先冲刷解码器残留（截断的多字节序列）；残行按末行消费；EOF 视为隐式事件边界
-        lineBuf += dec.decode();
-        if (lineBuf.endsWith("\r")) lineBuf = lineBuf.slice(0, -1); // 尾 \r 无后继可配成 \r\n，按行终止处理
-        if (lineBuf.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; }
-        if (lineBuf.length) {
-          if (processLine(controller, lineBuf)) return; // 已终止/超限（finished 已由 release 置位）
-          lineBuf = "";
+        // EOF 冲刷：先冲刷解码器残留（截断的多字节序列）；尾 \r 未入 lineParts 天然剥离；EOF 视为隐式事件边界
+        const tail = dec.decode();
+        if (tail) { lineParts.push(tail); lineChars += tail.length; }
+        hasTailCR = false;
+        if (lineChars > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; }
+        if (lineChars > 0) {
+          if (emitBufferedLine(controller)) return; // 已终止/超限（finished 已由 release 置位）
         }
         const d = dispatch();
         finished = true;
@@ -338,22 +387,47 @@ function sseGuardStream(body, meta) {
         return;
       }
       // 先检后转：旁路逐行解析，命中即终止本跳（含其后字节），不得先透传
-      lineBuf += dec.decode(r.value, { stream: true });
+      const piece = dec.decode(r.value, { stream: true });
       LINE_BREAK.lastIndex = 0;
-      let start = 0, m;
-      while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
-        // 四审必修：chunk 尾孤立 \r 可能是跨 chunk 的 \r\n 前件——留缓冲待下 chunk 判定，不得提前当行终止
-        if (m[0] === "\r" && m.index + 1 === lineBuf.length) break;
-        const raw = lineBuf.substring(start, m.index);
-        start = m.index + m[0].length;
-        if (raw.length > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 完整行超限断流（畸形流）
-        if (processLine(controller, raw)) return; // 已终止/超限
+      let segStart = 0;
+      if (piece.length > 0 && hasTailCR) {
+        // 把上一片段遗留的尾 \r 与 piece 首字符配对判定：
+        // - 首字符是 \n：配成 \r\n（占虚拟 1 字符 + piece[0]），本行正文为 lineParts，下段从 piece[1] 起
+        // - 首字符非 \n：孤立 \r 独立成行终止，下段从 piece[0] 起（piece[0] 本身仍需参与后续匹配）
+        hasTailCR = false;
+        if (piece[0] === "\n") {
+          if (emitBufferedLine(controller)) return;
+          LINE_BREAK.lastIndex = 1;
+          segStart = 1;
+        } else {
+          if (emitBufferedLine(controller)) return;
+        }
       }
-      if (start > 0) lineBuf = lineBuf.substring(start);
-      LINE_BREAK.lastIndex = 0; // 循环因尾 \r 延迟 break 时归零，防残留指针影响后续复用
-      // 残段限长：尾 \r 属待定行终止，不计入行长（合法 LIMIT 行 + 尾 \r 不得误判超限）
-      const residualLen = lineBuf.endsWith("\r") ? lineBuf.length - 1 : lineBuf.length;
-      if (residualLen > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; } // 无换行残段超限（畸形流）
+      let m;
+      while ((m = LINE_BREAK.exec(piece)) !== null) {
+        // 四审必修：chunk 尾孤立 \r 可能是跨 chunk 的 \r\n 前件——留待下 chunk 判定，不得提前当行终止
+        if (m[0] === "\r" && m.index + 1 === piece.length) {
+          if (m.index > segStart) {
+            lineParts.push(piece.slice(segStart, m.index));
+            lineChars += m.index - segStart;
+          }
+          hasTailCR = true;
+          segStart = piece.length;
+          break;
+        }
+        if (m.index > segStart) {
+          lineParts.push(piece.slice(segStart, m.index));
+          lineChars += m.index - segStart;
+        }
+        segStart = m.index + m[0].length;
+        if (emitBufferedLine(controller)) return; // 完整行超限或已终止
+      }
+      if (segStart < piece.length) {
+        lineParts.push(piece.slice(segStart));
+        lineChars += piece.length - segStart;
+      }
+      // 残段限长：尾 \r 由 hasTailCR 承载未计入 lineChars，合法 LIMIT 行 + 尾 \r 不误判超限
+      if (lineChars > GUARD_LINE_LIMIT) { failClosedLimit(controller); return; }
       try { controller.enqueue(r.value); }
       catch { release(); } // 下游已 cancel：归还上游连接
     },
@@ -685,15 +759,14 @@ function withCompactionEffort(baseFetch, effort) {
 //   - 已透传态唯一语义损失：toolHold 期错误从「fetch 层 reject（withFailover 同 hop
 //     静默重试）」降为「流内续试 1 次 + Kilo 会话级重试兜底」——reasoning 已透传无法
 //     整体重放，这是透传 UX 的固有代价（toolhold_reject 48h 实测 ~0 条，可接受）。
-const GATE_ACTIONABLE = /"(?:content|tool_calls)"\s*:\s*(?:"[^"]+"|\[)/;
-// v2 拆分判定（死亡判定仍用上面的组合式 GATE_ACTIONABLE，语义原样保留）：
+// v2 拆分判定（content / tool_calls 两分支的语义原样保留；扫描器内的增量等价实现）：
 //   - 前导引号防误命中：锚点是带引号的键名 "content"/"tool_calls"——
-//     reasoning_content 的 content 前是 '_' 不是 '"'，不命中（同上口径）；
-//   - GATE_TEXT：非空 content（"" 不算），语义与组合式 content 分支一致——
-//     文本优先放行，保持流式 UX；
+//     reasoning_content 的 content 前是 '_' 不是 '"'，不命中（同口径）；
+//   - 非空 content（"" 不算，text 探针）与 "content":…:[ 前导（actionable 的 content 分支）：
+//     因 [^"]+ 值长无界不再对 carry 窗口直接跑正则，由 createGateScanner 的 O(1) 值区 DFA
+//     跨轮等价承接（见文件头部注释第 3 点的漏报反例与状态转移）；
 //   - GATE_TOOL：tool_calls 数组且 [ 后跟 {（审查必修项③：`"tool_calls": []`
 //     空数组没有可截断的工具参数，误入 toolHold 只会白白扣留整条流到超时/流尾）。
-const GATE_TEXT = /"content"\s*:\s*"[^"]+"/;
 const GATE_TOOL = /"tool_calls"\s*:\s*\[\s*\{/;
 // v3 reasoning 探针（锚点口径与 GATE_TEXT 同构：前导引号防转义命中，只认 reasoning_content
 // 一种键名——链上 glm/deepseek/kimi 全用该键；delta.reasoning 变体不入探针，宁漏不误）。
@@ -709,7 +782,135 @@ const GATE_STREAM_TAIL = /"finish_reason"\s*:\s*"|data:\s*\[DONE\]/;
 // 提前放行，流尾仍无正文的 stop 才是死亡；不匹配 finish（缺字段/其他值）不重试，
 // 原样回放——宁可不救也不误伤合法流。
 const GATE_LENGTH_FINISH = /"finish_reason"\s*:\s*"(?:length|stop)"/;
+const GATE_LENGTH_REASON = /"finish_reason"\s*:\s*"length"/;
+const GATE_FINISH_REASON_RE = /"finish_reason"\s*:\s*"(\w+)"/;
+const GATE_WS_COLLAPSE_RE = /\s+/g;
+// 非空字符串值区 DFA 锚点/分支（GATE_TEXT 的 content 分支与 GATE_ACTIONABLE 的字符串分支等价增量实现，
+// 二者不再对折叠窗口直接 .test——见 createGateScanner 注释的漏报反例）：
+const GATE_STR_OPEN_RE = /"(content|tool_calls)"\s*:\s*"/g;
+// actionable 的「数组开」分支：content 与 tool_calls 两键同权（原组合式 GATE_ACTIONABLE 的
+// (?:content|tool_calls)×\[ 口径原样保留），全字面量 14 非空白，窗口正则安全。
+const GATE_ACTIONABLE_OPEN_RE = /"(?:content|tool_calls)"\s*:\s*\[/;
 const GATE_EFFORT_DOWN = { max: "high", high: "medium", medium: "low", low: "low" };
+
+// 增量门控特征扫描器（O(1) 内存、O(n) 总扫描，替代每 chunk 对累积全文跑正则的 O(n²) 重扫）：
+// 1) 先做 C(T) 空白折叠（每个 \s+ 游程归一为单个 ASCII 空格）再匹配（折叠按增量构造——carry 为
+//    上轮折叠产物，每轮仅折叠 delta 并去重跨界双空格，与一次性折叠全文逐字符等价）。本组正则只由
+//    「非空白字面量 + \s*（无 \s+）+ (\w+)」组成：折叠不改变非空白字符的序列与相邻性，\s* 只区分
+//    (\w+) 捕获（词内无空白）也不受空白游程长度影响 → 折叠前后 .test 布尔及首个 (\w+) 捕获严格等价。
+//    例外是 GATE_TEXT/GATE_ACTIONABLE 的 [^"]+ 值——值长无界：
+//    反例（第二轮终审必修 A）：chunk1=`"content":"`+129a、chunk2=`"`。首片后 carry 只剩 128a（锚点被
+//    淘汰），次片窗口内无锚点 → 漏报 text/actionable，长正文流被误判死亡流触发无谓救援重试。
+// 2) 上界论证（对窗口正则探针）：折叠后任一最小命中见证的非空白码元数有界（各布尔探针 ≤23 个；
+//    finishReason 的 (\w+) 词长 L 时为 18+L 个）。窗口只保留末尾 GATE_CARRY_NON_WS 个非空白字符
+//    （连同其间的单空格，折叠后总长恒 ≤ 2*N+1 字符）。latch 一旦置位不再重测；未置位时若此前全文
+//    无匹配，新出现的匹配必延伸入本次 delta，其最小见证整体落在当前 carry 内（N=128 覆盖 finish
+//    词长 ≤110 字符，真实 finish 值 ≤14 字符有近 8 倍余量）。first-match 锁存同理。
+// 3) text（content 分支）与 actionable（content/tool_calls 字符串值分支）改由 O(1) 值区 DFA 跨轮承接
+//    （锚点 "content":…:" / "tool_calls":…:" 自身非空白数 ≤19 必完整落入某轮窗口；值非空与闭合引号
+//    由状态机持有，值长无界不再依赖窗口）：
+//      0=空闲；1=已见开引号、值区尚无非引号字符；2=值区已有 ≥1 个 [^"] 字符；qIsContent 记录本轮
+//      值属于 content 还是 tool_calls（前者闭合置 text+actionable，后者仅置 actionable，不误开正文直通）。
+//      遇 "：state2 → actionable latch，且 qIsContent 时 text latch（[^"]+ 非空+闭合引号齐备，与全文
+//            正则命中同构）；state1 → 空值（""）回 0（[^"]+ 为空，正则不命中）；`\"` 转义引号按 [^"]+ 口径
+//            同样停在 "（state1/2 遇引号同判，与原正则一致）。
+//      锚点须保留重叠匹配（exec 默认 lastIndex 跳到 match 尾会漏掉共享开引号形态，如
+//    `"tool_calls":"content":"x"` 的第二个锚点起点恰是前一锚点尾引号 → 每轮命中后 lastIndex 回退到
+//    am.index+1）；DFA 仅取大于当前 p 的最小未消费锚点尾推进（while tailEnds[ti] <= p），不跳扫合法锚点。
+//      每轮只扫 delta 新增区，起点 = carry.length（delta 折叠后拼于 carry 之后，其内容天然始于
+//    carry.length；跨界折叠位归属 carry 尾空白，上轮已扫）。不可用 merged.length - delta.length：
+//    delta 前导长空白折叠后该值会退入 carry 甚至 0——state2 重扫锚点首引号会误 latch（反例：
+//    carry=`"content":"ab`、delta=100 空格+x：起点若为 0 则锚点开引号被当闭合）。state1 跨轮
+//    ⟺ 上轮锚点尾引号（非空白）恰为 carry 尾 → 本轮起点紧随其后扫描值区，无重扫无漏扫；
+//    空白字符按 [^"]+ 口径计为值字符（state1+空白 → state2）。
+//    actionable 的数组开分支（"content"/"tool_calls" 两键同权 ×[，原组合式口径）全字面量有界
+//    （15 非空白），窗口正则安全，照旧。
+const GATE_CARRY_NON_WS = 128;
+function gateCarryOf(collapsed) {
+  let nonWs = 0;
+  for (let i = collapsed.length - 1; i >= 0; i--) {
+    // 折叠后串中的空白字符只有 0x20（ASCII 空格），非 0x20 即非空白码元
+    if (collapsed.charCodeAt(i) !== 32) {
+      nonWs += 1;
+      if (nonWs > GATE_CARRY_NON_WS) return collapsed.slice(i + 1);
+    }
+  }
+  return collapsed;
+}
+function createGateScanner() {
+  let carry = "";
+  // 字符串值区 DFA 状态（见文件头部注释第 3 点）：与 carry 独立、跨轮持久的 O(1) 状态。
+  let contentQ = 0;
+  let qIsContent = true;
+  // st 单对象就地更新：调用方可长期持有 st 引用，reset()（relay 换源重置本跳状态）后引用仍有效。
+  // finishReason 未命中为 null（对应原 exec(text)?.[1] ?? undefined），调用点以 ?? "unknown" 收口。
+  const st = {
+    tool: false, text: false, reasoning: false, tail: false,
+    lengthFinish: false, truncFinish: false, actionable: false, finishReason: null,
+  };
+  const pushStrDfa = (merged, dfaStart) => {
+    if (st.text) return; // text latch 即 content 分支 actionable latch，DFA 使命完成
+    GATE_STR_OPEN_RE.lastIndex = 0;
+    const tailEnds = [];
+    const tailIsContent = [];
+    for (let am; (am = GATE_STR_OPEN_RE.exec(merged)) !== null;) {
+      tailEnds.push(am.index + am[0].length);
+      tailIsContent.push(am[1] === "content");
+      GATE_STR_OPEN_RE.lastIndex = am.index + 1; // 保留重叠锚点（共享开引号），不回退到已消费 tail
+    }
+    let ti = 0;
+    for (let p = dfaStart; p < merged.length;) {
+      if (contentQ === 0) {
+        while (ti < tailEnds.length && tailEnds[ti] <= p) ti += 1; // 已消费或位于游标前的尾不重复
+        if (ti >= tailEnds.length) break; // 空闲态对非锚点字符无操作
+        p = tailEnds[ti]; qIsContent = tailIsContent[ti]; ti += 1; contentQ = 1;
+        continue;
+      }
+      if (merged[p] === '"') {
+        if (contentQ === 2) {
+          st.actionable = true;
+          if (qIsContent) st.text = true;
+        }
+        contentQ = 0;
+      } else if (contentQ === 1) contentQ = 2;
+      p += 1;
+    }
+  };
+  return {
+    st,
+    push(delta) {
+      if (!delta) return; // 空增量（含 UTF-8 跨 chunk 半截多字节解码为空）不改变任何判定，直接跳过
+      // 增量折叠：carry 是上轮折叠产物（内部仅单空格），只需折叠 delta 并按需去重跨界双空格
+      // （carry 尾空白 × delta 头空白）——与 collapse(carry + delta) 逐字符等价，但免重扫 carry。
+      const deltaCollapsed = delta.replace(GATE_WS_COLLAPSE_RE, " ");
+      const merged = (carry.charCodeAt(carry.length - 1) === 32 && deltaCollapsed.charCodeAt(0) === 32)
+        ? carry + deltaCollapsed.slice(1)
+        : carry + deltaCollapsed;
+      const dfaStart = carry.length; // delta 内容在 merged 中的起点（跨界折叠位归 carry 侧，上轮已扫）
+      if (!st.tool) st.tool = GATE_TOOL.test(merged);
+      if (!st.reasoning) st.reasoning = GATE_REASONING.test(merged);
+      if (!st.tail) st.tail = GATE_STREAM_TAIL.test(merged);
+      if (!st.lengthFinish) st.lengthFinish = GATE_LENGTH_FINISH.test(merged);
+      if (!st.truncFinish) st.truncFinish = GATE_LENGTH_REASON.test(merged);
+      // text 与 actionable 的字符串值分支：值区 DFA（[^"]+ 值长无界，carry 窗口必丢锚点，见反例）；
+      // actionable 的数组开分支（content/tool_calls 两键，字面量有界）窗口正则安全。
+      pushStrDfa(merged, dfaStart);
+      if (!st.actionable) st.actionable = GATE_ACTIONABLE_OPEN_RE.test(merged);
+      if (st.finishReason === null) {
+        const m = GATE_FINISH_REASON_RE.exec(merged);
+        if (m) st.finishReason = m[1];
+      }
+      carry = gateCarryOf(merged);
+    },
+    reset() {
+      carry = "";
+      contentQ = 0;
+      qIsContent = true;
+      st.tool = false; st.text = false; st.reasoning = false; st.tail = false;
+      st.lengthFinish = false; st.truncFinish = false; st.actionable = false; st.finishReason = null;
+    },
+  };
+}
 
 // 构造死亡重试 body（基于原请求字符串重新序列化的副本；非聊天体返回 null 不重试）：
 // max_tokens/max_completion_tokens 扩至 clamp(原值×2, minTokens, maxTokens)
@@ -736,10 +937,16 @@ function gatePatchRetryBody(bodyText, minTokens, maxTokens) {
 }
 
 // 用已缓冲 chunk + 仍持有的 reader 构造回放流（release/hold 超时后的直通接管）。
+// pull 内每次最多入队一块（先按游标吐已缓冲 chunks 再读 reader），避免 start 一次性 enqueue 数千块
+// 把下游 ReadableStream 队列撑到 O(N)，触发 Node 内部 dequeueValue(Array.shift) O(N²) 出队退化。
 function gateReplayStream(reader, chunks) {
+  let idx = 0;
   return new ReadableStream({
-    async start(controller) { for (const c of chunks) controller.enqueue(c); },
     async pull(controller) {
+      if (idx < chunks.length) {
+        controller.enqueue(chunks[idx++]);
+        return;
+      }
       try {
         const { done, value } = await reader.read();
         if (done) controller.close();
@@ -751,7 +958,7 @@ function gateReplayStream(reader, chunks) {
 }
 
 // ── v3（2026-10-08「初始化死寂」专项）：reasoning delta 流式透传泵 ────────────
-// Response 立即返回（free-running 泵在后台逐 chunk 分类、即达即转）。
+// Response 立即返回（按需 pull 逐 chunk 分类、即达即转，尊重下游背压、队列深度有界）。
 // 入口约定：gateConsume probe 期命中 GATE_REASONING（首个 reasoning delta）且
 // content-type 为 SSE 时调用本函数；reader 的 seedChunks（probe 缓冲，含首个
 // reasoning 帧的先行字节）由泵先行回放，再接管剩余。
@@ -789,7 +996,8 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
   let upstream = reader;
   let consumerGone = false; // 消费方已 cancel 输出流：stop 泵+级联取消上游
   let dec = new TextDecoder();
-  let text = "";            // 本跳累积判定文本（换源重置，v2 每跳独立判定等价）
+  const gateScan = createGateScanner(); // 本跳增量特征扫描（替代原 text 累积全量重扫；换源重置）
+  const gst = gateScan.st;
   let holdBag = [];         // 扣留帧（tool 半截参数 / 终局帧）
   let holdBytes = 0;
   let holdKind = null;      // null=观察态 | "tool" | "tail"
@@ -802,21 +1010,32 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
   let contentDelivered = false;
   let retryLeft = retryBudget;
 
-  async function pump(controller) {
-    const close = () => { try { controller.close(); } catch { /* 已终态 */ } };
-    const fail = (err) => { try { controller.error(err); } catch { /* 已终态 */ } };
+  // 按需 pull 驱动（替代 start() 自由泵）：WHATWG Streams 保证上一次 pull promise settle 前不会重入 pull。
+  // 每次 pull 最多向 controller.enqueue 一块就返回（观察态直接读一块转一块；扣留袋经 replay 逐块吐出），
+  // 使下游内部队列深度恒 ≤ highWaterMark(1)，彻底消除 Node dequeueValue 对超长数组 Array.shift 的 O(N²) 退化，
+  // 同时让慢消费端背压自然传导回上游 reader（不无限囤块）。分支判定、续试、回放顺序与原自由泵完全一致。
+  let preq = seedChunks.slice();
+  let preqIdx = 0;
+  let replay = [];        // 待按序吐出的扣留帧回放队列（每次 pull 最多出队一块）
+  let replayIdx = 0;
+  let replayClose = false; // 回放队列排空后立即 close（终局/挂尾释放路径）
+  let finished = false;    // close/error/cancel 后幂等，晚到 pull 直接返回
+
+  async function doPull(controller) {
+    const close = () => { finished = true; try { controller.close(); } catch { /* 已终态 */ } };
+    const fail = (err) => { finished = true; try { controller.error(err); } catch { /* 已终态 */ } };
     const emit = (chunk) => {
       if (consumerGone) return false;
       try { controller.enqueue(chunk); return true; } catch { consumerGone = true; return false; }
     };
     const resetStreamState = () => {
-      text = ""; dec = new TextDecoder();
+      gateScan.reset(); dec = new TextDecoder();
       holdBag = []; holdBytes = 0; holdKind = null; holdDeadline = 0;
     };
-    const publishHoldBag = () => {
+    const stashHoldBag = () => {
       const bag = holdBag;
       holdBag = []; holdBytes = 0; holdKind = null;
-      for (const c of bag) if (!emit(c)) return;
+      for (const c of bag) replay.push(c);
     };
     // 就地续试：patched=true → mkRetry（补丁体，缺口 A/B）；false → mkRetryRaw（原体，
     // hold 断流/超时/超限）。与 v2 同源预算 retryLeft 递减，防重试风暴。
@@ -842,20 +1061,32 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
     };
 
     try {
-      const preq = seedChunks.slice();
       for (;;) {
         // 取消护栏（2026-10-08 审计）：cancel() 后 pending read 可能以 done/失败返回，
         // 泵不得继续 splice（会在已取消的流上发起多余上游请求、且换源后新 upstream
         // 无人 cancel 泄漏连接）——所有续试点统一先过此门。
-        if (consumerGone) { cancelCurrent(); return; }
+        if (consumerGone) { finished = true; cancelCurrent(); return; }
+        // ① 优先吐回放队列（每次 pull 最多一块，保序且有背压）
+        if (replayIdx < replay.length) {
+          const c = replay[replayIdx++];
+          const last = replayIdx >= replay.length;
+          if (last) { replay = []; replayIdx = 0; }
+          if (!emit(c)) { finished = true; cancelCurrent(); return; }
+          if (last && replayClose) { replayClose = false; close(); }
+          return;
+        }
+        if (replayClose) { replayClose = false; close(); return; }
+        // ② 取下一块（先回放 probe 缓冲再读上游）
         let chunk;
         let isDone = false;
-        if (preq.length > 0) {
-          chunk = preq.shift(); // 回放 probe 缓冲（含首个 reasoning 帧所在流段）
+        if (preqIdx < preq.length) {
+          chunk = preq[preqIdx++];
+          if (preqIdx >= preq.length) { preq = []; preqIdx = 0; }
         } else {
           let r;
           try { r = await upstream.read(); }
           catch (err) {
+            if (finished || consumerGone) return;
             if (isCancellation(err)) { fail(err); return; } // 取消直通（v1 同不变式）
             // 观察态断流：正文已透传 → 不可整流重放（重试必致正文重复），直接原样上抛；
             // 仅纯 reasoning 已透传（正文未交付）时原体重试
@@ -878,10 +1109,10 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
               const e = new Error(`reasoning-gate relay toolHold 断流且${contentDelivered ? "正文已透传不可整流重试" : "续试失败"}，半截工具参数未透传`);
               e.statusCode = 200; e.gateToolHoldReject = "hold_break";
               fail(e);
-            } else {
-              publishHoldBag(); close();
+              return;
             }
-            return;
+            stashHoldBag(); replayClose = true; // 排空 replay 后 close（loop 顶部处理）
+            continue;
           }
           chunk = r.value;
           isDone = r.done;
@@ -889,12 +1120,12 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
 
         if (isDone) {
           // 取消护栏：cancel() 后 pending read 以 done 返回 → 不再做死亡判定/续试
-          if (consumerGone) { cancelCurrent(); return; }
+          if (consumerGone) { finished = true; cancelCurrent(); return; }
           // ── 流尾：死亡判定 + 终局处置（v2 gateConsume 尾部语义的接续形态）──
-          const finish = /"finish_reason"\s*:\s*"(\w+)"/.exec(text)?.[1] ?? "unknown";
+          const finish = gst.finishReason ?? "unknown";
           const wasHolding = holdKind === "tool" || holdKind === "tail";
           // 缺口 A：推理吃光预算/正文全空（正文已透传时本不可能成立，护栏双保险）
-          if (retryLeft > 0 && !contentDelivered && GATE_LENGTH_FINISH.test(text) && !GATE_ACTIONABLE.test(text)) {
+          if (retryLeft > 0 && !contentDelivered && gst.lengthFinish && !gst.actionable) {
             const out = await splice(undefined, true);
             if (out) {
               cancelCurrent(); resetStreamState();
@@ -905,7 +1136,7 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
           }
           // 缺口 B：tool_calls + finish=length（参数被截断，与缺口 A 互斥）；
           // 正文已透传 → 禁用（重试第二跳 content 会拼接成可见重复），回退原样回放
-          if (retryLeft > 0 && !contentDelivered && GATE_TOOL.test(text) && /"finish_reason"\s*:\s*"length"/.test(text)) {
+          if (retryLeft > 0 && !contentDelivered && gst.tool && gst.truncFinish) {
             const out = await splice("truncated_tool_args", true);
             if (out) {
               cancelCurrent(); resetStreamState();
@@ -915,24 +1146,24 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
             }
           }
           // 终局出口：扣留帧原样回放（死亡流/合法终局的 v2 底线——不劣化）
-          publishHoldBag();
+          stashHoldBag();
+          replayClose = true;
           telemetry("stream_end_release", { finishReason: finish, toolHolding: wasHolding, retryLeft, relayed: delivered }, model);
-          close();
-          return;
+          continue;
         }
 
         // ── 每 chunk 分类（与 v2 probe ①②③④ 一致 + ⑤观察放行）──
-        text += dec.decode(chunk, { stream: true });
+        gateScan.push(dec.decode(chunk, { stream: true }));
         const size = chunk.byteLength ?? chunk.length ?? 0;
         // ② tool_calls 起始：扣留起点（半截参数零透传，原子化核心）
-        if (holdKind === null && GATE_TOOL.test(text)) {
+        if (holdKind === null && gst.tool) {
           holdKind = "tool";
           holdDeadline = Date.now() + toolHoldMs;
           holdBag.push(chunk); holdBytes += size;
           continue;
         }
         // ④ 终局帧 pre-hold：[DONE] 交付即终结 SDK SSE 解析，扣到死亡判定之后
-        if (holdKind === null && GATE_STREAM_TAIL.test(text)) {
+        if (holdKind === null && gst.tail) {
           holdKind = "tail";
           holdDeadline = Date.now() + holdMs;
           holdBag.push(chunk); holdBytes += size;
@@ -961,19 +1192,23 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
           // tail 扣留期超时（极端挂尾）：放行扣留帧转观察，有界劣化不做无限悬置
           if (Date.now() > holdDeadline || holdBytes > bufferLimitBytes) {
             telemetry("stream_tail_timeout_release", { relayed: delivered }, model);
-            publishHoldBag(); // holdKind 归 null，后续帧直接观察放行
+            stashHoldBag(); // holdKind 归 null，回放队列排空后回到观察态逐块放行
             // 扣留帧里若夹带正文（畸形流在终局帧后还有 content），已交付即粘滞
-            if (GATE_TEXT.test(text)) contentDelivered = true;
+            if (gst.text) contentDelivered = true;
             continue;
           }
           continue;
         }
-        // ⑤ 观察态：reasoning/正文/角色帧即达即转（专项收益）
+        // ⑤ 观察态：reasoning/正文/角色帧即达即转（入队一块立即返回，严格尊重背压）
         if (emit(chunk)) {
           // 正文粘滞标记：非空 content 一旦透传（本跳或此前跳），一切续试禁用
-          if (GATE_TEXT.test(text)) contentDelivered = true;
+          if (gst.text) contentDelivered = true;
           delivered += size;
-        } else { cancelCurrent(); return; }
+          return;
+        }
+        finished = true;
+        cancelCurrent();
+        return;
       }
     } catch (fatal) {
       // 泵内意外：兜底原样上抛（不吞任何非预期异常）
@@ -987,13 +1222,13 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
 
   return new Response(
     new ReadableStream({
-      start(controller) {
-        pump(controller).catch((e) => {
-          try { controller.error(e); } catch { /* 已终态 */ }
-        });
+      pull(controller) {
+        if (finished) return;
+        return doPull(controller);
       },
       cancel(reason) {
         consumerGone = true;
+        finished = true;
         return Promise.resolve(upstream?.cancel?.(reason)).catch(() => { /* 幂等 */ });
       },
     }),
@@ -1043,7 +1278,8 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   const chunks = [];
-  let text = "";
+  const gateScan = createGateScanner(); // 增量特征扫描（替代累积 text 全量重扫；chunks 原字节缓冲不动，回放零丢失）
+  const gst = gateScan.st;
   let bufferedBytes = 0;
   const deadline = Date.now() + holdMs;
   let toolHolding = false; // toolHold 原子化缓冲中（tool_calls 起始已出现，扣留到流尾）
@@ -1111,26 +1347,27 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
     throw err;
   };
 
+  const relayableSse = isRelayableSse(); // 循环不变量：本响应 content-type 在消费期间不变，提循环外一次求值
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     chunks.push(value);
     bufferedBytes += value.byteLength ?? value.length ?? 0;
-    text += dec.decode(value, { stream: true });
+    gateScan.push(dec.decode(value, { stream: true }));
     // ① 文本优先：非空 content 即放行（等价原行为，保流式 UX）。已进入 toolHold 则
     //    不再解除——工具调用混排的前置文本同样扣留到流尾，原子性优先于流式。
-    if (!toolHolding && GATE_TEXT.test(text)) {
+    if (!toolHolding && gst.text) {
       return passthrough("text_released"); // 文本出现即放行（流式 UX 原样）
     }
     // ② 进入 toolHold：tool_calls 起始（[{）即原子化缓冲起点
-    if (!toolHolding && GATE_TOOL.test(text)) {
+    if (!toolHolding && gst.tool) {
       toolHolding = true;
       toolDeadline = Date.now() + toolHoldMs;
     }
     // ②.5（v3 死寂专项）：首个 reasoning delta + SSE → 观察透传。放在 ③④ 之前——
     // 死寂问题高发于「上游慢滴 reasoning」长尾（B 段 p99=176s），probe 的 holdMs/
     // 缓冲上限不该先扣留它；② 已命中的流（toolHolding）不转——toolHold 原子化优先。
-    if (!toolHolding && isRelayableSse() && GATE_REASONING.test(text)) {
+    if (!toolHolding && relayableSse && gst.reasoning) {
       gateTelemetry("reasoning_released", { bufferedBytes }, model);
       return gateStreamRelay(res, reader, chunks, model, {
         mkRetry, mkRetryRaw, retryLeft, toolHoldMs, bufferLimitBytes, holdMs,
@@ -1159,7 +1396,7 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
   // 2026-10-01：出口遥测补全——流结束原样回放（未触发 A/B 重试）此前完全无痕，
   // 本批事故的取证断点就是「父流 180s 超时被掐后遥测里看不到任何 gate 终局记录」。
   // 只记真实死亡流（finish=length|stop 且无可行动输出），避免正常流刷量。
-  if (retryLeft > 0 && GATE_LENGTH_FINISH.test(text) && !GATE_ACTIONABLE.test(text)) {
+  if (retryLeft > 0 && gst.lengthFinish && !gst.actionable) {
     let next = null;
     // 取消不容错（2026-09-29 查漏补缺）：mkRetry 的 fetch 被用户取消时 AbortError
     // 必须直通——旧 catch 无差别吞掉后会回放原始死亡流，用户已取消却交付空正文响应
@@ -1176,7 +1413,7 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
   // A/B 共享同一 retryLeft 预算（递归时统一 -1，总重试次数不翻倍）；
   // mkRetry 失败/非 ok → 落到函数尾原样回放（不劣化底线）；retryLeft 递减天然有界，
   // 无重试风暴（审查必修项①）。
-  if (retryLeft > 0 && GATE_TOOL.test(text) && /"finish_reason"\s*:\s*"length"/.test(text)) {
+  if (retryLeft > 0 && gst.tool && gst.truncFinish) {
     let next = null;
     try { next = await mkRetry("truncated_tool_args"); } catch (e) { if (isCancellation(e)) throw e; next = null; } // 取消直通；网络错 → 回退原样回放
     if (next && next.ok && next.body) {
@@ -1187,9 +1424,8 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
   }
   // 终局出口（流尾原样回放）：A/B 均未命中或 retryLeft=0——留死亡/合法终局遥测，
   // 让「上游已返回但 Kilo 把它晾着」的事故至少有一条可追溯的 gate 记录。
-  if (!GATE_ACTIONABLE.test(text)) {
-    const finish = /"finish_reason"\s*:\s*"(\w+)"/.exec(text);
-    gateTelemetry("stream_end_release", { finishReason: finish?.[1] ?? "unknown", toolHolding, retryLeft }, model);
+  if (!gst.actionable) {
+    gateTelemetry("stream_end_release", { finishReason: gst.finishReason ?? "unknown", toolHolding, retryLeft }, model);
   }
   return new Response(gateBufferedStream(chunks), {
     status: res.status, statusText: res.statusText, headers: res.headers,

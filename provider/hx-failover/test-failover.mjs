@@ -582,6 +582,106 @@ try {
 } catch (e) { err6d = e; }
 console.log("PASS completion-json-unaffected :", err6d === null && String(gen6d?.content?.[0]?.text ?? gen6d?.text ?? "").includes("hi"));
 
+// 6e：>4096B 的非流式正常补全 JSON（含位于 4096B 之后的 "phase":"queued" 文本、分块 body）不被排队回执误判截断，字节完整透传
+{
+  const bigText = "x".repeat(20000) + "END-MARKER";
+  const bigJson = JSON.stringify({
+    id: "big-1", object: "chat.completion", created: 1,
+    choices: [{ index: 0, message: { role: "assistant", content: bigText }, finish_reason: "stop" }],
+    note: `{"phase":"queued"}${"n".repeat(5000)}`,
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  });
+  const enc6e = new TextEncoder().encode(bigJson);
+  const parts6e = [];
+  for (let i = 0; i < enc6e.length; i += 4096) parts6e.push(enc6e.subarray(i, i + 4096));
+  let idx6e = 0;
+  const p6e = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+    fetch: async () => new Response(new ReadableStream({
+      pull(c) { if (idx6e < parts6e.length) c.enqueue(parts6e[idx6e++]); else c.close(); },
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+    failover: { chain: { models: [] } },
+  });
+  let gen6e = null, err6e = null;
+  try { gen6e = await p6e.languageModel("glm-5.3-flash").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }] }); }
+  catch (e) { err6e = e; }
+  console.log("PASS big-json-beyond-4k-ok  :", err6e === null && gen6e?.content?.[0]?.text === bigText);
+}
+
+// 6f：填充后长度 ~3500B（phase 在前 4096 字符内）的排队回执仍被识别拦截并降级到备用模型
+{
+  const bigAck = JSON.stringify({ request_id: "req-" + "a".repeat(3200), seq: 1, position: 0, phase: "queued" });
+  const models6f = [];
+  const p6f = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+    fetch: async (url, init) => {
+      const model = JSON.parse(init.body).model;
+      models6f.push(model);
+      return model === "glm-5.3-flash"
+        ? new Response(bigAck, { status: 200, headers: { "content-type": "application/json" } })
+        : new Response(sseOk(model), { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+    failover: { chain: { models: ["kimi-k2.6"] }, overloadBackoffMs: [50, 60] },
+  });
+  let out6f = "", err6f = null;
+  try {
+    const { stream } = await p6f.languageModel("glm-5.3-flash").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+      includeRawChunks: false,
+    });
+    for await (const part of stream) if (part.type === "text-delta") out6f += part.delta ?? part.textDelta ?? "";
+  } catch (e) { err6f = e; }
+  console.log("PASS big-queued-ack-still-caught :", err6f === null && out6f.includes("[ok kimi-k2.6]") && models6f.includes("kimi-k2.6") && bigAck.length > 3200 && bigAck.length < 4096);
+}
+
+// 6g：4096/4097 精确长度、emoji 跨块多字节边界、超/未超 4096 后流报错——与 HEAD 语义严格一致
+// 判别口径：排队回执被拦截时转成 503（body 含 request_id 原文，statusCode=503 重试 3 次）；
+// 未拦截时原 200 响应直达 SDK（statusCode=200、不含拦截体 request_id）。期望值已在 HEAD dist 实测一致。
+{
+  const enc6g = new TextEncoder();
+  const emojiBytes6g = enc6g.encode("\u{1F600}");
+  const ackOfLen6g = (n, emoji = false) => {
+    const tail = emoji ? "\u{1F600}" : "";
+    const fixed = JSON.stringify({ request_id: "req-", pad: tail, phase: "queued" });
+    return JSON.stringify({ request_id: "req-" + "a".repeat(n - fixed.length), pad: tail, phase: "queued" });
+  };
+  const run6g = async (chunks, failAtEnd) => {
+    let calls = 0;
+    const p6g = createHxFailover({
+      name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+      fetch: async () => {
+        calls++;
+        let i = 0;
+        return new Response(new ReadableStream({
+          pull(c) {
+            if (i < chunks.length) { c.enqueue(chunks[i++]); return; }
+            if (failAtEnd) c.error(new Error("boom-mid-stream")); else c.close();
+          },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      },
+      failover: { chain: { models: [] }, overloadBackoffMs: [10, 20] },
+    });
+    let err = null;
+    try { await p6g.languageModel("glm-5.3-flash").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }] }); }
+    catch (e) { err = e; }
+    return { status: err?.statusCode ?? null, hasReceipt: String(err?.message || "").includes("request_id"), calls };
+  };
+  const a4096 = enc6g.encode(ackOfLen6g(4096)), a4097 = enc6g.encode(ackOfLen6g(4097));
+  const r4096 = await run6g([a4096], false), r4097 = await run6g([a4097], false);
+  console.log("PASS ack-exact-4096-caught :", r4096.status === 503 && r4096.hasReceipt === true && r4096.calls === 3);
+  console.log("PASS ack-exact-4097-skipped :", r4097.status === 200 && r4097.hasReceipt === false && r4097.calls === 3);
+  const e4096b = enc6g.encode(ackOfLen6g(4096, true)), e4097b = enc6g.encode(ackOfLen6g(4097, true));
+  const ep6 = e4096b.indexOf(emojiBytes6g), ep7 = e4097b.indexOf(emojiBytes6g);
+  const re4096 = await run6g([e4096b.subarray(0, ep6 + 2), e4096b.subarray(ep6 + 2)], false);
+  const re4097 = await run6g([e4097b.subarray(0, ep7 + 1), e4097b.subarray(ep7 + 1)], false);
+  console.log("PASS ack-emoji-straddle-4096-caught :", re4096.status === 503 && re4096.hasReceipt === true);
+  console.log("PASS ack-emoji-straddle-4097-skipped :", re4097.status === 200 && re4097.hasReceipt === false);
+  const errBig = await run6g([enc6g.encode(ackOfLen6g(4300)).subarray(0, 4200)], true);
+  const errSm = await run6g([enc6g.encode(ackOfLen6g(300)).subarray(0, 200)], true);
+  console.log("PASS ack-err-after-4200-not-intercepted :", errBig.status === 200 && errBig.hasReceipt === false);
+  console.log("PASS ack-err-before-200-not-intercepted :", errSm.status === 200 && errSm.hasReceipt === false);
+}
+
 // ── 回归 7：过载感知退避（2026-09-24 Tool execution aborted 专项）────────────
 // 生产形态（17:01:45 实证）：网关 CPU 99%+ 对所有模型回 503 system cpu overloaded；
 // 旧固定 500/1500ms 快退避 = 对过载网关连环补刀（3 会话 × 4 模型 × 2 重试，~2.3s/轮）。

@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=f4f8355790069bf68cb6ae8cce8697e5e8422694e5a04c7dadbe60da3ee6617a
+// kilo-build: src-sha256=b2763eb7a28903487c9c82dcccaa5c4a9e62a8dec7c9396ff46e2fcc20636d03
 // kilo-build: esbuild=0.25.12
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
@@ -28493,7 +28493,29 @@ function looksLikeQueuedAck(response) {
   if (!response || response.status !== 200) return false;
   const ct = String(response.headers?.get?.("content-type") ?? "");
   if (!/json/i.test(ct)) return false;
-  return response.clone().text().then((text) => {
+  const readHeadText = async () => {
+    const cloned = response.clone();
+    const reader = cloned?.body?.getReader?.();
+    if (!reader) return cloned.text();
+    const dec = new TextDecoder();
+    let text = "";
+    let over = false;
+    try {
+      for (; ; ) {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (!over) text += dec.decode();
+          break;
+        }
+        if (over) continue;
+        text += dec.decode(value, { stream: true });
+        if (text.length > 4096) over = true;
+      }
+    } finally {
+    }
+    return text;
+  };
+  return readHeadText().then((text) => {
     if (text.length > 4096) return null;
     const trimmed = text.trim();
     if (!trimmed.startsWith("{")) return null;
@@ -28539,13 +28561,7 @@ function withQueuedAckGuard(baseFetch) {
 var GUARD_LINE_LIMIT = 1 << 20;
 var GUARD_DATA_LINES_MAX = 1e4;
 var LINE_BREAK = /\r\n|\r|\n/g;
-function guardErrorOf(payload) {
-  let json2;
-  try {
-    json2 = JSON.parse(payload);
-  } catch {
-    return null;
-  }
+function guardErrorHitOfJson(json2) {
   const err = json2?.error;
   if (!err) return null;
   const of = typeof err === "object" && err !== null ? err : {};
@@ -28554,10 +28570,30 @@ function guardErrorOf(payload) {
     type: typeof of.type === "string" ? of.type : void 0
   };
 }
+function guardErrorOf(payload) {
+  let json2;
+  try {
+    json2 = JSON.parse(payload);
+  } catch {
+    if (typeof payload === "string" && payload.includes("\n")) {
+      for (const line of payload.split("\n")) {
+        try {
+          const hit = guardErrorHitOfJson(JSON.parse(line));
+          if (hit) return hit;
+        } catch {
+        }
+      }
+    }
+    return null;
+  }
+  return guardErrorHitOfJson(json2);
+}
 function sseGuardStream(body, meta3) {
   const reader = body.getReader();
   const dec = new TextDecoder();
-  let lineBuf = "";
+  let lineParts = [];
+  let lineChars = 0;
+  let hasTailCR = false;
   let finished = false;
   let dataLines = [];
   let aggLen = 0;
@@ -28598,7 +28634,7 @@ function sseGuardStream(body, meta3) {
     }
   };
   const dispatch = () => {
-    const isErrEvent = eventName === "error";
+    const isErrEvent = String(eventName ?? "").trim().toLowerCase() === "error";
     const hit = isErrEvent ? { code: void 0, type: "event:error" } : dataLines.length ? guardErrorOf(dataLines.join("\n")) : null;
     const via = isErrEvent ? "guard_event" : "guard";
     dataLines = [];
@@ -28636,6 +28672,17 @@ function sseGuardStream(body, meta3) {
     }
     return false;
   };
+  const emitBufferedLine = (controller) => {
+    const len = lineChars;
+    const raw = lineParts.length === 1 ? lineParts[0] : lineParts.join("");
+    lineParts = [];
+    lineChars = 0;
+    if (len > GUARD_LINE_LIMIT) {
+      failClosedLimit(controller);
+      return true;
+    }
+    return processLine(controller, raw);
+  };
   return new ReadableStream({
     async pull(controller) {
       if (finished) return;
@@ -28653,15 +28700,18 @@ function sseGuardStream(body, meta3) {
       }
       if (finished) return;
       if (r.done) {
-        lineBuf += dec.decode();
-        if (lineBuf.endsWith("\r")) lineBuf = lineBuf.slice(0, -1);
-        if (lineBuf.length > GUARD_LINE_LIMIT) {
+        const tail = dec.decode();
+        if (tail) {
+          lineParts.push(tail);
+          lineChars += tail.length;
+        }
+        hasTailCR = false;
+        if (lineChars > GUARD_LINE_LIMIT) {
           failClosedLimit(controller);
           return;
         }
-        if (lineBuf.length) {
-          if (processLine(controller, lineBuf)) return;
-          lineBuf = "";
+        if (lineChars > 0) {
+          if (emitBufferedLine(controller)) return;
         }
         const d = dispatch();
         finished = true;
@@ -28672,23 +28722,42 @@ function sseGuardStream(body, meta3) {
         }
         return;
       }
-      lineBuf += dec.decode(r.value, { stream: true });
+      const piece = dec.decode(r.value, { stream: true });
       LINE_BREAK.lastIndex = 0;
-      let start = 0, m;
-      while ((m = LINE_BREAK.exec(lineBuf)) !== null) {
-        if (m[0] === "\r" && m.index + 1 === lineBuf.length) break;
-        const raw = lineBuf.substring(start, m.index);
-        start = m.index + m[0].length;
-        if (raw.length > GUARD_LINE_LIMIT) {
-          failClosedLimit(controller);
-          return;
+      let segStart = 0;
+      if (piece.length > 0 && hasTailCR) {
+        hasTailCR = false;
+        if (piece[0] === "\n") {
+          if (emitBufferedLine(controller)) return;
+          LINE_BREAK.lastIndex = 1;
+          segStart = 1;
+        } else {
+          if (emitBufferedLine(controller)) return;
         }
-        if (processLine(controller, raw)) return;
       }
-      if (start > 0) lineBuf = lineBuf.substring(start);
-      LINE_BREAK.lastIndex = 0;
-      const residualLen = lineBuf.endsWith("\r") ? lineBuf.length - 1 : lineBuf.length;
-      if (residualLen > GUARD_LINE_LIMIT) {
+      let m;
+      while ((m = LINE_BREAK.exec(piece)) !== null) {
+        if (m[0] === "\r" && m.index + 1 === piece.length) {
+          if (m.index > segStart) {
+            lineParts.push(piece.slice(segStart, m.index));
+            lineChars += m.index - segStart;
+          }
+          hasTailCR = true;
+          segStart = piece.length;
+          break;
+        }
+        if (m.index > segStart) {
+          lineParts.push(piece.slice(segStart, m.index));
+          lineChars += m.index - segStart;
+        }
+        segStart = m.index + m[0].length;
+        if (emitBufferedLine(controller)) return;
+      }
+      if (segStart < piece.length) {
+        lineParts.push(piece.slice(segStart));
+        lineChars += piece.length - segStart;
+      }
+      if (lineChars > GUARD_LINE_LIMIT) {
         failClosedLimit(controller);
         return;
       }
@@ -28902,13 +28971,107 @@ function withCompactionEffort(baseFetch, effort) {
     return call(input2, init);
   };
 }
-var GATE_ACTIONABLE = /"(?:content|tool_calls)"\s*:\s*(?:"[^"]+"|\[)/;
-var GATE_TEXT = /"content"\s*:\s*"[^"]+"/;
 var GATE_TOOL = /"tool_calls"\s*:\s*\[\s*\{/;
 var GATE_REASONING = /"reasoning_content"\s*:\s*"/;
 var GATE_STREAM_TAIL = /"finish_reason"\s*:\s*"|data:\s*\[DONE\]/;
 var GATE_LENGTH_FINISH = /"finish_reason"\s*:\s*"(?:length|stop)"/;
+var GATE_LENGTH_REASON = /"finish_reason"\s*:\s*"length"/;
+var GATE_FINISH_REASON_RE = /"finish_reason"\s*:\s*"(\w+)"/;
+var GATE_WS_COLLAPSE_RE = /\s+/g;
+var GATE_STR_OPEN_RE = /"(content|tool_calls)"\s*:\s*"/g;
+var GATE_ACTIONABLE_OPEN_RE = /"(?:content|tool_calls)"\s*:\s*\[/;
 var GATE_EFFORT_DOWN = { max: "high", high: "medium", medium: "low", low: "low" };
+var GATE_CARRY_NON_WS = 128;
+function gateCarryOf(collapsed) {
+  let nonWs = 0;
+  for (let i = collapsed.length - 1; i >= 0; i--) {
+    if (collapsed.charCodeAt(i) !== 32) {
+      nonWs += 1;
+      if (nonWs > GATE_CARRY_NON_WS) return collapsed.slice(i + 1);
+    }
+  }
+  return collapsed;
+}
+function createGateScanner() {
+  let carry = "";
+  let contentQ = 0;
+  let qIsContent = true;
+  const st = {
+    tool: false,
+    text: false,
+    reasoning: false,
+    tail: false,
+    lengthFinish: false,
+    truncFinish: false,
+    actionable: false,
+    finishReason: null
+  };
+  const pushStrDfa = (merged, dfaStart) => {
+    if (st.text) return;
+    GATE_STR_OPEN_RE.lastIndex = 0;
+    const tailEnds = [];
+    const tailIsContent = [];
+    for (let am; (am = GATE_STR_OPEN_RE.exec(merged)) !== null; ) {
+      tailEnds.push(am.index + am[0].length);
+      tailIsContent.push(am[1] === "content");
+      GATE_STR_OPEN_RE.lastIndex = am.index + 1;
+    }
+    let ti = 0;
+    for (let p = dfaStart; p < merged.length; ) {
+      if (contentQ === 0) {
+        while (ti < tailEnds.length && tailEnds[ti] <= p) ti += 1;
+        if (ti >= tailEnds.length) break;
+        p = tailEnds[ti];
+        qIsContent = tailIsContent[ti];
+        ti += 1;
+        contentQ = 1;
+        continue;
+      }
+      if (merged[p] === '"') {
+        if (contentQ === 2) {
+          st.actionable = true;
+          if (qIsContent) st.text = true;
+        }
+        contentQ = 0;
+      } else if (contentQ === 1) contentQ = 2;
+      p += 1;
+    }
+  };
+  return {
+    st,
+    push(delta) {
+      if (!delta) return;
+      const deltaCollapsed = delta.replace(GATE_WS_COLLAPSE_RE, " ");
+      const merged = carry.charCodeAt(carry.length - 1) === 32 && deltaCollapsed.charCodeAt(0) === 32 ? carry + deltaCollapsed.slice(1) : carry + deltaCollapsed;
+      const dfaStart = carry.length;
+      if (!st.tool) st.tool = GATE_TOOL.test(merged);
+      if (!st.reasoning) st.reasoning = GATE_REASONING.test(merged);
+      if (!st.tail) st.tail = GATE_STREAM_TAIL.test(merged);
+      if (!st.lengthFinish) st.lengthFinish = GATE_LENGTH_FINISH.test(merged);
+      if (!st.truncFinish) st.truncFinish = GATE_LENGTH_REASON.test(merged);
+      pushStrDfa(merged, dfaStart);
+      if (!st.actionable) st.actionable = GATE_ACTIONABLE_OPEN_RE.test(merged);
+      if (st.finishReason === null) {
+        const m = GATE_FINISH_REASON_RE.exec(merged);
+        if (m) st.finishReason = m[1];
+      }
+      carry = gateCarryOf(merged);
+    },
+    reset() {
+      carry = "";
+      contentQ = 0;
+      qIsContent = true;
+      st.tool = false;
+      st.text = false;
+      st.reasoning = false;
+      st.tail = false;
+      st.lengthFinish = false;
+      st.truncFinish = false;
+      st.actionable = false;
+      st.finishReason = null;
+    }
+  };
+}
 function gatePatchRetryBody(bodyText, minTokens, maxTokens) {
   let parsed;
   try {
@@ -28932,11 +29095,13 @@ function gatePatchRetryBody(bodyText, minTokens, maxTokens) {
   return JSON.stringify(parsed);
 }
 function gateReplayStream(reader, chunks) {
+  let idx = 0;
   return new ReadableStream({
-    async start(controller) {
-      for (const c of chunks) controller.enqueue(c);
-    },
     async pull(controller) {
+      if (idx < chunks.length) {
+        controller.enqueue(chunks[idx++]);
+        return;
+      }
       try {
         const { done, value } = await reader.read();
         if (done) controller.close();
@@ -28956,7 +29121,8 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
   let upstream = reader;
   let consumerGone = false;
   let dec = new TextDecoder();
-  let text = "";
+  const gateScan = createGateScanner();
+  const gst = gateScan.st;
   let holdBag = [];
   let holdBytes = 0;
   let holdKind = null;
@@ -28964,14 +29130,22 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
   let delivered = 0;
   let contentDelivered = false;
   let retryLeft = retryBudget;
-  async function pump(controller) {
+  let preq = seedChunks.slice();
+  let preqIdx = 0;
+  let replay = [];
+  let replayIdx = 0;
+  let replayClose = false;
+  let finished = false;
+  async function doPull(controller) {
     const close = () => {
+      finished = true;
       try {
         controller.close();
       } catch {
       }
     };
     const fail = (err) => {
+      finished = true;
       try {
         controller.error(err);
       } catch {
@@ -28988,19 +29162,19 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
       }
     };
     const resetStreamState = () => {
-      text = "";
+      gateScan.reset();
       dec = new TextDecoder();
       holdBag = [];
       holdBytes = 0;
       holdKind = null;
       holdDeadline = 0;
     };
-    const publishHoldBag = () => {
+    const stashHoldBag = () => {
       const bag = holdBag;
       holdBag = [];
       holdBytes = 0;
       holdKind = null;
-      for (const c of bag) if (!emit(c)) return;
+      for (const c of bag) replay.push(c);
     };
     const splice = async (reason, patched) => {
       if (retryLeft <= 0) return null;
@@ -29032,21 +29206,49 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
       return null;
     };
     try {
-      const preq = seedChunks.slice();
       for (; ; ) {
         if (consumerGone) {
+          finished = true;
           cancelCurrent();
+          return;
+        }
+        if (replayIdx < replay.length) {
+          const c = replay[replayIdx++];
+          const last = replayIdx >= replay.length;
+          if (last) {
+            replay = [];
+            replayIdx = 0;
+          }
+          if (!emit(c)) {
+            finished = true;
+            cancelCurrent();
+            return;
+          }
+          if (last && replayClose) {
+            replayClose = false;
+            close();
+          }
+          return;
+        }
+        if (replayClose) {
+          replayClose = false;
+          close();
           return;
         }
         let chunk;
         let isDone = false;
-        if (preq.length > 0) {
-          chunk = preq.shift();
+        if (preqIdx < preq.length) {
+          chunk = preq[preqIdx++];
+          if (preqIdx >= preq.length) {
+            preq = [];
+            preqIdx = 0;
+          }
         } else {
           let r;
           try {
             r = await upstream.read();
           } catch (err) {
+            if (finished || consumerGone) return;
             if (isCancellation(err)) {
               fail(err);
               return;
@@ -29078,23 +29280,24 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
               e.statusCode = 200;
               e.gateToolHoldReject = "hold_break";
               fail(e);
-            } else {
-              publishHoldBag();
-              close();
+              return;
             }
-            return;
+            stashHoldBag();
+            replayClose = true;
+            continue;
           }
           chunk = r.value;
           isDone = r.done;
         }
         if (isDone) {
           if (consumerGone) {
+            finished = true;
             cancelCurrent();
             return;
           }
-          const finish = /"finish_reason"\s*:\s*"(\w+)"/.exec(text)?.[1] ?? "unknown";
+          const finish = gst.finishReason ?? "unknown";
           const wasHolding = holdKind === "tool" || holdKind === "tail";
-          if (retryLeft > 0 && !contentDelivered && GATE_LENGTH_FINISH.test(text) && !GATE_ACTIONABLE.test(text)) {
+          if (retryLeft > 0 && !contentDelivered && gst.lengthFinish && !gst.actionable) {
             const out = await splice(void 0, true);
             if (out) {
               cancelCurrent();
@@ -29104,7 +29307,7 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
               continue;
             }
           }
-          if (retryLeft > 0 && !contentDelivered && GATE_TOOL.test(text) && /"finish_reason"\s*:\s*"length"/.test(text)) {
+          if (retryLeft > 0 && !contentDelivered && gst.tool && gst.truncFinish) {
             const out = await splice("truncated_tool_args", true);
             if (out) {
               cancelCurrent();
@@ -29114,21 +29317,21 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
               continue;
             }
           }
-          publishHoldBag();
+          stashHoldBag();
+          replayClose = true;
           telemetry("stream_end_release", { finishReason: finish, toolHolding: wasHolding, retryLeft, relayed: delivered }, model);
-          close();
-          return;
+          continue;
         }
-        text += dec.decode(chunk, { stream: true });
+        gateScan.push(dec.decode(chunk, { stream: true }));
         const size = chunk.byteLength ?? chunk.length ?? 0;
-        if (holdKind === null && GATE_TOOL.test(text)) {
+        if (holdKind === null && gst.tool) {
           holdKind = "tool";
           holdDeadline = Date.now() + toolHoldMs;
           holdBag.push(chunk);
           holdBytes += size;
           continue;
         }
-        if (holdKind === null && GATE_STREAM_TAIL.test(text)) {
+        if (holdKind === null && gst.tail) {
           holdKind = "tail";
           holdDeadline = Date.now() + holdMs;
           holdBag.push(chunk);
@@ -29163,19 +29366,20 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
           holdBytes += size;
           if (Date.now() > holdDeadline || holdBytes > bufferLimitBytes) {
             telemetry("stream_tail_timeout_release", { relayed: delivered }, model);
-            publishHoldBag();
-            if (GATE_TEXT.test(text)) contentDelivered = true;
+            stashHoldBag();
+            if (gst.text) contentDelivered = true;
             continue;
           }
           continue;
         }
         if (emit(chunk)) {
-          if (GATE_TEXT.test(text)) contentDelivered = true;
+          if (gst.text) contentDelivered = true;
           delivered += size;
-        } else {
-          cancelCurrent();
           return;
         }
+        finished = true;
+        cancelCurrent();
+        return;
       }
     } catch (fatal) {
       telemetry("relay_pump_error", { error: String(fatal?.message ?? fatal).slice(0, 200) }, model);
@@ -29188,16 +29392,13 @@ function gateStreamRelay(res, reader, seedChunks, model, opts) {
   }
   return new Response(
     new ReadableStream({
-      start(controller) {
-        pump(controller).catch((e) => {
-          try {
-            controller.error(e);
-          } catch {
-          }
-        });
+      pull(controller) {
+        if (finished) return;
+        return doPull(controller);
       },
       cancel(reason) {
         consumerGone = true;
+        finished = true;
         return Promise.resolve(upstream?.cancel?.(reason)).catch(() => {
         });
       }
@@ -29219,7 +29420,8 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   const chunks = [];
-  let text = "";
+  const gateScan = createGateScanner();
+  const gst = gateScan.st;
   let bufferedBytes = 0;
   const deadline = Date.now() + holdMs;
   let toolHolding = false;
@@ -29253,20 +29455,21 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
     err.gateToolHoldReject = reason;
     throw err;
   };
+  const relayableSse = isRelayableSse();
   for (; ; ) {
     const { done, value } = await reader.read();
     if (done) break;
     chunks.push(value);
     bufferedBytes += value.byteLength ?? value.length ?? 0;
-    text += dec.decode(value, { stream: true });
-    if (!toolHolding && GATE_TEXT.test(text)) {
+    gateScan.push(dec.decode(value, { stream: true }));
+    if (!toolHolding && gst.text) {
       return passthrough("text_released");
     }
-    if (!toolHolding && GATE_TOOL.test(text)) {
+    if (!toolHolding && gst.tool) {
       toolHolding = true;
       toolDeadline = Date.now() + toolHoldMs;
     }
-    if (!toolHolding && isRelayableSse() && GATE_REASONING.test(text)) {
+    if (!toolHolding && relayableSse && gst.reasoning) {
       gateTelemetry("reasoning_released", { bufferedBytes }, model);
       return gateStreamRelay(res, reader, chunks, model, {
         mkRetry,
@@ -29289,7 +29492,7 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
       return passthrough("buffer_limit_release");
     }
   }
-  if (retryLeft > 0 && GATE_LENGTH_FINISH.test(text) && !GATE_ACTIONABLE.test(text)) {
+  if (retryLeft > 0 && gst.lengthFinish && !gst.actionable) {
     let next = null;
     try {
       next = await mkRetry();
@@ -29308,7 +29511,7 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
     } catch {
     }
   }
-  if (retryLeft > 0 && GATE_TOOL.test(text) && /"finish_reason"\s*:\s*"length"/.test(text)) {
+  if (retryLeft > 0 && gst.tool && gst.truncFinish) {
     let next = null;
     try {
       next = await mkRetry("truncated_tool_args");
@@ -29327,9 +29530,8 @@ async function gateConsume(res, mkRetry, mkRetryRaw, retryLeft, holdMs, bufferLi
     } catch {
     }
   }
-  if (!GATE_ACTIONABLE.test(text)) {
-    const finish = /"finish_reason"\s*:\s*"(\w+)"/.exec(text);
-    gateTelemetry("stream_end_release", { finishReason: finish?.[1] ?? "unknown", toolHolding, retryLeft }, model);
+  if (!gst.actionable) {
+    gateTelemetry("stream_end_release", { finishReason: gst.finishReason ?? "unknown", toolHolding, retryLeft }, model);
   }
   return new Response(gateBufferedStream(chunks), {
     status: res.status,

@@ -32,7 +32,7 @@ const {
   rememberCommand, rememberEdit, hasVerified, hasRanVerify, verifyFailureOf, hasSkipMarker, hasAcceptMarker,
   verificationDue, codeEditsOf, isScratchFile, isDiagnosable, isVerifyTrackedFile, isTrustedScriptVerifyCmd, cmdIsVerify,
   cmdExitMasked, flushExitTelemetry, noteGateStats, exitMasked, isVerifyCmd, diagRunFailureOf,
-  tsbuildInfoFor, tsDiagnoseBatch, runTscOnce, localTscScript, runDiags, flushDiags, tsConfigDirOf, diagCoversLastEdit, bucketOf,
+  tsbuildInfoFor, tsDiagnoseBatch, runTscOnce, localTscScript, runDiags, flushDiags, tsConfigDirOf, diagCoversLastEdit, bucketOf, extractUserAsks,
 } = mod._export;
 
 let pass = 0, fail = 0;
@@ -203,6 +203,35 @@ function mkSession(codeEditV = 1, rootDir = ROOT) {
         '`true`; echo "verify-skipped: 闭合反引号命令后的真 echo"',
       ];
       return pos.every((c) => { const s = mkSession(1); rememberCommand(s, c, 0, 1); return hasSkipMarker(s) === true; });
+    });
+    await t("加固2：(echo 左界去 slice 后与 HEAD 正则逐分支等价（空白/换行/分号/反斜杠分号/非空白紧邻）", () => {
+      const posL = [
+        '(echo verify-skipped: p1)',
+        'x;\t(echo verify-skipped: p4)',
+        '\r\n(echo verify-skipped: p5)',
+        'true; (echo verify-skipped: p6)',
+        '\f(echo verify-skipped: p7)',
+      ];
+      const negL = [
+        ';(echo verify-skipped: n0)',
+        '; ;(echo verify-skipped: n1)',
+        ';\\;(echo verify-skipped: n2)',
+        ';;(echo verify-skipped: n3)',
+        'a(echo verify-skipped: n4)',
+        '&&(echo verify-skipped: n5)',
+        '||(echo verify-skipped: n6)',
+      ];
+      return posL.every((c) => { const s = mkSession(1); rememberCommand(s, c, 0, 1); return hasSkipMarker(s) === true; })
+        && negL.every((c) => { const s = mkSession(1); rememberCommand(s, c, 0, 1); return hasSkipMarker(s) === false; });
+    });
+    await t("性能回归：(echo 候选密集无命中时不呈 O(n²) 切串退化且尾部真标记仍命中", () => {
+      const pad = '(echo x);'.repeat(20000);
+      const t0 = Date.now();
+      const sNeg = mkSession(1);
+      rememberCommand(sNeg, pad, 0, 1);
+      const sPos = mkSession(1);
+      rememberCommand(sPos, `${pad}echo verify-skipped: tail`, 0, 1);
+      return hasSkipMarker(sNeg) === false && hasSkipMarker(sPos) === true && Date.now() - t0 < 1500;
     });
     await t("加固2：非零退出（管道失败/非零退出码）的 marker 记录不豁免，exit 0 正常豁免", () => {
       const sFail = mkSession(1);
@@ -696,6 +725,90 @@ await t("预计算读取辅助对纯函数一致（无回归偏移）",
       fs.rmSync(emptyProj, { recursive: true, force: true });
     }
   }
+}
+
+// ── 4) O(n) 预计算等价回归（pipefail 游标 / echoMarker 缓存 / extractUserAsks 有界切片）──
+{
+  const cases = [
+    ["echo \"verify-skipped: 已人工核对\"", [false, true, true, false]],
+    ["echo \"review-accepted: 接受残余\"", [false, true, false, true]],
+    ["echo `review-accepted: x`", [false, true, false, true]],
+    ["echo (verify-skipped: a)", [false, true, true, false]],
+    ["echo ((verify-skipped: b))", [false, true, true, false]],
+    ["foo (echo verify-skipped: c)", [false, false, false, false]],
+    ["echo verify-skipped: d && ls", [false, false, true, false]],
+    ["echo verify-skipped: e; ls", [false, false, true, false]],
+    ["\\( echo verify-skipped: f", [false, false, false, false]],
+    ["{ echo review-accepted: g; }", [false, false, false, false]],
+    ["x{ echo review-accepted: h; }", [false, false, false, false]],
+    ["set -o pipefail; false | cat", [false, false, false, false]],
+    ["set -o pipefail; false | cat | grep x", [false, false, false, false]],
+    ["set -o pipefail; false | set +o pipefail | cat", [false, true, false, false]],
+    ["set +o pipefail; false | set -o pipefail | cat", [false, true, false, false]],
+    ["set -euo pipefail; false | cat", [false, false, false, false]],
+    ["set -o pipefail; set +o pipefail; false | cat", [false, true, false, false]],
+    ["set -o pipefail; false | cat; set +o pipefail; false | cat", [false, true, false, false]],
+    ["false | cat", [false, true, false, false]],
+    ["npm test | cat", [true, true, false, false]],
+  ];
+  await t("pipefail/echoMarker 20 例对抗输入 v/m/sk/ra 与 HEAD 基线逐值一致（含跨管道 set 边界）",
+    () => cases.every(([cmd, exp]) => {
+      const s = mkSession(1);
+      rememberCommand(s, cmd, 0, 1);
+      const c = s.commands[0];
+      return JSON.stringify([c.v, c.m, c.sk, c.ra]) === JSON.stringify(exp);
+    }));
+  await t("echoMarker 单条缓存跨不同命令交替调用无串扰、正/负标记查询一致", () => {
+    const sa = mkSession(1), sb = mkSession(1);
+    for (let i = 0; i < 50; i++) {
+      rememberCommand(sa, `echo "verify-skipped: round ${i}"`, 0, 1);
+      rememberCommand(sb, `echo "review-accepted: round ${i}"`, 0, 1);
+      if (sa.commands.at(-1).sk !== true || sa.commands.at(-1).ra !== false) return false;
+      if (sb.commands.at(-1).sk !== false || sb.commands.at(-1).ra !== true) return false;
+    }
+    return hasSkipMarker(sa) === true && hasAcceptMarker(sa) === false
+      && hasSkipMarker(sb) === false && hasAcceptMarker(sb) === true;
+  });
+  await t("echoMarkerHit 的 \\' 检查基于剥离 heredoc 与续行折叠后的 rawSrc（heredoc 体内 \\\\' 不误拒后续 echo 标记）", () => {
+    const hd = [
+      ["cat <<'EOF'\na\\'b\nEOF\necho \"verify-skipped: hd1\"", [false, true, true, false]],
+      ["cat <<EOF\na\\'b\nEOF\necho \"verify-skipped: hd2\"; ls", [false, false, true, false]],
+      ["cat <<'EOF'\nok body\nEOF\necho \"review-accepted: hd3\"", [false, true, false, true]],
+      ["echo \\' && echo \"verify-skipped: outside\"", [false, true, false, false]],
+      ["cat <<EOF\nx\nEOF\necho \\\n'no\n", [false, true, false, false]],
+    ];
+    return hd.every(([cmd, exp]) => {
+      const s = mkSession(1);
+      rememberCommand(s, cmd, 0, 1);
+      const c = s.commands[0];
+      return JSON.stringify([c.v, c.m, c.sk, c.ra]) === JSON.stringify(exp);
+    });
+  });
+  await t("长多管道前缀（5000 段）exitMasked 有界完成且 pipefail 判定精确（pipefail 开=false、关=true）", () => {
+    const head = "set -o pipefail; ";
+    const pipes = "false | cat; ".repeat(5000);
+    const onT0 = Date.now();
+    const onRes = exitMasked(head + pipes);
+    const onMs = Date.now() - onT0;
+    const offRes = exitMasked("set -o pipefail; false | cat; set +o pipefail; " + pipes);
+    return onRes === false && offRes === true && onMs < 2000;
+  });
+
+  const userMsg = (text, id) => ({ info: { role: "user", id: id || "m" }, parts: [{ type: "text", text }] });
+  await t("extractUserAsks emoji 码点边界（240 不折、241 切 240+… 且无半代理对、超长串一致）", () => {
+    const exact = extractUserAsks([userMsg("😀".repeat(240))]);
+    const over = extractUserAsks([userMsg("😀".repeat(241))]);
+    const huge = extractUserAsks([userMsg("😀".repeat(5000))]);
+    return exact.length === 1 && exact[0] === "😀".repeat(240) && !exact[0].endsWith("…")
+      && over.length === 1 && over[0] === "😀".repeat(240) + "…" && Array.from(over[0]).length === 241
+      && huge.length === 1 && huge[0] === "😀".repeat(240) + "…";
+  });
+  await t("extractUserAsks 去重在截断前（仅 240 码点后不同的两条修订原话均保留，完全重复合并）", () => {
+    const p = "同".repeat(300);
+    const a = p + "版本甲", b = p + "版本乙";
+    const r = extractUserAsks([userMsg(a), userMsg(b), userMsg(a)]);
+    return r.length === 2 && r[0] === r[1] && Array.from(r[0]).length === 241 && r[0].endsWith("…");
+  });
 }
 
 fs.rmSync(dataHome, { recursive: true, force: true });
