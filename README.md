@@ -93,6 +93,7 @@ API Key 不进入仓库。修改 Key 不需要重新 install；共享分析客�
 |------|----------------|
 | 模型路由与故障切换 | 不同岗位使用不同模型；当前模型故障时按配置尝试备用模型 |
 | 流式与空响应保护 | 处理流中断、推理耗尽输出预算、工具参数截断等异常 |
+| 上下文载荷护栏 | read 大图自动白底缩略并复用缓存，过高压缩阈值自动收敛，降低请求体积与 Compaction exhausted 风险 |
 | 三层交付检查 | 防止“声称做了但没做”、代码改完未验证，以及复杂改动漏审 |
 | 双向异源审查 | 正向查遗漏、反向找错，再由裁决席给出终审结论 |
 | 危险命令防护 | 在静态权限之外拦截破坏磁盘、覆盖凭证等高风险操作 |
@@ -150,6 +151,7 @@ Kilo GUI / VS Code 扩展 / CLI ──▶ OpenLlamas 网关 ──▶ 模型
 - **返回 401**：检查 `auth.json` 的 `openllamas.key` 与模板中的 `baseURL` 是否属于同一套网关。
 - **配置改了但没生效**：先运行 `-Check` / `--check`，再重载窗口并新建会话；VS Code 模型选择器保存的选择也可能覆盖 `agent.*` 路由。
 - **需要排查故障切换**：查看 `~/.local/share/kilo/failover-events.jsonl`，其中不记录对话正文。
+- **上下文压爆或图片任务变慢**：`compaction-anchor` 默认把过高的 `compaction.threshold_percent` 收敛到 65%（仅下调不抬高；`KILO_COMPACTION_MAX_THRESHOLD` 可调、`KILO_COMPACTION_CAP_DISABLE=1` 关闭）；Windows 下 `read` 大图自动白底缩略为 JPEG 并按内容缓存复用（原文件不改；`KILO_IMAGE_COMPRESS_DISABLE=1` 关闭，`KILO_IMAGE_COMPRESS_MAX_EDGE` / `KILO_IMAGE_COMPRESS_MIN_BYTES` 调策略，`KILO_IMAGE_CACHE_DIR` 指定缓存目录）。
 - **准备修改 provider**：先读完整指南的开发章节；仅执行 `npm run build` 的位置不对会构建失败。
 - **门禁或权限守护疑似误拦**：仅排障时在宿主进程环境设置 `KILO_QG_DISABLE=1` 或 `KILO_PERMISSION_GUARD_DISABLE=1`（仅精确值 `1` 生效），排障后删除并重启宿主，勿常态开启。
 - **Windows 维护超期或自启缺失**：运行中的 Kilo 由维护心跳自动补跑 `scripts\kilo-maintenance.ps1 -AutoIfDue`（state 缺失或清理/DB 距今 ≥24h 且过 6h 冷却期（解释器启动失败或脚本非零退出失败均按失败后 15min 重试，不白等 6h；脚本非零退出同步写入 `error.log`）；脚本位置按维护状态目录 `repo-root.txt` 锚点优先、回退插件同仓 `scripts/` 定位；`KILO_MAINT_STATE_HOME` 在心跳/ps1/`db-maintain.sh`/`vacuum-boot.ps1`/`install.ps1` 间同口径生效；state/`db-stats.txt` 时间戳晚于当前时钟超 5min 视为异常（不当健康/回收依据），24h–7d 到期未补跑且脚本缺失或上次失败会在告警与 `-Status`（`[AUTO]` 锚点/自动补跑标记）可见；设 `KILO_MAINT_AUTOHEAL_DISABLE=1` 或 `vacuum-bootstrap.disabled` 哨兵则不触发）。需要 Kilo 未运行时也在登录时维护，执行 `scripts\kilo-maintenance.ps1 -InstallStartup`；`install.ps1` 不会替用户新增或注册计划任务。
@@ -166,7 +168,7 @@ node scripts/run-all-tests.mjs
 - **默认并发 4、完成即报**：默认 `KILO_TEST_CONCURRENCY=4` 并发跑套件，每完成一套立即打印一行并附 `[已完成/总数]` 进度（FAIL 含尾部诊断一次性整块输出）；`KILO_TEST_CONCURRENCY=1` 回到串行，合法范围 1..8。
 - **筛选与豁免**：`KILO_TEST_ONLY=a,b` 只跑 label 含子串的套件（无匹配报错退出 1）；`KILO_TEST_SKIP=c` 显式豁免（全部豁免同样报错退出 1）。
 - **db-maintain 分片**：`scripts/test-db-maintain.mjs` 默认将 16 个测试组拆成 4 个独立沙箱子进程分片并行（`KILO_DBMT_SHARDS=1..8` 可调，`--serial` 或 `KILO_DBMT_SHARDS=1` 单进程串行调试），父进程对账 16 组恰好各执行一次且断言数 ≥150，杜绝丢组/少跑假绿。
-- 日常单跑维护与插件回归：`node scripts/test-db-maintain.mjs`、`node scripts/test-quality-gate.mjs`、`node scripts/test-plugin-contract.mjs`、`node scripts/audit-config.mjs`。
+- 日常单跑维护与插件回归：`node scripts/test-db-maintain.mjs`、`node scripts/test-quality-gate.mjs`、`node scripts/test-context-payload-guard.mjs`、`node scripts/test-plugin-contract.mjs`、`node scripts/audit-config.mjs`。
 
 ## 继续阅读
 
