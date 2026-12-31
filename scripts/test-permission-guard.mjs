@@ -2123,6 +2123,132 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
   })();
 }
 
+// ── 查漏补缺（2026-12-31 五轮复审）：PS 冒号参数/反引号转义/glob 通配凭证、花括号超限 fail-closed、锁文件写入补全 ──
+{
+  const prevArgv5 = process.argv;
+  const prevAuto5 = process.env.KILO_PERMISSION_GUARD_AUTO;
+  const prevDis5 = process.env.KILO_PERMISSION_GUARD_DISABLE;
+  try {
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    process.argv = ["node", "kilo", "run", "hi"];
+
+    for (const autoMode of [false, true]) {
+      if (autoMode) process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+      else delete process.env.KILO_PERMISSION_GUARD_AUTO;
+      const tag = autoMode ? "--auto" : "交互";
+      const blockCmds = [
+        // P1：PowerShell -Name:Value 冒号参数（pwsh 实测 Get-Content -Path:.env 读取成功）
+        "Get-Content -Path:.env",
+        "Get-Content -LiteralPath:.env",
+        "Get-Content -Path:C:\\work\\proj\\.env",
+        "Get-Content -Path:.e*",
+        "Select-String -Pattern x -Path:.env",
+        // P2：PowerShell 反引号真实可用转义形态（pwsh 实测读取成功）
+        "Get-Content `.env",
+        "Get-Content .npmr`c",
+        // P3：shell/PS 通配路径展开命中凭证（pwsh 实测 .env*/.e*/*.npmrc 均读到凭证）
+        "Get-Content .env*",
+        "Get-Content .e*",
+        "Get-Content .en?",
+        "Get-Content *.npmrc",
+        "Get-Content .e[n]v",
+        "rg KEY .e*",
+        "Get-Content .{env,example}",
+        // 内嵌 -c/-Command 与引号内的 glob 同样被 forEachShellTokens 拆为独立 token 检出
+        "bash -c 'cat .en?'",
+        "pwsh -Command \"Get-Content .e*\"",
+        // P4：花括号备选/组合超限不截断不漏检
+        "Get-Content *.{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,env}",
+      ];
+      for (const cmd of blockCmds) {
+        t(`凭证路径语法补全(${tag}) 拦截: ${cmd}`, await blocked("bash", { command: cmd }));
+      }
+      for (const cmd of [
+        "Get-Content -Path:.env.example",
+        "Get-Content -LiteralPath:.env.sample",
+        "Get-Content *.ts",
+        "Get-Content README.*",
+        "Get-Content {README,CHANGELOG}.md",
+        // 反引号在 PS 中是控制字符转义（`v=垂直制表、`n=换行）而非普通字符：`.en`v` 在 pwsh 实测读取失败，不误伤
+        "Get-Content .en`v",
+        "Get-Content .e`nv",
+        "sed -n p package-lock.json",
+        "sed -n -e p package-lock.json",
+        "sed -E 's/a/b/' package-lock.json",
+        "python -c \"def premove(x): return x; premove('package-lock.json')\"",
+        "[IO.File]::ReadAllText('package-lock.json')",
+        "[IO.File]::ReadAllLines('package-lock.json')",
+        "Export-ModuleMember -Function Get-Thing",
+        "Get-Content package-lock.json 2>&1",
+        "python -c \"open('package-lock.json').read()\"",
+      ]) {
+        t(`凭证语法补全良性不误伤(${tag}): ${cmd}`, !(await blocked("bash", { command: cmd })));
+      }
+
+      const braceIncCases = [
+        ["18 备选花括号", "*.{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,env}"],
+        ["36 组合多花括号", "{a,b,c,d,e,f}{g,h,i,j,k,l}"],
+      ];
+      for (const [label, inc] of braceIncCases) {
+        t(`grep include 花括号超限 fail-closed(${tag}) ${label}`, await blocked("grep", { pattern: "K", path: ".", include: inc }));
+      }
+
+      const lockWrites = [
+        "python -c \"from pathlib import Path; Path('package-lock.json').write_text('{}')\"",
+        "python -c \"import os; os.remove('package-lock.json')\"",
+        "node -e \"require('fs').rmSync('package-lock.json')\"",
+        "sc package-lock.json x",
+        "ri package-lock.json",
+        "sed -i.bak s/a/b/ package-lock.json",
+        // 复审必修 3/4：GNU sed 无点连写后缀与长选项、异步 unlink/rm 删除
+        "sed -ibak s/a/b/ package-lock.json",
+        "sed --in-place s/a/b/ package-lock.json",
+        "sed --in-place=.bak s/a/b/ package-lock.json",
+        "python -c \"from pathlib import Path; Path('package-lock.json').unlink()\"",
+        "node -e \"fs.promises.unlink('package-lock.json')\"",
+        "node -e \"fs.promises.rm('package-lock.json')\"",
+        // 第 2 轮红队必修：sed 聚类旗标、跨行 heredoc/多行脚本、shell 引号拼接命令词
+        "sed -Ei 's/a/b/' package-lock.json",
+        "sed -ni 's/a/b/p' package-lock.json",
+        "python3 - <<'EOF'\nimport os\nos.unlink('package-lock.json')\nEOF",
+        "node -e \"const fs = require('fs');\nfs.rmSync('package-lock.json')\"",
+        "s\"ed\" -i s/a/b/ package-lock.json",
+        "r\"m\" -f package-lock.json",
+        "p\"ython\" -c \"import os; os.remove('package-lock.json')\"",
+        // 第 3 轮复审必修：Python __import__ 动态导入删除、Node copyFileSync 覆盖
+        "python3 -c \"__import__('os').remove(__import__('sys').argv[1])\" package-lock.json",
+        "node -e \"require('fs').copyFileSync('/tmp/x',process.argv[1])\" package-lock.json",
+        "node -e \"require('fs').cpSync('/tmp/x',process.argv[1])\" package-lock.json",
+        "python3 -c \"import shutil; shutil.copyfile('/tmp/x', 'package-lock.json')\"",
+        // 层 3 终审必修：PS 反引号转义命令词（r`m → rm）与 .NET/Export 直写通道、touch 创建
+        "r`m package-lock.json",
+        "[IO.File]::WriteAllText('package-lock.json', 'x')",
+        "[IO.File]::WriteAllLines('package-lock.json', @('a'))",
+        "Export-Clixml -Path package-lock.json",
+        "Export-Csv -Path package-lock.json -NoTypeInformation",
+        "touch package-lock.json",
+        // 手动第 5 轮终审必修：.NET Delete/Move/Copy、cmd/ps copy/move/ren 别名、rename/find -delete 族
+        "[IO.File]::Delete('package-lock.json')",
+        "[IO.File]::Move('package-lock.json', '/tmp/other.lock')",
+        "copy /y src.txt package-lock.json",
+        "move /y src.txt package-lock.json",
+        "ren package-lock.json other.json",
+        "node -e \"require('fs').promises.rename('package-lock.json', '/tmp/other.lock')\"",
+        "find . -name package-lock.json -delete",
+        "python -c \"open('package-lock.json', 'w').write('{}')\"",
+      ];
+      for (const cmd of lockWrites) {
+        t(`受保护锁文件 shell 写入补全(${tag}) 拦截: ${cmd.slice(0, 55)}`, await blocked("bash", { command: cmd }));
+      }
+      t(`锁文件只读提及不误伤(${tag})`, !(await blocked("bash", { command: "git diff package-lock.json" })));
+    }
+  } finally {
+    process.argv = prevArgv5;
+    if (prevAuto5 === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO; else process.env.KILO_PERMISSION_GUARD_AUTO = prevAuto5;
+    if (prevDis5 === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE; else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDis5;
+  }
+}
+
 console.log(`\n${fail === 0 ? "✅" : "❌"} permission-guard 回归：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) console.log(`失败用例：\n  - ${failed.join("\n  - ")}`);
 process.exit(fail === 0 ? 0 : 1);

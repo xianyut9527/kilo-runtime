@@ -140,12 +140,25 @@ const PROTECTED_PATH = [
 
 // bash 写操作的判定（含 shell 重定向与常见写入器）
 const WRITE_CMD = [
-  /\bsed\b[^\n]*\s-i(\s|$)/i,
+  /\bsed\b[^\n]*(?:\s-[A-Za-z]*i(?=[\s.'"\w]|$)|\s--in-place\b)/i,
   /\b(tee|truncate|dd)\b/i,
-  /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|open\s*\(|Set-Content|Out-File|Add-Content|>)/i,
-  /\b(rm|mv|cp|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|set-content|out-file|add-content|clear-content)\b/i,
-  />>?\s*\S/,
+  /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|write_text|write_bytes|createWriteStream|copyFile(?:Sync)?|cpSync|unlink(?:Sync)?\s*\(|\.rm\s*\(|rmSync\s*\(|rename(?:Sync)?\s*\(|(?<![A-Za-z])remove\s*\(|os\.(?:unlink|rename)\s*\(|shutil\.(?:rmtree|copy\w*|move)\s*\(|open\s*\([^)\n]*,\s*(?:\w+\s*=\s*)?['"](?:[wa]|x)|Set-Content|Out-File|Add-Content|>)/i,
+  /\b(rm|mv|cp|copy|move|ren|touch|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|set-content|out-file|add-content|clear-content|sc|ri)\b/i,
+  />>?(?!\s*&)\s*\S/,
+  /\b(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines|Bytes))\s*\(|::\s*(?:Delete|Move|Copy|Replace|OpenWrite)\s*\(|\bExport-(?:Clixml|Csv)\b|\bfind\b[^\n]*\s-delete\b/i,
 ];
+// 匹配前补三种等价归一形态（不替换原串判定，只增候选）：
+// 1) flat 折叠连续空白为单空格：让 `python3 - <<'EOF'\n…os.unlink(…)\nEOF` 等 heredoc/跨行脚本可命中同一正则；
+// 2) unquoted 再去单双引号：让 `s"ed" -i`、`r"m" -f` 等 shell 引号拼接命令词在字面归一后命中；
+// 3) plain 仅去反引号（PowerShell 转义命令词 ``r`m`` → rm）；不去反斜杠，避免把路径中 `\` 拼接成新词。
+function isWriteCommand(cmd) {
+  const s = String(cmd ?? "");
+  if (!s) return false;
+  const flat = s.replace(/\s+/g, " ");
+  const unquoted = flat.replace(/["']/g, "");
+  const plain = unquoted.split("`").join("");
+  return WRITE_CMD.some((re) => re.test(s) || (flat !== s && re.test(flat)) || (unquoted !== flat && re.test(unquoted)) || (plain !== unquoted && re.test(plain)));
+}
 
 function isProtected(p) {
   return PROTECTED_PATH.some((re) => re.test(p));
@@ -194,13 +207,33 @@ function pathsInCommand(cmd) {
       if (!seen.has(t)) { seen.add(t); out.push(t); }
     }
   };
+  const inspectValue = (val, inner, splitFlag = true) => {
+    if (!val) return;
+    accept(val, inner);
+    if (splitFlag) {
+      // --flag=value / VAR=value 形态：整 token 既不是裸名也常无路径样子（`--env-file=.env`
+      // 被「路径样子」过滤丢弃 → 绕开 .env 守护，2026-12-23 查漏）。按首个 = 拆出值再判。
+      const eq = val.indexOf("=");
+      if (eq >= 0 && eq < val.length - 1) inspectValue(val.slice(eq + 1), inner, false);
+      // PowerShell 命名参数冒号形态 -Path:.env / -LiteralPath:.env（2026-12-31 pwsh 实测读取 .env 成功）。
+      const colon = /^-[A-Za-z][\w-]*:(.+)$/.exec(val);
+      if (colon) inspectValue(colon[1], inner, false);
+    }
+    // PowerShell 反引号转义路径（`.env 解码为 .env、.npmr`c 解码为 .npmrc）按 PS 转义表解码后补查一次；
+    // 只增候选不改原值。注意 `n/`t/`v 在 PowerShell 中是换行/制表/垂直制表转义，不能简单删反引号（实测验证）。
+    if (!inner && val.includes("`")) {
+      const ps = unescapePsBackticks(val);
+      if (ps && ps !== val) accept(ps, inner);
+    }
+    // 外层 shell 通配路径（Get-Content .env* / .e*，PS 下 *.npmrc 亦匹配 .npmrc）：glob 字面量自身不命中
+    // SECRET_PATH 的 $ 锚点，但展开后可读凭证；补入正则实际命中的凭证样本交由外层 SECRET_PATH 判定。
+    if (!inner && /[*?[{]/.test(val)) {
+      for (const s of pathGlobSecretSamples(val)) accept(s, inner);
+    }
+  };
   const push = (t, inner = false) => {
     if (!t) return;
-    accept(t, inner);
-    // --flag=value / VAR=value 形态：整 token 既不是裸名也常无路径样子（`--env-file=.env`
-    // 被「路径样子」过滤丢弃 → 绕开 .env 守护，2026-12-23 查漏）。按首个 = 拆出值再判。
-    const eq = t.indexOf("=");
-    if (eq >= 0 && eq < t.length - 1) accept(t.slice(eq + 1), inner);
+    inspectValue(t, inner);
   };
   const re = /"([^"]+)"|'([^']+)'|([^\s"'|;&<>()]+)/g;
   let m;
@@ -243,6 +276,9 @@ const GREP_SECRET_BASENAMES = [
   "id_rsa.pub", "id_ed25519.pub", "id_ecdsa.pub", "id_dsa.pub",
   "config", "credentials", "secring.gpg", "config.json", "credentials.db",
 ];
+// 自身即匹配 SECRET_PATH 的凭证基名样本：bash 通配路径命中任一样本即补入 cands，由 SECRET_PATH 统一复核。
+// 排除 config/config.json/credentials 等非独立命中项（它们须位于 .docker/.ssh 等目录才算 SECRET_PATH）。
+const SECRET_GLOB_SAMPLE_BASENAMES = GREP_SECRET_BASENAMES.filter((name) => SECRET_PATH.some((re) => re.test(name)));
 function grepGlobToRegExp(glob) {
   let out = "";
   for (let i = 0; i < glob.length; i++) {
@@ -268,19 +304,56 @@ function grepGlobToRegExp(glob) {
   }
   try { return new RegExp("^" + out + "$", "i"); } catch { return null; }
 }
+// 花括号展开上限 16：超限（备选 >16 或多组组合 >16）返回 null 而不是原文/前 16 截断——
+// 原文含字面 {} 无法匹配 SECRET_PATH，截断则会漏掉后半组合里的 .env，调用方须对 null fail-closed。
 function expandGlobBraces(pattern) {
   const m = /\{([^{}]*)\}/.exec(pattern);
   if (!m) return [pattern];
   const alts = m[1].split(",");
-  if (alts.length < 2 || alts.length > 16) return [pattern];
+  if (alts.length < 2) return [pattern];
+  if (alts.length > 16) return null;
   const out = [];
   for (const alt of alts) {
-    for (const rest of expandGlobBraces(pattern.slice(0, m.index) + alt + pattern.slice(m.index + m[0].length))) {
-      out.push(rest);
-      if (out.length >= 16) return out;
+    const sub = expandGlobBraces(pattern.slice(0, m.index) + alt + pattern.slice(m.index + m[0].length));
+    if (!sub) return null;
+    for (const item of sub) {
+      if (out.length >= 16) return null;
+      out.push(item);
     }
   }
   return out;
+}
+function unescapePsBackticks(text) {
+  const map: Record<string, string> = { n: "\n", r: "\r", t: "\t", v: "\v", "0": "\0", a: "\x07", b: "\b", e: "\x1b", f: "\f" };
+  const s = String(text ?? "");
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "`" && i + 1 < s.length) {
+      const next = s[i + 1];
+      out += Object.prototype.hasOwnProperty.call(map, next) ? map[next] : next;
+      i++;
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+// bash 路径 token 的 glob 通配可命中的凭证基名样本：只测基名（避免 Windows 路径反斜杠被当 glob 转义）。
+function pathGlobSecretSamples(token) {
+  const raw = String(token ?? "");
+  const base = raw.slice(Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\")) + 1);
+  if (!base || !/[*?[{]/.test(base)) return [];
+  const pats = expandGlobBraces(base);
+  if (!pats) return [".env"];
+  const hits = [];
+  for (const pat of pats) {
+    const re = grepGlobToRegExp(pat);
+    if (!re) continue;
+    for (const name of SECRET_GLOB_SAMPLE_BASENAMES) {
+      if (re.test(name) && !hits.includes(name)) hits.push(name);
+    }
+  }
+  return hits;
 }
 // glob 语法中反斜杠转义下一个字符：rg 15.1 实测 `-g '*.en\v'`、`-g '\.env'` 均命中 `.env`；
 // 检测前先反转义出等价字面形态，防止转义写法绕过基名 glob/剥通配符判定。
@@ -324,7 +397,9 @@ function grepIncludeCandidates(args) {
     }
   };
   for (const raw of positives) {
-    for (const pat of expandGlobBraces(raw)) {
+    const pats = expandGlobBraces(raw);
+    if (!pats) { out.push(".env"); continue; }
+    for (const pat of pats) {
       out.push(pat);
       inspect(pat);
       const unescaped = unescapeGlob(pat);
@@ -2399,7 +2474,7 @@ const PermissionGuardImpl = async (ctx) => {
           }
         }
         // 受保护文件 × 写操作：堵住「edit deny 被 bash 绕过」的通道
-        if (WRITE_CMD.some((re) => re.test(cmd))) {
+        if (isWriteCommand(cmd)) {
           for (const p of cands) {
             if (isProtected(p)) {
               throw new Error(
