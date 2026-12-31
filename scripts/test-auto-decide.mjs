@@ -655,6 +655,21 @@ t("null 工厂非 question 透传", eNullDis === null);
     const r2 = await hookErr(pl["tool.execute.before"], "question", args1, "");
     return r1 && r2 && calls === 2;
   });
+  await ta("D1 上下文变化后同题不复用旧裁决缓存，未变化仍命中", async () => {
+    let curRows = [{ info: { role: "user", agent: "code", model: { providerID: "openllamas", modelID: "m-main" } }, parts: [{ type: "text", text: "目标A" }] }];
+    const prompts = [];
+    const pl = await mod.AutoDecide(makeCtx(async () => ({ data: curRows })), {
+      judge: async (p) => { prompts.push(p); return '{"decisions":[{"selected":["A"]}]}'; },
+      judgeLabel: "mock-ctx",
+    });
+    const hook = pl["tool.execute.before"];
+    const r1 = await hookErr(hook, "question", args1, "ses-d1-ctx");
+    curRows = [{ info: { role: "user", agent: "code", model: { providerID: "openllamas", modelID: "m-main" } }, parts: [{ type: "text", text: "目标A 新增报错 CONTEXT_CHANGED_MARK" }] }];
+    const r2 = await hookErr(hook, "question", args1, "ses-d1-ctx");
+    const r3 = await hookErr(hook, "question", args1, "ses-d1-ctx");
+    return r1 && r2 && r3 && prompts.length === 2 &&
+      !prompts[0].includes("CONTEXT_CHANGED_MARK") && prompts[1].includes("CONTEXT_CHANGED_MARK");
+  });
 
   // 复审必修 1/2：option label 外发前脱敏但本地映射回原 label；裁决错误摘要各回显字段同样脱敏
   await ta("option label 外发脱敏且评委回传脱敏 label 时本地映射回原 label", () => {
@@ -775,8 +790,8 @@ await (async () => {
     const pw = "ZqxwAbcdEfghIjklWvrs";
     const tok = "QwerTyuiOpasdFghjklZxcv";
     const btok = "VbnmAsdfQwerZxcvHjklPo";
-    const p = bdp2(questions.slice(0, 1), `password: ${pw} token=${tok} api_key=${tok} Authorization: Bearer ${btok}`);
-    return !p.includes("Zqxw") && !p.includes("QwerTyui") && !p.includes("Vbnm") && !p.includes("HjklPo") && p.includes("***");
+    const p = bdp2(questions.slice(0, 1), `password: ${pw} token=${tok} api_key=${tok} Authorization: Bearer ${btok} https://x.invalid/p?monkey=keepme`);
+    return !p.includes("Zqxw") && !p.includes("QwerTyui") && !p.includes("Vbnm") && !p.includes("HjklPo") && p.includes("***") && p.includes("monkey=keepme");
   });
 
   await ta("外发脱敏覆盖 Authorization Basic、复合键名、含空格口令与密码是句式", () => {
@@ -789,6 +804,24 @@ await (async () => {
     const pCn = bdp2(questions.slice(0, 1), "password: 中文口令值 请确认");
     return !p.includes(basicTok) && !p.includes(cs) && !p.includes("secret pass") && !p.includes(cn) && !p.includes(rt) &&
       !p.includes("Basic ") && p.includes("***") && !pCn.includes("中文口令值") && pCn.includes("请确认");
+  });
+
+  await ta("外发脱敏覆盖 AWS SigV4/Cookie/短中文口令/URL 签名参数且不留指纹片段", () => {
+    const akid = "AKIAABCDEFGHIJKLMNOP";
+    const sig = "ZXCVBNM1234567890ZXCVBNM1234567890";
+    const sid = "supersecretcookie1234567890";
+    const csrf = "cookiecsrf1234567890";
+    const ctx = [
+      `Authorization: AWS4-HMAC-SHA256 Credential=${akid}/20261231/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=${sig}`,
+      `Cookie: sessionid=${sid}; csrftoken=${csrf}`,
+      "Set-Cookie: sid=verysecretcookievalue123; HttpOnly",
+      "密码是ab 口令为1",
+      "https://bucket.s3.amazonaws.com/x?X-Amz-Signature=deadbeefdeadbeefdeadbeefdeadbeef&X-Amz-Credential=AKIAQRSTUVWXYZ123456%2F20261231",
+    ].join("\n");
+    const p = bdp2(questions.slice(0, 1), ctx);
+    return !p.includes("AKIA") && !p.includes("ZXCV") && !p.includes("7890ZXCV") && !p.includes(sid) && !p.includes(csrf) &&
+      !p.includes("verysecretcookie") && !p.includes("密码是ab") && !p.includes("口令为1") &&
+      !p.includes("deadbeef") && !p.includes("QRSTUVWXYZ");
   });
 
   await ta("buildDecisionContext 超限截断保留首条用户原始目标而只裁尾部冗余", () => {
@@ -840,6 +873,111 @@ await (async () => {
     const nq = normalizeQuestions({ questions: [{ question: "哪组？", options: [{ label: l1 }, { label: l2 }] }] });
     const r = pjd('{"decisions":[{"selected":["sk-*** (#2)"]}]}', nq);
     return r[0].source === "judge" && r[0].selected[0] === l2;
+  });
+
+  await ta("外发脱敏覆盖 JSON/引号键口令/token/Authorization/Cookie/中文密码且全掩不吞后续字段", () => {
+    const secrets = [
+      "SuperSecretPassword123",
+      "AnotherSecretToken98765",
+      "SingleQuotedSecret456",
+      "QWxhZGRpbjpvcGVuc2VzYW1l",
+      "SuperCookieSecret999",
+      "中文秘密值XYZ",
+      "ApiKeySecretValue777",
+      "PlainKeySecret888",
+      "EscapedCookieSecret888",
+    ];
+    const samples = [
+      `{"password": "${secrets[0]}", "keep":"KEEPME123"}`,
+      `{"token":"${secrets[1]}","keep":"KEEPME123"}`,
+      `{'password': '${secrets[2]}', 'keep':'KEEPME123'}`,
+      `{"Authorization":"Basic ${secrets[3]}","keep":"KEEPME123"}`,
+      `{"cookie":"sid=${secrets[4]}; other=x","keep":"KEEPME123"}`,
+      `{"密码":"${secrets[5]}","keep":"KEEPME123"}`,
+      `{"apiKey":"${secrets[6]}","key":"${secrets[7]}","keep":"KEEPME123"}`,
+      `{"cookie":"sid=\\"${secrets[8]}\\"","keep":"KEEPME123"}`,
+    ];
+    return samples.every((s) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return secrets.every((sec) => !p.includes(sec) && !p.includes(sec.slice(0, 4))) &&
+        p.includes("***") && p.includes("keep") && p.includes("KEEPME123");
+    });
+  });
+
+  await ta("外发脱敏覆盖复数敏感键与数组/嵌套对象值且保留后续字段", () => {
+    const secrets = [
+      "hunter2hunter2", "AnotherTokSecret888",
+      "SingTokOneSecret111", "SingTokTwoSecret222",
+      "PassSecretValue111", "PassSecretValue222",
+      "SecOneValue99999", "SecTwoValue88888",
+      "KeyOneValue777777", "KeyTwoValue666666",
+      "NestedSecretValue999",
+    ];
+    const samples = [
+      `{"tokens":["${secrets[0]}","${secrets[1]}"],"keep":"KEEPME123"}`,
+      `{"token":["${secrets[2]}","${secrets[3]}"],"keep":"KEEPME123"}`,
+      `{"passwords":["${secrets[4]}","${secrets[5]}"],"keep":"KEEPME123"}`,
+      `{"secrets":["${secrets[6]}","${secrets[7]}"],"keep":"KEEPME123"}`,
+      `{"apiKeys":["${secrets[8]}","${secrets[9]}"],"keep":"KEEPME123"}`,
+      `{"cookies":["sid=${secrets[0]}","sid=${secrets[1]}"],"keep":"KEEPME123"}`,
+      `{"token":{"nested":"${secrets[10]}"},"keep":"KEEPME123"}`,
+    ];
+    return samples.every((s) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return secrets.every((sec) => !p.includes(sec) && !p.includes(sec.slice(0, 4))) &&
+        p.includes("***") && p.includes("keep") && p.includes("KEEPME123");
+    });
+  });
+
+  await ta("外发脱敏对容器内闭合符/跨行/嵌套对象/cookie 对象与 set_cookie 变体全掩不残留", () => {
+    const secrets = [
+      "Round2SecretBracket999", "Round2SecretNewline888", "Round2SecretBrace777",
+      "Round2SecretNested666", "Round2SecretMlObj555", "Round2SecretCkObj444",
+      "Round2SecretSC555", "Round2SecretNoEq666",
+    ];
+    const samples = [
+      `{"tokens":["a]b","${secrets[0]}"],"keep":"KEEPME123"}`,
+      `{"tokens": [\n"line1","${secrets[1]}"\n],"keep":"KEEPME123"}`,
+      `{"token":{"note":"a}b","value":"${secrets[2]}"},"keep":"KEEPME123"}`,
+      `{"token":{"outer":{"inner":"${secrets[3]}"}},"keep":"KEEPME123"}`,
+      `{"token":{\n"k":"${secrets[4]}"\n},"keep":"KEEPME123"}`,
+      `{"cookies":{"session":"${secrets[5]}"},"keep":"KEEPME123"}`,
+      `{"set_cookie":"session=${secrets[6]}; Path=/","keep":"KEEPME123"}`,
+      `{"set_cookie":"${secrets[7]}","keep":"KEEPME123"}`,
+    ];
+    return samples.every((s) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return secrets.every((sec) => !p.includes(sec) && !p.includes(sec.slice(0, 4))) &&
+        p.includes("***") && p.includes("keep") && p.includes("KEEPME123");
+    });
+  });
+
+  await ta("外发脱敏覆盖等号/全角冒号分隔、credential/Signature、转义引号与裸标量续词且不吞后续字段", () => {
+    const secrets = [
+      "topsecret99abc", "dXNlcjpwYXNz", "hunter2hunter2", "sigX9sigX9",
+      "sekret", "tailsecret", "singlesecret", "tailpart999",
+      "KeyWordOneSecret", "KeyWordTwoSecret", "BareKeySecretValue", "AuthKeySecretValue", "CkObjSecret777",
+    ];
+    const samples = [
+      `"password" = "${secrets[0]}"`,
+      `"Authorization"： "Basic ${secrets[1]}"`,
+      `"credential": "${secrets[2]}"`,
+      `"Signature": "${secrets[3]}"`,
+      `token: "${secrets[4]}\\"${secrets[5]}"`,
+      `'password' = 'singlesecret'`,
+      `'token' = '${secrets[6]}\\'${secrets[7]}'`,
+      `"key": ${secrets[8]} ${secrets[9]}`,
+      `key=${secrets[10]} auth_key=${secrets[11]}`,
+      `cookie: {"session":"${secrets[12]}"}`,
+    ];
+    return samples.every((s) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return secrets.every((sec) => !p.includes(sec)) && p.includes("***");
+    }) &&
+      (() => {
+        const p = bdp2(questions.slice(0, 1), "token=abc keep=KEEPME123 与 https://x.invalid/p?monkey=keepme");
+        return p.includes("KEEPME123") && p.includes("monkey=keepme") && !p.includes("=abc");
+      })();
   });
 }
 

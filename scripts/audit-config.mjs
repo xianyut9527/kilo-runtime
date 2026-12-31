@@ -259,6 +259,7 @@ const pick = (c) => {
     small: c?.small_model, subagent: c?.subagent_model, memory: c?.memory_model,
     timeout: p.timeout,
     chunkTimeout: p.chunkTimeout,
+    sseIdleTimeoutMs: p.sseIdleTimeoutMs,
     subagent_depth: c?.subagent_depth,
     compaction: c?.compaction,
     tool_output: c?.tool_output,
@@ -276,6 +277,22 @@ const routeDiff = (a, b, p = "$") => {
 };
 const drift = routeDiff(JSON.parse(pick(cfg)), JSON.parse(pick(tmpl)));
 t("R12 部署副本与模板路由逐字段一致（零漂移）", !drift, drift);
+// 2026-12-31 查漏：宿主 WLe.timeout 会把 options.chunkTimeout 映射成 streamText timeout.chunkMs，
+// 该定时器在工具执行期不解除，会把超时 bash 掐成假「User aborted」；部署副本必须已迁移到 sseIdleTimeoutMs。
+t(
+  "R12b 部署副本未残留危险键 provider.options.chunkTimeout（须用 sseIdleTimeoutMs）",
+  !("chunkTimeout" in opts),
+  "chunkTimeout" in opts ? `provider.options.chunkTimeout=${JSON.stringify(opts.chunkTimeout)}（改配 sseIdleTimeoutMs）` : "",
+);
+// 2026-12-31 第五轮查漏：不只查危险键缺位，还须校验模板与部署副本的新键均为有限正数且在
+// setTimeout 上限内（boolean/数组/字符串/超界都会在看门狗或 hx-client 里失真），并拦截模板本身残留 chunkTimeout。
+const tmplOpts = tmpl?.provider?.openllamas?.options ?? tmpl?.provider?.hx?.options ?? {};
+const validIdleMs = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 2_147_483_647;
+t(
+  "R12c 模板与部署副本 sseIdleTimeoutMs 为有限正数（≤2^31-1）且模板无 chunkTimeout 残留",
+  validIdleMs(opts.sseIdleTimeoutMs) && validIdleMs(tmplOpts.sseIdleTimeoutMs) && !("chunkTimeout" in tmplOpts),
+  `模板.sseIdleTimeoutMs=${JSON.stringify(tmplOpts.sseIdleTimeoutMs)} 部署.sseIdleTimeoutMs=${JSON.stringify(opts.sseIdleTimeoutMs)} 模板.chunkTimeout=${JSON.stringify(tmplOpts.chunkTimeout)}`,
+);
 
 const v = cfg.agent?.verify ?? {};
 t("R13 verify 座席视觉可用", (reg[String(v.model).split("/").pop()]?.modalities?.input ?? []).includes("image"), `${v.model}@${v.variant}`);

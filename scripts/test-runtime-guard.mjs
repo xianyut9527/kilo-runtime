@@ -204,6 +204,7 @@ console.log("ZERO_ERR=" + errors.join(" | "));
   });
   assert.notEqual(r1.status, 0, `ONLY 无匹配应失败：\n${r1.stdout}\n${r1.stderr}`);
   assert.match(r1.stderr, /definitely-no-such-suite-xyz/);
+  assert.match(r1.stdout, /^exit: 1$/m, "失败退出码须独占行回显，供后台工具钩子记账");
 
   // ② ONLY 真实轻量套件（显式并发 1）→ exit 0 且打印汇总行（证明主模块入口守卫在真实 CLI 下确实执行 job）
   const r2 = spawnSync(process.execPath, [runnerPath], {
@@ -213,6 +214,8 @@ console.log("ZERO_ERR=" + errors.join(" | "));
   assert.equal(r2.status, 0, `test-probe-config 应通过：\n${r2.stdout}\n${r2.stderr}`);
   assert.match(r2.stdout, /\d+ passed, \d+ failed, \d+ skipped \/ \d+ total/);
   assert.match(r2.stdout, /wall=\d+\.\ds executed=1 skipped=0 concurrency=1/);
+  assert.match(r2.stdout, /^exit: 0$/m, "成功退出码须独占行回显（background_process 无退出码字段）");
+  assert.equal(Number((r2.stdout.match(/^exit: (\d+)$/m) ?? [])[1]), r2.status, "回显退出码须与进程真实退出码一致");
 
   // ②b 未设置 KILO_TEST_CONCURRENCY 时默认并发为 4（表头与 wall 行均 concurrency=4）
   const r2DefaultConc = spawnSync(process.execPath, [runnerPath], {
@@ -318,6 +321,9 @@ if (mode === "track") {
 } else if (mode === "noisy-fail") {
   for (let i = 1; i <= 20; i++) console.log("line-" + i);
   process.exit(2);
+} else if (mode === "exit-line-fail") {
+  console.log("exit: 0");
+  process.exit(2);
 } else if (mode === "ignore-sigterm") {
   process.on("SIGTERM", () => {});
   console.log("RESULT " + label + " passed");
@@ -399,8 +405,20 @@ if (mode === "track") {
       assert.ok(entry.includes("(exit 2)"), entry);
       assert.ok(/\[\d+\/2\]/.test(entry), entry);
       assert.ok(entry.includes("省略前 8 行，共 20 行输出"), entry);
-      assert.ok(entry.includes("line-20"), entry);
+      assert.ok(entry.includes("        | line-20"), entry);
     }
+  }
+
+  // 失败尾部含子输出独占 `exit: 0` 行：必须加 `| ` 前缀，避免 QG exitCodeOf 误读子输出退出码
+  {
+    const logs = [];
+    const results = await runJobs([
+      { label: "exit-line-fail", cwd: tmpJobsDir, args: [script, "exit-line-fail", "0", "exit-line-fail"], timeoutMs: 10000 },
+    ], { node: process.execPath, concurrency: 1, env: process.env, log: (line) => logs.push(String(line)) });
+    assert.equal(results[0].pass, false);
+    const entry = logs.find((l) => l.includes("  FAIL  ")) ?? "";
+    assert.ok(entry.includes("        | exit: 0"), entry);
+    assert.ok(!/^\s*exit: 0\s*$/m.test(entry), entry);
   }
 
   // 非零退出码 job 判 FAIL

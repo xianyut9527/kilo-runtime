@@ -1,4 +1,4 @@
-// kilo-build: src-sha256=b2763eb7a28903487c9c82dcccaa5c4a9e62a8dec7c9396ff46e2fcc20636d03
+// kilo-build: src-sha256=c7bf4c849cf6dad7536e15e389f82e11c78e89fbfb644df3536e638bdae9b502
 // kilo-build: esbuild=0.25.12
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
@@ -29961,7 +29961,7 @@ function createHxFailover(options) {
   if (failoverOpts?.nested === true || Array.isArray(failoverOpts?.nested)) {
     throw new Error("\u7981\u6B62\u5D4C\u5957 failover \u914D\u7F6E\uFF08legacy \u8BED\u4E49\uFF0C\u9632\u5FAA\u73AF\u4F9D\u8D56\uFF09");
   }
-  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel", "sseGuard"];
+  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "sseIdleTimeoutMs", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel", "sseGuard"];
   const reasoningEcho = options?.reasoningEcho === true;
   const compactionEffort = typeof options?.compactionEffort === "string" && options.compactionEffort.trim() ? options.compactionEffort.trim() : null;
   const gateCfg = options?.reasoningGate === true ? {} : options?.reasoningGate && typeof options.reasoningGate === "object" ? options.reasoningGate : null;
@@ -29988,7 +29988,12 @@ function createHxFailover(options) {
   const noticeCooldownMs = Number(failoverOpts?.noticeCooldownMs) > 0 ? Number(failoverOpts.noticeCooldownMs) : Math.max(cooldownMs, DEFAULT_NOTICE_COOLDOWN_MS);
   const noticeDedup = /* @__PURE__ */ new Map();
   const overloadBackoffMs = Array.isArray(failoverOpts?.overloadBackoffMs) && failoverOpts.overloadBackoffMs.every((n) => Number.isFinite(n) && n >= 0) ? failoverOpts.overloadBackoffMs : OVERLOAD_BACKOFF_MS;
-  const chunkTimeoutMs = Number(options?.chunkTimeout) > 0 ? Number(options.chunkTimeout) : 0;
+  const validWatchdogMs = (v) => {
+    if (typeof v !== "number" && typeof v !== "string") return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 && n <= 2147483647 ? n : 0;
+  };
+  const chunkTimeoutMs = validWatchdogMs(options?.sseIdleTimeoutMs) || validWatchdogMs(options?.chunkTimeout);
   const provider = createOpenAICompatible(sdkOptions);
   async function withFailover(modelId, run, callOptions) {
     const chain = chainOf(options, modelId);

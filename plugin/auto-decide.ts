@@ -40,23 +40,88 @@ function clipToChars(text, limit, tail = false) {
 
 // 外发裁决 prompt 前统一脱敏（复用 memory-store 纯函数脱敏 + Bearer/GitHub/Slack token、通用 URL userinfo
 // 与 URL 编码 query 密钥）。只用于送模型的文本与回显的错误摘要，不改本地 label 匹配用的原始结构。
+// 引号敏感键的值终点扫描：支持含转义的引号串、跨行且字符串内可含 ]/} 的多层配平容器 [...]/{...}、裸标量。
+// 只消费值自身区间（遇换行的未闭合引号止于行尾），既不因字符串内闭合符提前截断泄露余下元素，也不越过逗号吞后续字段。
+function quotedSensitiveValueEnd(s, from) {
+  let i = from;
+  while (i < s.length && /\s/.test(s[i])) i++;
+  if (i >= s.length) return -1;
+  const c = s[i];
+  if (c === '"' || c === "'") {
+    const nl = s.indexOf("\n", i);
+    const max = nl < 0 ? s.length : nl;
+    for (let j = i + 1; j < max; j++) {
+      if (s[j] === "\\") { j++; continue; }
+      if (s[j] === c) return j + 1;
+    }
+    return max;
+  }
+  if (c === "[" || c === "{") {
+    const stack = [c === "[" ? "]" : "}"];
+    let quote = "";
+    let j = i + 1;
+    while (j < s.length && stack.length) {
+      const ch = s[j];
+      if (quote) {
+        if (ch === "\\") { j += 2; continue; }
+        if (ch === quote) quote = "";
+        j++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; j++; continue; }
+      if (ch === "[") stack.push("]");
+      else if (ch === "{") stack.push("}");
+      else if (ch === "]" || ch === "}") {
+        if (stack[stack.length - 1] !== ch) return j + 1;
+        stack.pop();
+      }
+      j++;
+    }
+    return j;
+  }
+  // 裸标量值可含空格续词（如 "key": abc def），但遇逗号/分号/括号/CJK/换行、URL 或下一个 key= 字段即止。
+  const m = /^[^\s,;，。；}\]\n]+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])[^\s,;，。；、\u4e00-\u9fff\n]+)*/.exec(s.slice(i));
+  return i + (m ? m[0].length : 0);
+}
+
+function redactQuotedFields(text) {
+  const s = String(text ?? "");
+  const re = /(["'])((?:set[-_])?cookies?|authorization|credentials?|signatures?|[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?keys?|[A-Za-z0-9_-]+[_-]keys?|keys?|密码|口令)\1\s*[:=：]\s*/gi;
+  let out = "";
+  let last = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    const end = quotedSensitiveValueEnd(s, m.index + m[0].length);
+    if (end <= m.index + m[0].length) continue;
+    out += s.slice(last, m.index) + `${m[1]}${m[2]}${m[1]}: *** `;
+    last = end;
+    re.lastIndex = end;
+  }
+  return out + s.slice(last);
+}
+
 function redactOutbound(text) {
   // redactSecrets 的通用键值/Authorization 规则走 maskValue（保留首 4 尾 2）且先于本层 Bearer 规则执行，
   // 会把 Bearer *** 与长口令截成首 4 尾 2 片段；外发给网关评委前先把口令类键值与 Bearer 整值全掩。
-  const pre = String(text ?? "")
+  // 引号包裹的 JSON/JS 键先按完整值区间替换为 `键: *** `（尾部空格作分隔，防随后 redactSecrets 的 \S+ 越过逗号吞后续字段）。
+  const pre = redactQuotedFields(text)
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer ***")
-    // Authorization 值可带 scheme（Basic/Digest/Negotiate 等），scheme 后的凭据 token 与值须一并整段掩码。
-    .replace(/(authorization\s*[:=：]\s*)(?:(?:basic|bearer|digest|token|negotiate|ntlm)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;，。；]+)/gi, "$1***")
-    // 键名支持复合形态（client_secret/refresh_token/aws_secret_access_key 等）；未加引号值可含 ASCII 空格续词
-    // （password: my secret），但遇到下一个键值/中文/标点即止；仅接受 : = ： 分隔，避免把 "token economy" 散文误掩。
-    .replace(/(?<![A-Za-z0-9_])([A-Za-z0-9_-]*(?:(?:passw(?:or)?d|pwd|secret|token)|(?:api|secret|private|access|signing|encryption)[_-]?key))(?![A-Za-z0-9])\s*[:=：]\s*("[^"]*"|'[^']*'|[^\s,;，。；、]+(?:\s+(?![A-Za-z0-9_-]*(?:passw|pwd|secret|token|key)[A-Za-z0-9_-]*\s*[:=：])[^\s,;，。；、\u4e00-\u9fff]+)*)/gi, "$1 ***")
-    // 中文口令句式补齐“是/为”与无空格形态（密码是abc）。
-    .replace(/(密码|口令)(?:\s*(?:[:：=]|是|为)\s*|\s+)("[^"]*"|'[^']*'|[^\s，。；、]{3,})/g, "$1 ***");
+    // Authorization 值可带 scheme（Basic/Digest/Negotiate/AWS4-HMAC-SHA256 等），scheme 后的凭据 token 与值须一并整段掩码。
+    .replace(/(authorization\s*[:=：]\s*)(?:(?:basic|bearer|digest|token|negotiate|ntlm|aws4[-_]?hmac[-_]?sha256)\s+)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；]+)/gi, "$1***")
+    // AWS SigV4 的 Credential/Signature 参数与 Cookie/Set-Cookie 各 pair 值整段掩码（不允许保留首4尾2指纹）。
+    .replace(/\b(Signature\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
+    .replace(/\b(Credential\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
+    .replace(/\b((?:set[-_])?cookies?\s*[:=：]\s*)([^\r\n]*)/gi, (m, p, v) =>
+      /^\s*[[{]/.test(v) ? `${p}***` : p + v.replace(/([A-Za-z0-9_.-]+=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;\s,，。；)"']+)/g, "$1***"))
+    // 键名支持复合形态（client_secret/refresh_token/aws_secret_access_key/auth_key/裸 key 等）；未加引号值可含 ASCII 空格续词
+    // （password: my secret），但遇到下一个 key=/key: 字段、URL、CJK 或标点即止；仅接受 : = ： 分隔，避免把 "token economy" 散文误掩。
+    .replace(/(?<![A-Za-z0-9_])((?:[A-Za-z0-9_-]*(?:(?:passw(?:or)?d|pwd|secret|token)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?key)|[A-Za-z0-9_-]+[_-]key|key))(?![A-Za-z0-9])\s*[:=：]\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；、]+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])[^\s,;，。；、\u4e00-\u9fff]+)*)/gi, "$1 ***")
+    // 中文口令句式补齐“是/为”、无空格短值（密码是ab）与含空格英文短语（密码: my secret pass）。
+    .replace(/(密码|口令)(?:\s*(?:[:：=]|是|为)\s*|\s+)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；、]+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])[^\s,;，。；、\u4e00-\u9fff]+)*)/g, "$1 ***");
   return redactSecrets(pre)
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "***")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "***")
     .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s]+)@/gi, "$1***:***@")
-    .replace(/([?&](?:token|key|secret|api[_-]?key|access[_-]?token|password)(?:=|%3d))([^&\s"']+)/gi, "$1***");
+    .replace(/([?&](?:(?:[A-Za-z0-9_.-]*[-_.])?(?:token|key|secret|signature|credential|password))(?:=|%3d))([^&\s"']+)/gi, "$1***");
 }
 
 // 压平换行/控制字符：防止评委 reason/answer 或上游错误文本伪造 tool error 中的新行/伪系统指令。
@@ -588,12 +653,13 @@ async function AutoDecideImpl(ctx: any = {}, options: any = {}) {
           }
         }
 
-        // 缓存只在「已确认可路由裁决路径」且 sessionID 非空时读写，键纳入网关/模型路由/single pin 指纹；
+        // 缓存只在「已确认可路由裁决路径」且 sessionID 非空时读写，键纳入网关/模型路由/single pin 指纹与
+        // 脱敏后上下文快照（执行报错/新增消息后同题须按新上下文重裁，不能复用过时决定）；
         // 命中前已重读消息并完成 single 与模型计划解析——杜绝会话切到非网关 single、换钉扎模型或改裁决配置后
         // 仍抛旧多模型裁决，也杜绝空 sessionID 跨会话共用缓存。
         const canCache = Boolean(sessionID && judgeCall && routeKey);
         const cacheKey = canCache
-          ? sessionID + "|" + routeKey + "|" + JSON.stringify(questions.map((q) => [q.question, q.header, q.options.map((o) => [o.label, o.description]), q.multiple, q.default]))
+          ? JSON.stringify([sessionID, routeKey, context, questions.map((q) => [q.question, q.header, q.options.map((o) => [o.label, o.description]), q.multiple, q.default])])
           : "";
         if (canCache) {
           const hit = cache.get(cacheKey);

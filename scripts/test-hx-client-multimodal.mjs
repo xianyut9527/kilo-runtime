@@ -165,15 +165,27 @@ try {
 
   // 超时归一单点（timeoutsOf/attemptOnce/ask 共用）：`Number(x) > 0` 会放行 Infinity 与 >2^31-1 的值，
   // setTimeout 溢出成 1ms → 请求必然被「总时长超过 Infinityms」立即中止。
-  t("positiveTimeoutMs: 有限正数/数字串原样，Infinity/超界/NaN/负数/0 回落兜底", () => {
+  t("positiveTimeoutMs: 有限正数/数字串原样，boolean/数组/null/Infinity/超界/NaN/负数/0 回落兜底", () => {
     const { positiveTimeoutMs, timeoutsOf } = hxMod;
     if (typeof positiveTimeoutMs !== "function") return false;
     const bad = timeoutsOf({ timeout: Infinity, chunkTimeout: 2_147_483_648 });
     return positiveTimeoutMs(1000, 7) === 1000 && positiveTimeoutMs("1000", 7) === 1000 &&
       positiveTimeoutMs(2_147_483_647, 7) === 2_147_483_647 &&
+      positiveTimeoutMs(true, 7) === 7 && positiveTimeoutMs(false, 7) === 7 &&
+      positiveTimeoutMs([1000], 7) === 7 && positiveTimeoutMs(null, 7) === 7 &&
       positiveTimeoutMs(Infinity, 7) === 7 && positiveTimeoutMs(2_147_483_648, 7) === 7 &&
       positiveTimeoutMs(NaN, 7) === 7 && positiveTimeoutMs(-1, 7) === 7 && positiveTimeoutMs(0, 7) === 7 &&
       Number.isFinite(bad.timeoutMs) && bad.timeoutMs > 0 && Number.isFinite(bad.idleMs) && bad.idleMs > 0;
+  });
+  t("timeoutsOf: sseIdleTimeoutMs 优先于旧键 chunkTimeout，非法值（含 boolean/数组）回退旧键再回兜底", () => {
+    const { timeoutsOf, FALLBACK_CHUNK_TIMEOUT_MS } = hxMod;
+    return timeoutsOf({ sseIdleTimeoutMs: 180000, chunkTimeout: 5000 }).idleMs === 180000 &&
+      timeoutsOf({ sseIdleTimeoutMs: Infinity, chunkTimeout: 5000 }).idleMs === 5000 &&
+      timeoutsOf({ sseIdleTimeoutMs: 0, chunkTimeout: 5000 }).idleMs === 5000 &&
+      timeoutsOf({ sseIdleTimeoutMs: true, chunkTimeout: 5000 }).idleMs === 5000 &&
+      timeoutsOf({ sseIdleTimeoutMs: [180000] }).idleMs === FALLBACK_CHUNK_TIMEOUT_MS &&
+      timeoutsOf({ chunkTimeout: 5000 }).idleMs === 5000 &&
+      timeoutsOf({ sseIdleTimeoutMs: -1, chunkTimeout: NaN }).idleMs === FALLBACK_CHUNK_TIMEOUT_MS;
   });
   const aInfinity = await askOnce({ timeoutMs: Infinity, idleMs: Infinity });
   t("ask: timeoutMs/idleMs=Infinity 不再溢出成 1ms 立即超时（回落兜底后正常收流）",

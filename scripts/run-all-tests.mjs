@@ -222,7 +222,9 @@ export async function runJobs(jobs = [], options = {}) {
     const all = nonEmptyLines(r.output);
     const tail = all.slice(-12);
     if (all.length > tail.length) lines.push(`        …（省略前 ${all.length - tail.length} 行，共 ${all.length} 行输出）`);
-    tail.forEach((l) => lines.push(`        ${l}`));
+    // 失败尾部加 `| ` 前缀：子套件输出里的独占 `exit: N` 行不会再被 QG exitCodeOf 当成
+    // 本 runner 的退出码（main 收尾打印的 `exit: N` 才是唯一可匹配行）。
+    tail.forEach((l) => lines.push(`        | ${l}`));
     log(lines.join("\n"));
   };
 
@@ -391,13 +393,22 @@ function entryLooksLikeSelf() {
 }
 
 if (isMainModule()) {
+  let exitCode = 1;
   try {
-    await main();
+    exitCode = await main();
+    // 非法返回（非整数/负数/>255）一律按失败 1 处理，不信任 process.exitCode，保证打印值与真实退出码一致。
+    if (!Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) exitCode = 1;
   } catch (e) {
     console.error(String(e?.stack ?? e));
-    process.exitCode = 1;
+    exitCode = 1;
   }
+  // 2026-12-31：background_process 等异步工具钩子不向质量门禁回传数值退出码，长套件只能后台跑时
+  // QG 账本无法证明「跑赢」。此处打印独占行真实退出码（与 main 失败计数/进程退出码一致，非遮蔽），
+  // 供 QG exitCodeOf 文本契约记账。
+  console.log(`exit: ${exitCode}`);
+  process.exitCode = exitCode;
 } else if (entryLooksLikeSelf()) {
   console.error(`[run-all-tests] 入口判定失败：argv[1]=${JSON.stringify(process.argv[1])} 指向本入口脚本却无法与模块路径对齐，拒绝静默 exit 0（未执行任何测试）。请直接运行 \`node scripts/run-all-tests.mjs\`。`);
+  console.log("exit: 1");
   process.exitCode = 1;
 }

@@ -12,7 +12,8 @@
 
 ## 性能与本地优先
 - 合并无依赖操作，独立检索并行；禁止碎片式侦察/汇报。等待后台任务用 `background_process`（monitor 等待输出）或 bash 阻塞命令并加大 `timeout`（内置工具说明提到的 `schedule_wakeup` 默认已禁用，勿调用）；**禁止裸 `Start-Sleep`/轮询**。
-- 时延实证口径：模型步墙钟=前段 TTFT（avg~9.6s，>80k prompt 约 10.4s）+解码段（avg~9.9s），勿只看 step.elapsed 漏算一半。约束自身子代理扇出与审查叠加：在途模型请求≥4 时 TTFT 升至 15–21s，且易触账号 10 并发上限 overload 重试。
+- 时延实证口径（2026-12-31 part 原始时间戳核实）：`step-start.time.start`（≈`sf.time.start`）= 首模型事件即 TTFT 终点；最后非 tool part `time.end`（text/reasoning）= 解码终点；`tool.state.time.start` = 工具执行起点；`sf.time.end` ≈ `m.time.completed` = **全部工具执行完之后**（`sf.metrics.generation` 分母含工具时间，不能当纯解码速率）。last24h 干净 TTFT：kimi-k3.2-flash@max avg 5.71s（p50 5.51）、deepseek-1214@max avg 6.49s；2d 均值被图片炸弹会话（payload 15–18MB）拉高。约束子代理扇出与审查叠加：在途请求≥4 时 TTFT 升至 15–21s，易触账号 10 并发上限 fallback。
+- **禁在 `provider.openllamas.options.chunkTimeout` 配空闲超时**：宿主 `WLe.timeout` 把它映射成 AI SDK `streamText({timeout:{chunkMs}})`，chunk 定时器只在流尾 `flush` 清除、**工具执行期间持续走时**，会把超过时长的 bash 在阈值+~0.3s 掐死且伪装成 `<shell_metadata>User aborted the command`（`status=completed`，`timeout` 入参无效）。主链/moa/dual_review 空闲超时统一用 `sseIdleTimeoutMs`（由 `hx-failover` `withChunkWatchdog` 与 `lib/hx-client.ts` `timeoutsOf` 消费，流结束即解除）。
 - 少用 npx，优先 `node_modules/.bin` 或 `node script.mjs`。长输出先落盘再提取，不整段灌入上下文。
 - **同一文件同一会话最多 `read` 1 次**：需要更多用 `offset`/`limit` 只读新增区间，先 `grep` 定位行号再读区间，引用 `file:line` 不重读全文；实测 7d 4084 次 read 中 64.5% 是同文件重复读（`quality-gate.ts` 单会话 118 次）。
 - 文件、图片、日志、PDF、批量数据先由确定性工具去重、归一、裁剪/压缩、过滤、聚合，只上送当前决策必需的定稿与证据；禁止重复全量上送和无修正重试，细节判断保留原图/原分辨率局部证据。

@@ -795,10 +795,12 @@
       "npm": "__KILO_CONFIG_URL__/provider/hx-failover",
       "options": {
         "baseURL": "https://openllamas.com/v1",
-        // 仅限 moa/dual_review；主链路超时由 chunkTimeout 控制。
+        // 仅限 moa/dual_review 总时长与主链路 fetch 头超时；主链路流空闲由 sseIdleTimeoutMs 看门狗控制。
         "timeout": 300000,
         // 流式空闲看门狗，也用作 moa/dual_review 的首字节/空闲超时。
-        "chunkTimeout": 180000,
+        // 禁改回 chunkTimeout：宿主 WLe.timeout 会把它映射成 streamText timeout.chunkMs，
+        // 该定时器在工具执行期不解除，会把超过时长的 bash 等工具掐成假「User aborted」（2026-12-31 实弹实证）。
+        "sseIdleTimeoutMs": 180000,
         // 为缺失 reasoning_content 的 assistant 历史补空串，防上游 400。
         "reasoningEcho": true,
         // 推理打满输出预算时，扩预算并降档自动重试一次。

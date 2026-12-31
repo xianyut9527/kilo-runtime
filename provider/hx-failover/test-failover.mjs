@@ -202,6 +202,55 @@ console.log("");
 console.log("watchdog elapsed(ms):", wdElapsed);
 console.log("PASS watchdog-fires         :", Boolean(wdError) && /chunkTimeout/.test(String(wdError?.message)) && wdElapsed < 5000);
 
+// ── 回归 3a：sseIdleTimeoutMs 优先于旧键 chunkTimeout（2026-12-31 180.4s 误杀 bash 专项）──
+// 模板改配 sseIdleTimeoutMs 以避开宿主 WLe.timeout 的 streamText timeout.chunkMs 工具期误杀；
+// 包内看门狗必须读新键且优先于兼容旧键 chunkTimeout，同时继续产出可重试的看门狗错误。
+// 注意：下方双键并写仅为测试「新键优先」组合，禁止抄入生产配置（生产写 chunkTimeout 会被
+// 宿主 WLe.timeout 映射成 streamText timeout.chunkMs，工具执行期误杀长 bash）。
+{
+  const p3a = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+    fetch: fakeFetch3, sseIdleTimeoutMs: 200, chunkTimeout: 60000,
+    failover: { chain: { models: [] } },
+  });
+  let wdErr3a = null;
+  const t3a0 = Date.now();
+  const keep3a = setInterval(() => {}, 100);
+  try {
+    const { stream } = await p3a.languageModel("sse-idle-key-model").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+      includeRawChunks: false,
+    });
+    for await (const _ of stream) { /* 不应收到任何数据 */ }
+  } catch (e) { wdErr3a = e; }
+  clearInterval(keep3a);
+  const el3a = Date.now() - t3a0;
+  console.log("PASS watchdog-sseIdleTimeoutMs :", Boolean(wdErr3a) && /chunkTimeout 看门狗/.test(String(wdErr3a?.message)) && el3a >= 150 && el3a < 2000);
+}
+
+// ── 回归 3a2：boolean/数组等非 number/数字字符串不得经 Number(true)=1 强转成 1ms 看门狗（第五轮）──
+// 非法新键应视为无效并回退旧键 chunkTimeout=200（而不是 1ms 立即误杀），同时保留可重试文案。
+{
+  const p3a2 = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+    fetch: fakeFetch3, sseIdleTimeoutMs: true, chunkTimeout: 200,
+    failover: { chain: { models: [] } },
+  });
+  let wdErr3a2 = null;
+  const t3a2_0 = Date.now();
+  const keep3a2 = setInterval(() => {}, 100);
+  try {
+    const { stream } = await p3a2.languageModel("sse-idle-bad-type-model").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+      includeRawChunks: false,
+    });
+    for await (const _ of stream) { /* 不应收到任何数据 */ }
+  } catch (e) { wdErr3a2 = e; }
+  clearInterval(keep3a2);
+  const el3a2 = Date.now() - t3a2_0;
+  console.log("PASS watchdog-invalid-type-fallback :", Boolean(wdErr3a2) && /chunkTimeout 看门狗/.test(String(wdErr3a2?.message)) && el3a2 >= 150 && el3a2 < 2000);
+}
+
 // ── 回归 3b：看门狗防幽灵 timer（2026-10-01 「Tool execution aborted」专项 P0）──
 // 事故形态：流正常完成后 timer 未解除，一个 chunkTimeout 周期后对已终态的流
 // 补刀（事故链中表现为 watchBill 双触发/会话树被 180s 掐死）。修复后 timer 幂等

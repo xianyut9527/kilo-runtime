@@ -169,6 +169,47 @@ try {
   assert.match(timeoutDrift.stdout, /FAIL R12 .*\$\.timeout/);
   cfg.provider.openllamas.options.timeout = originalTimeout;
 
+  const originalIdle = cfg.provider.openllamas.options.sseIdleTimeoutMs;
+  assert.ok(typeof originalIdle === "number" && Number.isFinite(originalIdle) && originalIdle > 0 && originalIdle <= 2_147_483_647,
+    "template must configure finite positive sseIdleTimeoutMs (not chunkTimeout)");
+  assert.equal(cfg.provider.openllamas.options.chunkTimeout, undefined, "template must not set chunkTimeout");
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle + 1;
+  write();
+  const idleDrift = run();
+  assert.equal(idleDrift.status, 1, idleDrift.stdout);
+  assert.match(idleDrift.stdout, /FAIL R12 .*\$\.sseIdleTimeoutMs/);
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle;
+
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = true;
+  write();
+  const badIdleType = run();
+  assert.equal(badIdleType.status, 1, badIdleType.stdout);
+  assert.match(badIdleType.stdout, /FAIL R12c .*部署\.sseIdleTimeoutMs=true/);
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle;
+
+  // R12 三态（2026-12-31 查漏）：新键-only 为 clean 基线（上方已断言）；旧键-only 与双键并存
+  // 都必须 FAIL——既触发 R12 漂移（chunkTimeout 残留 + 新键缺失），也被 R12b 点名危险键，
+  // R12c 同时校验新键为有限正数且模板无 chunkTimeout 残留。
+  delete cfg.provider.openllamas.options.sseIdleTimeoutMs;
+  cfg.provider.openllamas.options.chunkTimeout = originalIdle;
+  write();
+  const legacyIdle = run();
+  assert.equal(legacyIdle.status, 1, legacyIdle.stdout);
+  assert.match(legacyIdle.stdout, /FAIL R12 .*\$\.chunkTimeout/);
+  assert.match(legacyIdle.stdout, /FAIL R12b .*provider\.options\.chunkTimeout=\d+/);
+  assert.match(legacyIdle.stdout, /FAIL R12c /);
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle;
+  write();
+  const bothIdle = run();
+  assert.equal(bothIdle.status, 1, bothIdle.stdout);
+  assert.match(bothIdle.stdout, /FAIL R12 .*\$\.chunkTimeout/);
+  assert.match(bothIdle.stdout, /FAIL R12b .*provider\.options\.chunkTimeout=\d+/);
+  delete cfg.provider.openllamas.options.chunkTimeout;
+  write();
+  const restoredIdle = run();
+  assert.equal(restoredIdle.status, 0, `restored clean idle baseline must pass:\n${restoredIdle.stdout}\n${restoredIdle.stderr}`);
+  assert.match(restoredIdle.stdout, /PASS R12c /);
+
   const originalPerspectives = cfg.provider.openllamas.options.moa.perspectives;
   cfg.provider.openllamas.options.moa.perspectives = [];
   write();

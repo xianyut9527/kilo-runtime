@@ -3159,6 +3159,229 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
       }
     }
     t("终审三轮: cargo +toolchain/--color 与 composer -d 及 del/erase/rd/rmdir/copy/move 逐别名逗号数组覆盖", r3LockOk);
+
+    // 第 4 轮复审：Start-Process/eval 载体、wrapper 链后的 PS 别名/逗号数组、Node/Python/Ruby 写原语遗漏。
+    const r4Read = [
+      "Start-Process pwsh -ArgumentList '-NoProfile -Command Get-Content .env'",
+      "Start-Process powershell -ArgumentList '-Command Get-Content .env'",
+      "Start-Process pwsh -FilePath pwsh -ArgumentList '-Command Get-Content .env'",
+      "Start-Process -WindowStyle Hidden pwsh -ArgumentList '-Command Get-Content .env'",
+      "eval 'cat .env'",
+      "bash -c \"eval 'cat .env'\"",
+      "sudo Get-Content .env,foo",
+      "env X=1 Get-Content .env,foo",
+    ];
+    t("终审四轮: Start-Process/eval/带包装器逗号数组凭证读取非静默放行",
+      (await Promise.all(r4Read.map(credBlockedOrNativeAsk))).every(Boolean));
+
+    const r4Write = [
+      "Start-Process pwsh -ArgumentList '-Command ni package-lock.json'",
+      "Start-Process pwsh -FilePath pwsh -ArgumentList '-Command ac package-lock.json x'",
+      "Start-Process -WindowStyle Hidden pwsh -ArgumentList '-Command ni package-lock.json'",
+      "sudo ni package-lock.json", "env X=1 ac package-lock.json x", "nohup ac package-lock.json x",
+      "sudo Set-Content package-lock.json,foo x", "env X=1 Set-Content -Path package-lock.json,foo x",
+      "node -e \"require('fs').openSync('package-lock.json','w')\"",
+      "node -e \"require('fs').truncateSync('package-lock.json',0)\"",
+      "node -e \"require('fs').rmdirSync('package-lock.json')\"",
+      "python -c \"import os; os.replace('x','package-lock.json')\"",
+      "python -c \"from pathlib import Path; Path('x').replace('package-lock.json')\"",
+      "ruby -e \"File.write('package-lock.json','')\"",
+      "ruby -e \"require 'fileutils'; FileUtils.rm_rf('package-lock.json')\"",
+      "ruby -e \"require 'fileutils'; FileUtils.cp('x','package-lock.json')\"",
+    ];
+    t("终审四轮: Start-Process/wrapper PS 别名与 Node/Python/Ruby 写原语遗漏双模式硬拦",
+      (await Promise.all(r4Write.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a !== "" && b !== "";
+      }))).every(Boolean));
+
+    const r4Benign = [
+      "Start-Process pwsh -ArgumentList '-NoProfile -Command Get-Date'",
+      "eval 'echo hi'",
+      "ruby -e \"puts File.read('package-lock.json')\"",
+      "node -e \"require('fs').readFileSync('package-lock.json')\"",
+      "python -c \"from pathlib import Path; print(Path('package-lock.json').read_text().replace('a','b'))\"",
+      "node -e \"console.log(s.truncate(5), require('fs').readFileSync('package-lock.json'))\"",
+      "sudo Set-Content note.txt,foo 'a,.env'",
+    ];
+    t("终审四轮: Start-Process/eval/只读代码/包装写非敏感内容双模式不误伤",
+      (await Promise.all(r4Benign.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a === "" && b === "";
+      }))).every(Boolean));
+
+    // 第 5 轮复审：Start-Process -ArgumentList 数组 @(...) / 括号 (...) 载荷在括号处被切段而散出；
+    // open('r+')、os.open O_* 写旗标、Path.open 写模式及 -Encoding 值后的首位置逗号 Path。
+    const r5Read = [
+      "Start-Process pwsh -ArgumentList @('-Command','Get-Content .env')",
+      "Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', 'Get-Content .env')",
+      "Start-Process pwsh -ArgumentList ('-Command Get-Content .env')",
+      "saps pwsh -Args @('-Command', 'Get-Content .env')",
+      "Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList ('-NoProfile','-Command Get-Content .env')",
+      "Start-Process -ArgumentList @('-Command','Get-Content .env') -FilePath pwsh",
+      "Start-Process -ArgumentList '-Command Get-Content .env' pwsh",
+    ];
+    t("终审五轮: Start-Process 数组/括号 -ArgumentList 内层凭证读取非静默放行",
+      (await Promise.all(r5Read.map(credBlockedOrNativeAsk))).every(Boolean));
+
+    const r5Write = [
+      "saps pwsh -Args @('-Command','ni package-lock.json')",
+      "Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', 'ni package-lock.json')",
+      "Start-Process pwsh -ArgumentList ('-Command ni package-lock.json')",
+      "Start-Process -WindowStyle Hidden pwsh -ArgumentList @('-Command', 'Add-Content package-lock.json x')",
+      "Start-Process -ArgumentList @('-Command','ni package-lock.json') -FilePath pwsh",
+      "Start-Process -ArgumentList '-Command ni package-lock.json' -FilePath pwsh -WorkingDirectory C:\\",
+      "Start-Process -ArgumentList @('-Command','ni package-lock.json') -Wait -FilePath pwsh",
+      "Remove-Item -LiteralPath:package-lock.json",
+      "Copy-Item src -Destination package-lock.json",
+      "Copy-Item a.txt -Destination:package-lock.json",
+      "Move-Item note.txt -Destination package-lock.json",
+      "node -e \"require('fs').openSync('package-lock.json','r+')\"",
+      "python -c \"import os; fd=os.open('package-lock.json', os.O_WRONLY|os.O_TRUNC)\"",
+      "python -c \"from pathlib import Path; Path('package-lock.json').open('w')\"",
+      "python -c \"from pathlib import Path; Path('package-lock.json').open(mode='a')\"",
+      "Set-Content -Encoding utf8 package-lock.json,foo x",
+      "Add-Content -Encoding UTF8 package-lock.json,bar x",
+      "Remove-Item -Force package-lock.json,foo",
+    ];
+    t("终审五轮: Start-Process 数组写锁文件与 open r+/os.open/Path.open/带值旗标后逗号 Path 双模式硬拦",
+      (await Promise.all(r5Write.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a !== "" && b !== "";
+      }))).every(Boolean));
+
+    const r5Benign = [
+      "python -c \"import os; print(os.open('package-lock.json', os.O_RDONLY))\"",
+      "python -c \"from pathlib import Path; print(Path('package-lock.json').open('r').read())\"",
+      "node -e \"require('fs').openSync('package-lock.json','r')\"",
+      "Set-Content -Value 'a,.env' note.txt",
+      "New-Item -ItemType File -Path note.txt",
+      "Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', 'Get-Date')",
+      "Copy-Item note1.txt -Destination note2.txt",
+      "Remove-Item -LiteralPath:note1.txt",
+    ];
+    t("终审五轮: 只读 open/Path.open/命名旗标值含逗号与良性数组载荷双模式不误伤",
+      (await Promise.all(r5Benign.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a === "" && b === "";
+      }))).every(Boolean));
+    t("终审五轮: -LiteralPath: / -Destination: 冒号附着写 .env 非静默放行",
+      (await Promise.all([
+        "Remove-Item -LiteralPath:.env",
+        "Copy-Item a.txt -Destination:.env",
+      ].map(credBlockedOrNativeAsk))).every(Boolean));
+
+    // 层3复审：Path('x') 先赋给变量/带 pathlib. 前缀再经同一变量调用写方法或写模式 open，同样改写锁文件。
+    const r6PathAliasWrite = [
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); p.replace('x')\"",
+      "python -c \"from pathlib import Path; p=Path('x'); p.replace('package-lock.json')\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); p.unlink()\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); p.open('w').write('x')\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); p.open(mode='a')\"",
+      "python -c \"import pathlib; q = pathlib.Path('package-lock.json'); q.touch()\"",
+      "python -c \"import os, pathlib as pl; q = pl.Path('package-lock.json'); q.unlink()\"",
+      "python -c \"from pathlib import Path as P; P('package-lock.json').touch()\"",
+    ];
+    t("层3复审: Path 赋值变量写方法/写模式 open 改写锁文件双模式硬拦",
+      (await Promise.all(r6PathAliasWrite.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a !== "" && b !== "";
+      }))).every(Boolean));
+
+    const r6PathAliasBenign = [
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); print(p.read_text())\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); print(p.read_text().replace('a','b'))\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); p.open('r').read()\"",
+      "python -c \"s='a'; print(s.replace('package-lock.json','x'))\"",
+    ];
+    t("层3复审: Path 变量只读、read_text().replace 与字符串 replace 双模式不误伤",
+      (await Promise.all(r6PathAliasBenign.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a === "" && b === "";
+      }))).every(Boolean));
+
+    // 参数前缀绑定实测补漏：-a/-ar/-f 无歧义短前缀、-wo 带值前缀与 -ErrorAction 公共带值参数不得吞错 FilePath/ArgumentList。
+    const r6SpPrefixWrite = [
+      "Start-Process -wo C:\\ pwsh -ArgumentList '-Command ni package-lock.json'",
+      "Start-Process -ErrorAction Stop pwsh -ArgumentList '-Command ni package-lock.json'",
+      "Start-Process -f:pwsh -a:'-Command ni package-lock.json'",
+      "Start-Process -f pwsh -a '-Command ni package-lock.json'",
+      "Start-Process -a @('-Command','ni package-lock.json') -f pwsh",
+      "saps -ar '-Command ni package-lock.json' -f pwsh",
+      "Start-Process -Path pwsh -Args '-Command ni package-lock.json'",
+      "Start-Process -f:pwsh -Args:'-Command ni package-lock.json'",
+      "Start-Process -EA Stop pwsh -ArgumentList '-Command ni package-lock.json'",
+      "Start-Process -RunAs user pwsh -ArgumentList '-Command ni package-lock.json'",
+      "Start-Process -ps:pwsh -a '-Command ni package-lock.json'",
+      "Start-Process -pspa:pwsh -ArgumentList '-Command ni package-lock.json'",
+      "Start-Process -ru user -ps:pwsh -a '-Command ni package-lock.json'",
+      "Start-Process -ArgumentList @('-NoProfile', '-Command', 'ni package-lock.json') -FilePath pwsh",
+      "Start-Process -ArgumentList '/c', 'pwsh', '-Command', 'ni package-lock.json' -FilePath cmd",
+    ];
+    t("参数前缀查漏: Start-Process 无歧义前缀/公共带值参数内层写锁文件双模式硬拦",
+      (await Promise.all(r6SpPrefixWrite.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a !== "" && b !== "";
+      }))).every(Boolean));
+    const r6SpPrefixRead = [
+      "Start-Process pwsh -a '-Command Get-Content .env'",
+      "Start-Process -f pwsh -a '-Command Get-Content .env'",
+      "Start-Process -a @('-Command','Get-Content .env') -f pwsh",
+      "Start-Process -ErrorAction Stop pwsh -ArgumentList '-Command Get-Content .env'",
+      "Start-Process -wo C:\\ pwsh -ArgumentList '-Command Get-Content .env'",
+      "Start-Process -ps:pwsh -a '-Command Get-Content .env'",
+      "Start-Process -ru user -ps:pwsh -a '-Command Get-Content .env'",
+    ];
+    t("参数前缀查漏: Start-Process 无歧义前缀/公共带值参数内层读凭证非静默放行",
+      (await Promise.all(r6SpPrefixRead.map(credBlockedOrNativeAsk))).every(Boolean));
+    const r6SpPrefixBenign = [
+      "Start-Process -f notepad.exe -a 'a.txt'",
+      "Start-Process -wo C:\\ notepad.exe",
+      "Start-Process -ErrorAction Stop pwsh -ArgumentList '-NoProfile -Command Get-Date'",
+      "Start-Process pwsh -a '-NoProfile -Command Get-Date'",
+      "Start-Process -Verb RunAs pwsh -Args '-NoProfile -Command Get-Date'",
+      "Start-Process -n -f pwsh -a '-NoProfile -Command Get-Date'",
+      "Start-Process -l -f pwsh -a '-NoProfile -Command Get-Date'",
+    ];
+    t("参数前缀查漏: Start-Process 短前缀只读/非 shell 目标双模式不误伤",
+      (await Promise.all(r6SpPrefixBenign.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a === "" && b === "";
+      }))).every(Boolean));
+
+    // 自动层3复审必修：Path 导入别名（Path as P）与变量别名传播（q=p）、os.open 数字 flags 位掩码；字符串 .replace 与 os.open(path,0) 不误伤。
+    const pyIndirectWrite = [
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); q=p; q.replace('x')\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); q=p; r=q; r.unlink()\"",
+      "python -c \"from pathlib import Path as P; p=P('package-lock.json'); p.replace('x')\"",
+      "python -c \"from pathlib import Path as P; P('package-lock.json').unlink()\"",
+      "python -c \"from pathlib import Path as P; p=P('package-lock.json'); p.open('w').write('{}')\"",
+      "python -c \"from pathlib import Path as P; P('package-lock.json').write_text('{}')\"",
+      "python -c \"import os; os.open('package-lock.json', 0o100001)\"",
+      "python -c \"import os; fd = os.open('package-lock.json', 1 | 64); os.close(fd)\"",
+      "python -c \"import os; fd = os.open('package-lock.json', 0x200 | 2); os.close(fd)\"",
+      "ruby -e \"require 'fileutils'; FileUtils.rm_rf('package-lock.json')\"",
+      "ruby -e \"FileUtils.rm_f('package-lock.json')\"",
+    ];
+    t("层3必修闭环: Python Path 别名链/导入别名/os.open 数字 flags 与 Ruby FileUtils 写锁文件双模式硬拦",
+      (await Promise.all(pyIndirectWrite.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a !== "" && b !== "";
+      }))).every(Boolean));
+    const pyIndirectBenign = [
+      "python -c \"from pathlib import Path as P; p=P('package-lock.json'); print(p.read_text())\"",
+      "python -c \"from pathlib import Path as P; p=P('package-lock.json'); print(p.read_text().replace('a','b'))\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); p='ab'; print(p.replace('a','b'))\"",
+      "python -c \"from pathlib import Path; s=Path('package-lock.json').read_text(); print(s.replace('a','b'))\"",
+      "python -c \"import os; fd=os.open('package-lock.json', 0); os.close(fd)\"",
+      "python -c \"import os; fd=os.open('package-lock.json', os.O_RDONLY); os.close(fd)\"",
+      "python -c \"from pathlib import Path as P; p=P('package-lock.json'); p.open('r').read()\"",
+    ];
+    t("层3必修闭环: Python 字符串 replace/只读 open/flags=0 与 Path 只读双模式不误伤",
+      (await Promise.all(pyIndirectBenign.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a === "" && b === "";
+      }))).every(Boolean));
   });
 }
 

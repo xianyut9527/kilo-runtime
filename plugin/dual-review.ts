@@ -27,8 +27,8 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-// 超时统一走配置：kilo.json provider.openllamas.options.timeout / chunkTimeout（timeoutsOf 单点解析，
-// 与 moa 同口径；空闲看门狗与主链路 chunkTimeout 同源，流式中无 chunk 判死快速失败进重试）。
+// 超时统一走配置：kilo.json provider.openllamas.options.timeout / sseIdleTimeoutMs（兼容旧键 chunkTimeout；
+// timeoutsOf 单点解析，与 moa 同口径；空闲看门狗与主链路 sseIdleTimeoutMs 同源，流式中无 chunk 判死快速失败进重试）。
 
 // 与 quality-gate.reviewSubject 的 24K 总预算对齐：旧值 8K 会在质量门禁已截到 24K 后再砍掉
 // 2/3，审查者看不到 diff 尾部。单点保留 24K；超过由 quality-gate 明确标注截断。

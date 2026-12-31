@@ -7,7 +7,7 @@
 // 2026-09-18 性能改造（原实现 stream:false 非流式，长任务整段等待 1-2 分钟无任何输出）：
 //   - 改 SSE 流式（stream:true）：流式持续有数据，规避 natapp 隧道对长非流式请求的
 //     静默掐断（中间设备不回收活跃连接）——这是流式保留的真实理由（进度可视已证伪，见下）。
-//   - 超时拆三层：首字节（chunkTimeout 同源 60s）、chunk 间空闲（idle，60s）、总时长（total，300s）。
+//   - 超时拆三层：首字节（sseIdleTimeoutMs 同源，兼容旧键 chunkTimeout）、chunk 间空闲（idle）、总时长（total，300s）。
 //   - 网络类失败（非 HTTP 4xx）自动重试 2 次指数退避（400ms/1200ms）；HTTP 400/401/403/404/422
 //     视为确定性失败不重试，避免对死配置空烧时间。
 //   - 2026-09-22 终裁：onDelta 进度回调已随进度机制整体拆除（插件工具无 UI 进度通道，
@@ -49,7 +49,7 @@ export const DATA_DIR = join(process.env.XDG_DATA_HOME || join(homedir(), ".loca
 const CFG_TTL_MS = 60_000; // 配置缓存 TTL（模块私有，无外部消费方）
 // 超时兜底（总时长）：配置缺失/非法时回退。流式后总时长放宽到 300s（生成中持续有 chunk 证明活着）。
 export const FALLBACK_TIMEOUT_MS = 300_000;
-// 首字节/空闲兜底：仅在 kilo.json provider.openllamas.options.chunkTimeout 缺失/非法时兜底
+// 首字节/空闲兜底：仅在 kilo.json provider.openllamas.options.sseIdleTimeoutMs（兼容旧键 chunkTimeout）缺失/非法时兜底
 // （缺省 60s；配置侧现为 180s，故两者不等值——配置生效时本常量不参与）。
 export const FALLBACK_CHUNK_TIMEOUT_MS = 60_000;
 const MAX_ATTEMPTS = 3; // 1 次 + 2 次重试
@@ -708,20 +708,22 @@ export function modelRoutes(primary, fallbacks, singleModel) {
   return [...new Set(list)];
 }
 
-// 超时归一单点（timeoutsOf / attemptOnce / ask 共用口径）：配置值先显式 Number 转换（"1000" 字符串
-// 也接受），须为有限正数且 ≤ 2^31-1（setTimeout 超过该值会溢出立即触发），否则回退
+// 超时归一单点（timeoutsOf / attemptOnce / ask 共用口径）：仅接受 number 或数字字符串（"1000"），
+// 须为有限正数且 ≤ 2^31-1（setTimeout 超过该值会溢出立即触发），否则回退
 // 共享兜底常量（回退不抛错——病态配置最多损失长超时，绝不让调用路径崩溃）。
 // 收敛原因：该习语曾在 dual-review 漂移成 60_000 字面量；`Number(x) > 0` 放行 Infinity/超界值
-// 会让 setTimeout 溢出成 1ms 立即超时（请求必然失败），必须与 timeoutsOf 同一把尺。
+// 会让 setTimeout 溢出成 1ms 立即超时（请求必然失败）；boolean/数组/对象经 Number() 强转
+// （true→1、[1000]→1000）同样会把配置笔误变成 1ms 立即超时，必须先按类型拒绝。
 const MAX_TIMEOUT_MS = 2_147_483_647;
 export function positiveTimeoutMs(value, fallback) {
+  if (typeof value !== "number" && typeof value !== "string") return fallback;
   const n = Number(value);
   return Number.isFinite(n) && n > 0 && n <= MAX_TIMEOUT_MS ? n : fallback;
 }
 export function timeoutsOf(options) {
   return {
     timeoutMs: positiveTimeoutMs(options?.timeout, FALLBACK_TIMEOUT_MS),
-    idleMs: positiveTimeoutMs(options?.chunkTimeout, FALLBACK_CHUNK_TIMEOUT_MS),
+    idleMs: positiveTimeoutMs(options?.sseIdleTimeoutMs, positiveTimeoutMs(options?.chunkTimeout, FALLBACK_CHUNK_TIMEOUT_MS)),
   };
 }
 
