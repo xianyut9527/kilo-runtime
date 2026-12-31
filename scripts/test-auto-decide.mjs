@@ -979,6 +979,31 @@ await (async () => {
         return p.includes("KEEPME123") && p.includes("monkey=keepme") && !p.includes("=abc");
       })();
   });
+
+  await ta("二次补漏: 未闭合容器/撇号/未知 Authorization scheme/Cookie 裸 token/Set-Cookie 属性/对象尾随/复数未加引号键/转义 JSON 键", () => {
+    const p1 = bdp2(questions.slice(0, 1), `LOG START\n{"token": ["secret123\nKEEP_LINE_1\nUSER_GOAL_KEEP`);
+    const p2 = bdp2(questions.slice(0, 1), `{"token": [don't, foo], "keep":"KEEPME123"}`);
+    const p3 = bdp2(questions.slice(0, 1), `Authorization: ApiKey ApiKeySecretValue999`);
+    const p4 = bdp2(questions.slice(0, 1), `Cookie: opaqueSecretValue123`);
+    const p5 = bdp2(questions.slice(0, 1), `Cookie: sid=abc123; rawSecretValue456`);
+    const p6 = bdp2(questions.slice(0, 1), `Set-Cookie: sid=abc123; Path=/; Domain=.example.com; Secure; SameSite=Lax`);
+    const p7 = bdp2(questions.slice(0, 1), `cookie: {"a":1} trailing KEEPME123`);
+    const p8 = bdp2(questions.slice(0, 1), `tokens: ["secret123"]`);
+    const p9 = bdp2(questions.slice(0, 1), `passwords: abc123`);
+    const p10 = bdp2(questions.slice(0, 1), `credentials="secretvalue123456"`);
+    const p11 = bdp2(questions.slice(0, 1), `{"key": abc&keep=KEEPME123}`);
+    const p12 = bdp2(questions.slice(0, 1), `?token=QwerTyuiOpasd&keep=KEEPME123`);
+    const p13 = bdp2(questions.slice(0, 1), `{"note":"{\\"password\\":\\"abc123\\"}"}`);
+    const outs = [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13];
+    const leaks = ["secret123", "ApiKeySecretValue999", "opaqueSecretValue123", "rawSecretValue456", "abc123", "secretvalue123456", "QwerTyuiOpasd"];
+    return outs.every((p) => leaks.every((sec) => !p.includes(sec)) && p.includes("***")) &&
+      p1.includes("KEEP_LINE_1") && p1.includes("USER_GOAL_KEEP") &&
+      p2.includes("KEEPME123") &&
+      p6.includes("Path=/") && p6.includes("Domain=.example.com") && p6.includes("Secure") && p6.includes("SameSite=Lax") &&
+      p7.includes("KEEPME123") &&
+      p11.includes("keep=KEEPME123") &&
+      p12.includes("keep=KEEPME123");
+  });
 }
 
 console.log(`\n${fail === 0 ? "✅" : "❌"} auto-decide 回归：${pass} 通过 / ${fail} 失败`);

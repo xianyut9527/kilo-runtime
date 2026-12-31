@@ -285,11 +285,17 @@ t(
   "chunkTimeout" in opts ? `provider.options.chunkTimeout=${JSON.stringify(opts.chunkTimeout)}（改配 sseIdleTimeoutMs）` : "",
 );
 // 2026-12-31 第五轮查漏：不只查危险键缺位，还须校验模板与部署副本的新键均为有限正数且在
-// setTimeout 上限内（boolean/数组/字符串/超界都会在看门狗或 hx-client 里失真），并拦截模板本身残留 chunkTimeout。
+// setTimeout 上限内（boolean/数组/对象/空串/超界都会在看门狗或 hx-client 里失真），并拦截模板本身残留
+// chunkTimeout。口径与 hx-client positiveTimeoutMs、hx-failover validWatchdogMs 对齐：接受 number 或
+// 数字字符串（"180000" 运行时可正常生效，审计不能误报 FAIL）。
 const tmplOpts = tmpl?.provider?.openllamas?.options ?? tmpl?.provider?.hx?.options ?? {};
-const validIdleMs = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 2_147_483_647;
+const validIdleMs = (v) => {
+  if (typeof v !== "number" && typeof v !== "string") return false;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 && n <= 2_147_483_647;
+};
 t(
-  "R12c 模板与部署副本 sseIdleTimeoutMs 为有限正数（≤2^31-1）且模板无 chunkTimeout 残留",
+  "R12c 模板与部署副本 sseIdleTimeoutMs 为有限正数（≤2^31-1，number 或数字字符串）且模板无 chunkTimeout 残留",
   validIdleMs(opts.sseIdleTimeoutMs) && validIdleMs(tmplOpts.sseIdleTimeoutMs) && !("chunkTimeout" in tmplOpts),
   `模板.sseIdleTimeoutMs=${JSON.stringify(tmplOpts.sseIdleTimeoutMs)} 部署.sseIdleTimeoutMs=${JSON.stringify(opts.sseIdleTimeoutMs)} 模板.chunkTimeout=${JSON.stringify(tmplOpts.chunkTimeout)}`,
 );

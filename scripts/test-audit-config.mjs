@@ -187,6 +187,21 @@ try {
   assert.match(badIdleType.stdout, /FAIL R12c .*部署\.sseIdleTimeoutMs=true/);
   cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle;
 
+  // 数字字符串与运行时 positiveTimeoutMs/validWatchdogMs 同口径：R12c 不误报（R12 仍会因与模板
+  // number 类型不同而报漂移，二者职责分离）。
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = String(originalIdle);
+  write();
+  const stringIdle = run();
+  assert.equal(stringIdle.status, 1, stringIdle.stdout);
+  assert.match(stringIdle.stdout, /PASS R12c /);
+  assert.doesNotMatch(stringIdle.stdout, /FAIL R12c /);
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = "9999999999";
+  write();
+  const overflowStringIdle = run();
+  assert.equal(overflowStringIdle.status, 1, overflowStringIdle.stdout);
+  assert.match(overflowStringIdle.stdout, /FAIL R12c .*部署\.sseIdleTimeoutMs="9999999999"/);
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle;
+
   // R12 三态（2026-12-31 查漏）：新键-only 为 clean 基线（上方已断言）；旧键-only 与双键并存
   // 都必须 FAIL——既触发 R12 漂移（chunkTimeout 残留 + 新键缺失），也被 R12b 点名危险键，
   // R12c 同时校验新键为有限正数且模板无 chunkTimeout 残留。

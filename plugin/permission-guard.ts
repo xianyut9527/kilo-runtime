@@ -222,14 +222,14 @@ const WRITE_CMD = [
   // gawk 带内置 inplace 扩展支持 `gawk -i inplace`；mawk 无 -i 原地选项故不收。
   /\bg?awk(?:\.exe)?\b[^\n]*\s-i\s*inplace\b/i,
   /(?<!\.)\b(tee|truncate|dd)\b/i,
-  /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|write_text|write_bytes|createWriteStream|copyFile(?:Sync)?|cpSync|unlink(?:Sync)?\s*\(|\.rm\s*\(|rmSync\s*\(|rmdir(?:Sync)?\s*\(|(?:f?truncateSync\s*\(|(?:require\s*\(\s*['"](?:node:)?fs['"]\s*\)|(?:node:)?fs(?:\.promises)?|fsPromises?|fsp)\s*\.\s*(?:truncate|ftruncate)(?:Sync)?\s*\()|rename(?:Sync)?\s*\(|(?<![A-Za-z])remove\s*\(|os\.(?:unlink|rename|replace|rmdir|remove|truncate)\s*\(|shutil\.(?:rmtree|copy\w*|move)\s*\(|open(?:Sync)?\s*\([^)\n]*,\s*(?:\w+\s*=\s*)?['"](?:[wax]|r\+)|os\.open\s*\([^)\n]*O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)|Set-Content|Out-File|Add-Content|>)/i,
+  /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|write_text|write_bytes|createWriteStream|copyFile(?:Sync)?|cpSync|(?<![\w.])unlink(?:Sync)?\s*\(|(?:fs(?:\.promises)?|fsPromises?|fsp|require\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\))\s*(?:\.\s*promises)?\s*\.\s*unlink(?:Sync)?\s*\(|\.rm\s*\(|rmSync\s*\(|rmdir(?:Sync)?\s*\(|(?:(?<![.\w$])f?truncate(?:Sync)?\s*\(|(?:require\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\)\s*(?:\.\s*promises)?|(?:node:)?fs(?:\.promises)?|fsPromises?|fsp|promises|f)\s*\.\s*(?:truncate|ftruncate)(?:Sync)?\s*\()|rename(?:Sync)?\s*\(|(?<![A-Za-z])remove\s*\(|os\.(?:unlink|rename|replace|rmdir|remove|truncate)\s*\(|shutil\.(?:rmtree|copy\w*|move)\s*\(|open(?:Sync)?\s*\([^)\n]*,\s*(?:\w+\s*=\s*)?['"](?:[wax]|r\+)|os\.open\s*\([^)\n]*O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)|Set-Content|Out-File|Add-Content|>)/i,
   // Python pathlib.Path 直接内联调用改写；变量/导入别名与赋值链统一由 pythonPathAliasWrite 按语句级绑定精确判定
   // （避免旧 [^\n]*? 跨语句跳过 p='ab' 重赋值或 Path(...).read_text() 造成字符串 replace 误判）。
   /\bpython3?\b[^\n]*\bPath\s*\([^)\n]*\)\s*\.\s*(?:replace|rename|unlink|rmdir|touch)\s*\(/i,
   // Python pathlib.Path.open 写模式（'w'/'a'/'x'/'r+'；只读 'r' 放行）。
   /\bpython3?\b[^\n]*\bPath\s*\([^)\n]*\)\s*\.\s*open\s*\(\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)/i,
   // Ruby File/IO/FileUtils 写入（限定 ruby 命令行，避免普通文本中的 File./IO.write 误判）。
-  /\bruby(?:\.exe)?\b[^\n]*(?:File\.(?:write|delete|unlink|truncate|rename)|IO\.write|FileUtils\.(?:rm\w*|cp\w*|mv|move|install|remove\w*|ln_s?|touch|mkdir\w*)|File\.open\s*\([^)\n]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wa+])/i,
+  /\bruby(?:\.exe)?\b[^\n]*(?:File\.(?:write|binwrite|delete|unlink|truncate|rename)|IO\.write|FileUtils\.(?:rm\w*|cp\w*|mv|move|install|remove\w*|ln_s?|touch|mkdir\w*)|File\.open\s*\([^)\n]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wa+]|File\.new\s*\([^)\n]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wa+])/i,
   /\b(rm|mv|cp|copy|move|ren|touch|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|new-item|set-content|out-file|add-content|clear-content|sc|ri|xcopy|robocopy|rsync|scp)\b/i,
   // PowerShell 写别名（ni/ac/clc/cpi/mi/rni）在下方按命令位 token 判定，散文中的 ni/ac 等单词不触发。
   />>?(?!\s*&)\s*\S/,
@@ -262,11 +262,33 @@ const WRITE_CMD = [
 // sc 在 pwsh 7 无别名、Windows PowerShell 5.1 为 Set-Content（已在上方 WRITE_CMD 词表，此处命令位同步识别）。
 // 2026-12-31 经 pwsh 7 与 Windows PowerShell 5.1 双端 `Get-Alias` 实证：del/erase/rd/rmdir→Remove-Item、copy→Copy-Item、move→Move-Item。
 const PS_WRITE_ALIAS_HEADS = new Set(["ni", "ac", "clc", "cpi", "mi", "rni", "cp", "mv", "rm", "ri", "ren", "sc", "del", "erase", "rd", "rmdir", "copy", "move"]);
+// PowerShell 变量赋值前缀 `$x = ni ...` / `$x=ni ...` 的右值是命令调用：剥离赋值前缀后再取命令位。
+function stripPsAssignmentTokens(tokens) {
+  let toks = tokens;
+  let stripped = false;
+  for (let guard = 0; guard < 8 && toks.length > 0; guard++) {
+    const t0 = String(toks[0] ?? "");
+    if (/^\$[A-Za-z_][\w:]*$/.test(t0) && String(toks[1] ?? "") === "=" && toks.length > 2) {
+      toks = toks.slice(2);
+      stripped = true;
+      continue;
+    }
+    const fused = /^\$[A-Za-z_][\w:]*=(.+)$/.exec(t0);
+    if (fused) {
+      toks = [fused[1], ...toks.slice(1)];
+      stripped = true;
+      continue;
+    }
+    break;
+  }
+  return stripped ? toks : tokens;
+}
 function hasPsWriteAliasCommand(script) {
   return Boolean(forEachShellTokens(script, (tokens) => {
     // 跳过 sudo/env/xargs 等 wrapper 链后再取真实命令位（与 pkgLockWriteTargets/hasArchiveExtractCommand 同口径）。
-    const { cmdIndex } = findGitCommandIndex(tokens);
-    const head = String(tokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    const psTokens = stripPsAssignmentTokens(tokens);
+    const { cmdIndex } = findGitCommandIndex(psTokens);
+    const head = String(psTokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
     return PS_WRITE_ALIAS_HEADS.has(head) ? "write" : null;
   }));
 }
@@ -325,15 +347,14 @@ function curlOutputWrite(text) {
   return false;
 }
 
-// Python -c 非对抗写法补充：Path 导入别名（from pathlib import Path as P）、变量别名传播（q=p）与
-// os.open 数字/位或 flags 位掩码。用有界线性扫描代替继续堆叠反向引用正则；重赋值同步更新绑定避免字符串 .replace 误伤。
-const PY_CTOR_CHAIN_TAIL_RE = /^(?:\.(?:resolve|absolute)\s*\(\s*\)\s*)*$/;
+// Python -c 非对抗写法补充：Path 导入别名（from pathlib import Path as P）、变量别名传播（q=p）、
+// 链式/注解/括号赋值、Path.home()/expanduser()/join 链，以及 os.open 导入别名与变量 flags 位掩码。
+// 用有界线性扫描代替继续堆叠反向引用正则；语句切分尊重字符串/括号（`Path('a;b')` 不被分号拆断），
+// 代码位置掩掉字符串内容防止 `print('p.unlink()', p.read_text())` 这类字面量误伤。
 const PY_CTOR_WRITE_TAIL_RE = /^\.\s*(?:replace|rename|unlink|rmdir|touch|write_text|write_bytes)\s*\(/i;
 const PY_CTOR_OPEN_TAIL_RE = /^\.\s*open\s*\(\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)/i;
 const PY_ALIAS_IDENT_RE = /^[A-Za-z_]\w*$/;
-const PY_ASSIGN_RE = /^([A-Za-z_]\w*)\s*=\s*(?![=<>!])(.+)$/;
 const PY_NUM_LITERAL_RE = /^(?:\d+|0[oO][0-7]+|0[xX][0-9a-fA-F]+)$/;
-const PY_NUM_EXPR_RE = /^\s*(?:\d+|0[oO][0-7]+|0[xX][0-9a-fA-F]+)(?:\s*\|\s*(?:\d+|0[oO][0-7]+|0[xX][0-9a-fA-F]+))*\s*$/;
 // POSIX：O_WRONLY=1/O_RDWR=2（低 2 位非零）、O_CREAT=0o100、O_TRUNC=0o1000、O_APPEND=0o2000；
 // Windows：O_APPEND=8、O_CREAT=0x100、O_TRUNC=0x200。O_RDONLY=0 不命中。
 const OS_OPEN_WRITE_BITS = 3 | 0o100 | 0o1000 | 0o2000 | 8 | 0x100;
@@ -357,37 +378,210 @@ function pathCtorCallTail(rhs, ctorRe) {
   return null;
 }
 
-function pythonPathAliasWrite(s) {
-  const ctors = new Set(["Path"]);
-  const mods = new Set(["pathlib"]);
-  for (const m of s.matchAll(/\bfrom\s+pathlib\s+import\s+([^;\n"']+)/gi)) {
-    for (const part of m[1].split(",")) {
-      const pm = /^\s*Path(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
-      if (pm) ctors.add(pm[1] || "Path");
+function maskPythonStrings(st) {
+  let out = "";
+  let quote = "";
+  const raw = String(st ?? "");
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === "\\") { out += " "; if (i + 1 < raw.length) { out += " "; i++; } continue; }
+      if (ch === quote) { out += ch; quote = ""; continue; }
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; out += ch; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+function isPythonCodeMatch(codeView, index) {
+  const ch = codeView[index] ?? "";
+  return ch !== "" && !/\s/.test(ch) && ch !== "'" && ch !== '"';
+}
+
+function splitPythonStatements(s) {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  let depth = 0;
+  const raw = String(s ?? "");
+  const push = () => { if (cur.trim()) out.push(cur); cur = ""; };
+  for (let i = 0; i < raw.length && out.length < 400; i++) {
+    const ch = raw[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\") { if (i + 1 < raw.length) cur += raw[++i]; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    if ((ch === ";" || ch === "\n") && depth === 0) { push(); continue; }
+    cur += ch;
+  }
+  push();
+  return out;
+}
+
+function stripPythonOuterParens(rhs) {
+  let s = String(rhs ?? "").trim();
+  for (let guard = 0; guard < 8; guard++) {
+    if (!s.startsWith("(")) break;
+    let depth = 0;
+    let quote = "";
+    let closesAtEnd = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === "\\") { i++; continue; }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) { closesAtEnd = i === s.length - 1; break; }
+      }
+    }
+    if (!closesAtEnd) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+// 解析 Path 链尾部：返回 path（纯路径构造，可绑定变量）/ write（写方法）/ unknown（非简单路径表达式，如 read_text() 结果）。
+function pythonPathTailKind(tail) {
+  let s = String(tail ?? "").trim();
+  for (let guard = 0; guard < 32; guard++) {
+    if (!s) return "path";
+    if (PY_CTOR_WRITE_TAIL_RE.test(s) || PY_CTOR_OPEN_TAIL_RE.test(s)) return "write";
+    const benign = /^(?:\.\s*(?:resolve|absolute|expanduser)\s*\(\s*\)|\.\s*parent\b)/.exec(s);
+    if (benign) { s = s.slice(benign[0].length).trim(); continue; }
+    const jp = /^\.\s*joinpath\s*\(/.exec(s);
+    if (jp) {
+      let depth = 0;
+      let quote = "";
+      let close = -1;
+      for (let i = jp[0].length - 1; i < s.length; i++) {
+        const ch = s[i];
+        if (quote) {
+          if (ch === "\\") { i++; continue; }
+          if (ch === quote) quote = "";
+          continue;
+        }
+        if (ch === "'" || ch === '"') { quote = ch; continue; }
+        if (ch === "(") depth++;
+        else if (ch === ")") { depth--; if (depth === 0) { close = i; break; } }
+      }
+      if (close < 0) return "unknown";
+      s = s.slice(close + 1).trim();
+      continue;
+    }
+    const join = /^\s*\/\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*)/.exec(s);
+    if (join) { s = s.slice(join[0].length).trim(); continue; }
+    return "unknown";
+  }
+  return "unknown";
+}
+
+function parsePythonAssignTargets(st) {
+  let rest = String(st ?? "").trim();
+  const targets: string[] = [];
+  for (let guard = 0; guard < 8; guard++) {
+    const m = /^([A-Za-z_]\w*)\s*(?::[^=]+?)?=\s*(?![=<>!])/.exec(rest);
+    if (!m) break;
+    targets.push(m[1]);
+    rest = rest.slice(m[0].length).trim();
+  }
+  return targets.length ? { targets, rhs: rest } : null;
+}
+
+function pythonInlinePathWrite(rawSt, codeView, ctorStartRe, ctorCallRe) {
+  ctorStartRe.lastIndex = 0;
+  let m;
+  let guard = 0;
+  while ((m = ctorStartRe.exec(rawSt)) && guard++ < 128) {
+    if (!isPythonCodeMatch(codeView, m.index)) continue;
+    const tail = pathCtorCallTail(rawSt.slice(m.index), ctorCallRe);
+    if (tail !== null && pythonPathTailKind(tail) === "write") return true;
+  }
+  return false;
+}
+
+function pythonRegexCodeHit(raw, codeView, re) {
+  re.lastIndex = 0;
+  let m;
+  let guard = 0;
+  while ((m = re.exec(raw)) && guard++ < 256) {
+    if (m[0].length === 0) { re.lastIndex++; continue; }
+    if (isPythonCodeMatch(codeView, m.index)) return true;
+  }
+  return false;
+}
+
+// 提取 `python -c "..."` 的脚本区（去掉外层 shell 引号），避免外层引号让分号/字符串掩码误判；
+// 无 -c（heredoc/stdin）时回退整串分析。
+function extractPythonCodeRegions(s) {
+  const regions: string[] = [];
+  const raw = String(s ?? "");
+  const re = /\bpython3?\b[^\n]*?\s-c\s+/g;
+  let m;
+  while ((m = re.exec(raw)) && regions.length < 32) {
+    const endOfPrefix = m.index + m[0].length;
+    let i = endOfPrefix;
+    while (i < raw.length && /\s/.test(raw[i])) i++;
+    const q = raw[i];
+    if (q === "'" || q === '"') {
+      let j = i + 1;
+      let code = "";
+      while (j < raw.length) {
+        const ch = raw[j];
+        if (q === '"' && ch === "\\" && j + 1 < raw.length) { code += ch + raw[j + 1]; j += 2; continue; }
+        if (ch === q) break;
+        code += ch;
+        j++;
+      }
+      if (code.trim()) regions.push(code);
+      re.lastIndex = Math.max(j + 1, endOfPrefix);
+    } else {
+      let j = i;
+      while (j < raw.length && raw[j] !== "\n" && raw[j] !== ";") j++;
+      const code = raw.slice(i, j).trim();
+      if (code) regions.push(code);
+      re.lastIndex = Math.max(j, endOfPrefix);
     }
   }
-  for (const m of s.matchAll(/(?:\bimport\s+|,\s*)pathlib\s+as\s+([A-Za-z_]\w*)/gi)) mods.add(m[1]);
+  return regions;
+}
+
+function analyzePythonPathInput(input, ctors, mods) {
   const ctorAlt = [...ctors].join("|");
-  const ctorCallRe = new RegExp(`^(?:(?:${[...mods].join("|")})\\.)*(?:${ctorAlt})\\s*\\(`);
-  const inlineMethodRe = new RegExp(`\\b(?:${ctorAlt})\\s*\\([^()\\n]*\\)\\s*\\.\\s*(?:replace|rename|unlink|rmdir|touch|write_text|write_bytes)\\s*\\(`, "i");
-  const inlineOpenRe = new RegExp(`\\b(?:${ctorAlt})\\s*\\([^()\\n]*\\)\\s*\\.\\s*open\\s*\\(\\s*(?:mode\\s*=\\s*)?['"](?:[wax]|r\\+)`, "i");
+  const modAlt = [...mods].join("|");
+  const ctorHead = `(?:(?:${modAlt})\\.)*(?:${ctorAlt})(?:\\s*\\(|\\s*\\.\\s*(?:home|cwd)\\s*\\()`;
+  const ctorCallRe = new RegExp(`^${ctorHead}`);
+  const ctorStartRe = new RegExp(`\\b${ctorHead}`, "g");
   const pathVars = new Set<string>();
   const varReCache = { key: "", w: null as RegExp | null, o: null as RegExp | null };
-  for (const rawSt of s.split(/[;\n]+/).slice(0, 400)) {
+  for (const rawSt of splitPythonStatements(input)) {
     const st = rawSt.trim();
     if (!st) continue;
-    if (inlineMethodRe.test(st) || inlineOpenRe.test(st)) return true;
-    const am = PY_ASSIGN_RE.exec(st);
-    if (am) {
-      const lhs = am[1];
-      const rhs = am[2].trim();
-      pathVars.delete(lhs);
+    const codeView = maskPythonStrings(st);
+    if (pythonInlinePathWrite(st, codeView, ctorStartRe, ctorCallRe)) return true;
+    const parsed = parsePythonAssignTargets(st);
+    if (parsed) {
+      const rhs = stripPythonOuterParens(parsed.rhs);
+      for (const lhs of parsed.targets) pathVars.delete(lhs);
       const tail = pathCtorCallTail(rhs, ctorCallRe);
-      if (tail !== null) {
-        if (PY_CTOR_CHAIN_TAIL_RE.test(tail)) { if (pathVars.size < 64) pathVars.add(lhs); }
-        else if (PY_CTOR_WRITE_TAIL_RE.test(tail) || PY_CTOR_OPEN_TAIL_RE.test(tail)) return true;
-      } else if (PY_ALIAS_IDENT_RE.test(rhs) && pathVars.has(rhs)) {
-        pathVars.add(lhs);
+      const kind = tail !== null ? pythonPathTailKind(tail) : null;
+      if (kind === "write") return true;
+      if (kind === "path") {
+        for (const lhs of parsed.targets) if (pathVars.size < 64) pathVars.add(lhs);
+      } else if (kind === null && PY_ALIAS_IDENT_RE.test(rhs) && pathVars.has(rhs)) {
+        for (const lhs of parsed.targets) if (pathVars.size < 64) pathVars.add(lhs);
       }
     }
     if (pathVars.size > 0) {
@@ -395,38 +589,100 @@ function pythonPathAliasWrite(s) {
       if (varReCache.key !== key) {
         const varAlt = [...pathVars].join("|");
         varReCache.key = key;
-        varReCache.w = new RegExp(`\\b(?:${varAlt})\\s*\\.\\s*(?:replace|rename|unlink|rmdir|touch|write_text|write_bytes)\\s*\\(`, "i");
-        varReCache.o = new RegExp(`\\b(?:${varAlt})\\s*\\.\\s*open\\s*\\(\\s*(?:mode\\s*=\\s*)?['"](?:[wax]|r\\+)`, "i");
+        varReCache.w = new RegExp(`\\b(?:${varAlt})\\s*\\.\\s*(?:replace|rename|unlink|rmdir|touch|write_text|write_bytes)\\s*\\(`, "ig");
+        varReCache.o = new RegExp(`\\b(?:${varAlt})\\s*\\.\\s*open\\s*\\(\\s*(?:mode\\s*=\\s*)?['"](?:[wax]|r\\+)`, "ig");
       }
-      if (varReCache.w!.test(st) || varReCache.o!.test(st)) return true;
+      if (pythonRegexCodeHit(st, codeView, varReCache.w!) || pythonRegexCodeHit(st, codeView, varReCache.o!)) return true;
     }
   }
   return false;
 }
 
-function pythonOsOpenNumericWrite(s) {
-  if (!s.includes("os.open")) return false;
-  for (const m of s.matchAll(/\bos\.open\s*\(([^()\n]*)\)/g)) {
+function pythonPathAliasWrite(s) {
+  const ctors = new Set(["Path", "PosixPath", "WindowsPath"]);
+  const mods = new Set(["pathlib"]);
+  for (const m of s.matchAll(/\bfrom\s+pathlib\s+import\s+([^;\n"']+)/gi)) {
+    for (const part of m[1].split(",")) {
+      const pm = /^\s*(Path|PosixPath|WindowsPath)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
+      if (pm) ctors.add(pm[2] || pm[1]);
+    }
+  }
+  for (const m of s.matchAll(/(?:\bimport\s+|,\s*)pathlib\s+as\s+([A-Za-z_]\w*)/gi)) mods.add(m[1]);
+  const regions = extractPythonCodeRegions(s);
+  const inputs = regions.length ? regions : [s];
+  for (const input of inputs) if (analyzePythonPathInput(input, ctors, mods)) return true;
+  return false;
+}
+
+function pythonOsOpenFlagsWrite(expr) {
+  const raw = stripPythonOuterParens(expr);
+  if (!raw) return false;
+  const parts = raw.split("|").map((p) => p.trim().replace(/^[()\s]+|[()\s]+$/g, "")).filter(Boolean);
+  if (!parts.length) return false;
+  let numericBits = 0;
+  let sawNumeric = false;
+  let sawWriteSymbol = false;
+  for (const part of parts) {
+    const sym = part.replace(/^[A-Za-z_]\w*\s*\.\s*/, "");
+    if (/^O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)$/.test(sym)) { sawWriteSymbol = true; continue; }
+    if (/^O_[A-Z0-9_]+$/.test(sym)) continue;
+    if (PY_NUM_LITERAL_RE.test(part)) {
+      const n = Number(part);
+      if (Number.isSafeInteger(n) && n >= 0) { numericBits |= n; sawNumeric = true; }
+    }
+  }
+  if (sawWriteSymbol) return true;
+  return sawNumeric && (numericBits & OS_OPEN_WRITE_BITS) !== 0;
+}
+
+function analyzePythonOsOpenInput(s) {
+  const osAliases = new Set(["os"]);
+  const bareOpens = new Set<string>();
+  for (const m of s.matchAll(/\bimport\s+([^;\n"']+)/g)) {
+    for (const part of m[1].split(",")) {
+      const im = /^\s*os(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
+      if (im) osAliases.add(im[1] || "os");
+    }
+  }
+  for (const m of s.matchAll(/\bfrom\s+os\s+import\s+([^;\n"']+)/g)) {
+    for (const part of m[1].split(",")) {
+      const pm = /^\s*open(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
+      if (pm) bareOpens.add(pm[1] || "open");
+    }
+  }
+  const flagExprs = new Map<string, string>();
+  for (const rawSt of splitPythonStatements(s)) {
+    const st = rawSt.trim();
+    const am = /^([A-Za-z_]\w*)\s*(?:\|\s*)?=\s*(?![=<>!])(.+)$/.exec(st);
+    if (!am || flagExprs.size >= 64) continue;
+    const name = am[1];
+    const rhs = am[2].trim();
+    flagExprs.set(name, /\|\s*=/.test(st) && flagExprs.has(name) ? `${flagExprs.get(name)} | ${rhs}` : rhs);
+  }
+  const callAlts: string[] = [];
+  for (const a of osAliases) callAlts.push(`${a}\\s*\\.\\s*open`);
+  for (const b of bareOpens) callAlts.push(b);
+  const callRe = new RegExp(`(?<![\\w.])(?:${callAlts.join("|")})\\s*\\(([^()\\n]*)\\)`, "g");
+  for (const m of s.matchAll(callRe)) {
     const args = m[1].split(",");
     if (args.length < 2) continue;
-    const expr = args[1].trim();
-    if (!PY_NUM_EXPR_RE.test(expr)) continue;
-    let bits = 0;
-    let ok = true;
-    for (const tok of expr.split("|")) {
-      const t = tok.trim();
-      const n = PY_NUM_LITERAL_RE.test(t) ? Number(t) : NaN;
-      if (!Number.isSafeInteger(n) || n < 0) { ok = false; break; }
-      bits |= n;
-    }
-    if (ok && (bits & OS_OPEN_WRITE_BITS) !== 0) return true;
+    let expr = args[1].trim();
+    for (let guard = 0; guard < 4 && PY_ALIAS_IDENT_RE.test(expr) && flagExprs.has(expr); guard++) expr = flagExprs.get(expr)!;
+    if (pythonOsOpenFlagsWrite(expr)) return true;
   }
+  return false;
+}
+
+function pythonOsOpenWrite(s) {
+  const regions = extractPythonCodeRegions(s);
+  const inputs = regions.length ? regions : [s];
+  for (const input of inputs) if (analyzePythonOsOpenInput(input)) return true;
   return false;
 }
 
 function pythonExtraWriteCmd(s) {
   if (!/\bpython3?\b/i.test(s)) return false;
-  return pythonPathAliasWrite(s) || pythonOsOpenNumericWrite(s);
+  return pythonPathAliasWrite(s) || pythonOsOpenWrite(s);
 }
 
 // 匹配前补三种等价归一形态（不替换原串判定，只增候选）：
@@ -485,7 +741,38 @@ function isPsPathFlagToken(s) {
   const t = String(s ?? "").toLowerCase();
   if (!t.startsWith("-") || t.startsWith("--")) return false;
   const b = t.slice(1);
-  return b.length > 0 && ("path".startsWith(b) || "literalpath".startsWith(b) || "pspath".startsWith(b));
+  // LiteralPath 参数别名 PSPath/LP（Get-Command 实测）：-LP 不在 literalpath 前缀内但为合法绑定。
+  return b.length > 0 && ("path".startsWith(b) || "literalpath".startsWith(b) || "lp".startsWith(b) || "pspath".startsWith(b));
+}
+
+// PowerShell 写 cmdlet 参数表（本机 pwsh 7 Get-Command Set/Add/Clear-Content、Remove/Copy/Move/Rename/New-Item 实测）：
+// 按名称/别名精确优先 + 前缀消歧，修正 -Fo/-R/-Rec/-vb/-db/-AsByteStream 等开关被误当带值旗标吞掉后续路径。
+const PS_WRITE_SWITCH_PARAMS = ["passthru", "force", "nonewline", "asbytestream", "recurse", "container", "whatif", "confirm", "verbose", "debug"];
+const PS_WRITE_VALUE_PARAMS = [
+  "path", "literalpath", "filter", "include", "exclude", "credential", "encoding", "stream", "value", "destination",
+  "fromsession", "tosession", "newname", "name", "itemtype",
+  "erroraction", "warningaction", "informationaction", "progressaction",
+  "errorvariable", "warningvariable", "informationvariable", "outvariable", "outbuffer", "pipelinevariable",
+];
+const PS_WRITE_PARAM_ALIASES: Record<string, string> = {
+  pspath: "literalpath", lp: "literalpath", type: "itemtype", target: "value",
+  vb: "verbose", db: "debug", wi: "whatif", cf: "confirm",
+  ea: "erroraction", wa: "warningaction", infa: "informationaction", proga: "progressaction",
+  ev: "errorvariable", wv: "warningvariable", iv: "informationvariable", ov: "outvariable", ob: "outbuffer", pv: "pipelinevariable",
+};
+const PS_WRITE_ALL_PARAMS = [...PS_WRITE_SWITCH_PARAMS, ...PS_WRITE_VALUE_PARAMS];
+const PS_WRITE_SWITCH_SET = new Set(PS_WRITE_SWITCH_PARAMS);
+const PS_WRITE_EXACT_PARAMS = new Map(PS_WRITE_ALL_PARAMS.map((p) => [p, p]));
+for (const [a, c] of Object.entries(PS_WRITE_PARAM_ALIASES)) PS_WRITE_EXACT_PARAMS.set(a, c);
+function resolvePsWriteParam(flagLc: string): string {
+  const name = String(flagLc ?? "").replace(/^-+/, "");
+  if (!/^[a-z][a-z0-9]*$/.test(name)) return "";
+  const exact = PS_WRITE_EXACT_PARAMS.get(name);
+  if (exact) return exact;
+  const matches = new Set<string>();
+  for (const p of PS_WRITE_ALL_PARAMS) if (p.startsWith(name)) matches.add(p);
+  for (const [a, c] of Object.entries(PS_WRITE_PARAM_ALIASES)) if (a.startsWith(name)) matches.add(c);
+  return matches.size === 1 ? [...matches][0] : "";
 }
 
 function normalizeFsPathForMatch(p) {
@@ -668,8 +955,9 @@ function pathsInCommand(cmd) {
   for (const target of pkgLockWriteTargets(cmd)) push(target);
   forEachShellTokens(cmd, (tokens) => {
     roboEx = false;
-    const { cmdIndex: psCmdIndex } = findGitCommandIndex(tokens);
-    const headTok = String(tokens[psCmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    const psTokens = stripPsAssignmentTokens(tokens);
+    const { cmdIndex: psCmdIndex } = findGitCommandIndex(psTokens);
+    const headTok = String(psTokens[psCmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
     const psReadHead = /^(?:get-content|gc|cat|type|select-string|sls)(?:\.exe)?$/.test(headTok);
     // PS 写 cmdlet 的 -Path/-LiteralPath 同样接受逗号 string[]（pwsh 实测 Set-Content a,b val 同时改写两个文件）；
     // 别名经本机 pwsh 7 Get-Alias 核对（含 WinPS 5.1 sc）；按参数位置跟踪跳过带值命名旗标的值（如 -Encoding utf8），
@@ -679,14 +967,14 @@ function pathsInCommand(cmd) {
     if (psWriteHead) {
       let expect = 0; // 0 无待消费旗标值；1 路径旗标值（按 Path 拆逗号）；2 其他带值旗标值（不拆逗号、不占位置参数）
       let seenPos = 0;
-      for (let k = psCmdIndex + 1; k < tokens.length; k++) {
-        const tk0 = String(tokens[k] ?? "");
+      for (let k = psCmdIndex + 1; k < psTokens.length; k++) {
+        const tk0 = String(psTokens[k] ?? "");
         if (expect === 2) { expect = 0; continue; }
         if (expect === 1) { psPathArgIdx.add(k); expect = 0; continue; }
         if (tk0.startsWith("-")) {
           if (tk0.includes(":")) continue;
           if (isPsPathFlagToken(tk0.toLowerCase())) expect = 1;
-          else if (!/^-(?:force|nonewline|raw|passthru|recurse|container|confirm|whatif|verbose|debug)$/i.test(tk0)) expect = 2;
+          else if (!PS_WRITE_SWITCH_SET.has(resolvePsWriteParam(tk0.toLowerCase()))) expect = 2;
           continue;
         }
         if (seenPos === 0) psPathArgIdx.add(k);
@@ -695,10 +983,10 @@ function pathsInCommand(cmd) {
     }
     const gitInv = parseGitInvocation(tokens);
     const revPathGit = Boolean(gitInv && (gitInv.sub === "show" || gitInv.sub === "cat-file" || gitInv.sub === "archive" || gitInv.sub === "ls-tree"));
-    for (let i = 0; i < tokens.length; i++) {
-      const tk = tokens[i];
+    for (let i = 0; i < psTokens.length; i++) {
+      const tk = psTokens[i];
       if (typeof tk !== "string" || !tk) continue;
-      const prev = i > 0 ? String(tokens[i - 1] ?? "").toLowerCase() : "";
+      const prev = i > 0 ? String(psTokens[i - 1] ?? "").toLowerCase() : "";
       const exArg = stepRoboEx(tk) || isExcludeFlag(prev);
       const psArr = i > 0 && !tk.startsWith("-") && (
         (psReadHead && prev !== "-pattern" && prev !== "-encoding" && prev !== "-filter") ||
@@ -1201,7 +1489,7 @@ function startProcessInnerScriptEntries(tokens) {
   const out = [];
   for (let j = 0; j < tokens.length; j++) {
     const base = String(tokens[j] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
-    if (base !== "start-process" && base !== "saps") continue;
+    if (base !== "start-process" && base !== "saps" && base !== "start") continue;
     let target = "";
     let inArgList = false;
     const argParts = [];
@@ -1231,7 +1519,8 @@ function startProcessInnerScriptEntries(tokens) {
           continue;
         }
         // 数组/括号内的参数旗标（如 '-Command'、'-NoProfile'）经 token 化后仍以 - 开头且不属于外层参数：留在 ArgumentList 载荷。
-        if (inArgList) argParts.push(t);
+        // 位置/引号载荷 tokenize 后引号被剥，`'-Command ni ...'` 同样以 - 开头且已确定 target 时按载荷保留，避免被丢弃漏检。
+        if (inArgList || target) argParts.push(t);
         continue;
       }
       if (inArgList) {
@@ -1245,15 +1534,62 @@ function startProcessInnerScriptEntries(tokens) {
     }
     if (!target || !SHELL_BIN_RE.test(target)) continue;
     const args = positionalArgs.concat(argParts);
-    // PowerShell -ArgumentList 可写成数组 @('a','b') 或括号表达式 ('a b')：去掉外层 @(/括号并拆逗号，
-    // 还原为可供内层 shell 词法解析的线性参数串，避免载荷留在括号段内被外层 scanShell 拆散。
-    const payload = args.join(" ").replace(/@\s*\(/g, " ").replace(/[()]/g, " ").replace(/,/g, " ").replace(/\s+/g, " ").trim();
+    const payload = normalizeStartProcessPayload(args);
     if (!payload) continue;
     const isPs = PS_BIN_RE.test(target);
     const isCmd = CMD_BIN_RE.test(target);
     out.push({ script: `${target} ${payload}`, posix: !isPs && !isCmd });
   }
   return out;
+}
+
+// PowerShell -ArgumentList 可写成数组 @('a','b') 或括号表达式 ('a b')：仅剥掉包裹整个载荷的外层 @(/括号，
+// 顶层逗号还原为空格；载荷内的 $()/Write-Output (...) 括号必须保留（旧全局去括号会把子脚本拆散致 ni 命令位漏检）。
+function normalizeStartProcessPayload(args) {
+  let s = args.join(" ").trim();
+  for (let guard = 0; guard < 4 && s; guard++) {
+    const atArr = s.startsWith("@(");
+    const plainParen = !atArr && s.startsWith("(") && !s.startsWith("$(");
+    if (!atArr && !plainParen) break;
+    const openIdx = atArr ? 1 : 0;
+    let depth = 0;
+    let quote = "";
+    let closesAtEnd = false;
+    for (let i = openIdx; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === "\\") { i++; continue; }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) { closesAtEnd = i === s.length - 1; break; }
+      }
+    }
+    if (!closesAtEnd) break;
+    s = s.slice(openIdx + 1, -1).trim();
+  }
+  let out = "";
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      out += ch;
+      if (ch === "\\") { if (i + 1 < s.length) out += s[++i]; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; out += ch; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) { out += " "; continue; }
+    out += ch;
+  }
+  return out.replace(/\s+/g, " ").trim();
 }
 
 // eval 把参数拼接成脚本再次执行：token 化引号被剥后 payload 仍须递归按 shell 词法检查。
@@ -1651,7 +1987,7 @@ function aliasValueIsDangerous(v) {
 // 这里只按引号外命令分隔符（; & | { } 换行）切原始命令块并做 token 化，专供 Start-Process 载荷提取，不改变 visit 的段语义。
 function startProcessTokenGroups(cmd, posix) {
   const raw0 = String(cmd ?? "");
-  if (!/\b(?:start-process|saps)\b/i.test(raw0)) return [];
+  if (!/\b(?:start-process|saps|start)\b/i.test(raw0)) return [];
   const raw = posix ? raw0.replace(/\\\r?\n/g, "") : raw0.replace(/`\r?\n/g, "");
   const groups = [];
   let cur = "";
@@ -1659,12 +1995,12 @@ function startProcessTokenGroups(cmd, posix) {
   const flush = () => {
     const seg = cur.trim();
     cur = "";
-    if (!seg || !/\b(?:start-process|saps)\b/i.test(seg)) return;
+    if (!seg || !/\b(?:start-process|saps|start)\b/i.test(seg)) return;
     const tokens = tokenizeSegment(seg, posix || POSIX_SHELL_HEAD_RE.test(seg));
     if (!tokens.length) return;
     const { cmdIndex } = findGitCommandIndex(tokens);
     const head = String(tokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
-    if (head === "start-process" || head === "saps") groups.push(tokens);
+    if (head === "start-process" || head === "saps" || head === "start") groups.push(tokens);
   };
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];

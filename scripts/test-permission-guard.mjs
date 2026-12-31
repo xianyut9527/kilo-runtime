@@ -3382,6 +3382,74 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
         const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
         return a === "" && b === "";
       }))).every(Boolean));
+
+    // 2026-12-31 二次补漏：Start-Process 位置/引号载荷以 - 开头、start 别名、载荷内 $()/Write-Output (...) 括号保留；
+    // PS 写 cmdlet 参数前缀/别名；Node truncate 形态；Python 链式/注解/括号赋值、嵌套/链式 Path、os.open 别名/flags；
+    // PowerShell 赋值前缀中的写别名；Ruby File.new/binwrite。
+    const r7WriteHard = [
+      "Start-Process pwsh '-Command ni package-lock.json'",
+      "Start-Process -FilePath pwsh '-Command ni package-lock.json'",
+      "Start-Process -Wait pwsh '-Command ni package-lock.json'",
+      "start pwsh -ArgumentList '-Command ni package-lock.json'",
+      "start -FilePath pwsh -ArgumentList '-Command','ni package-lock.json'",
+      "Start-Process pwsh -ArgumentList '-Command','$(ni package-lock.json)'",
+      "Start-Process pwsh -ArgumentList '-Command','Write-Output (ni package-lock.json)'",
+      "Start-Process pwsh -ArgumentList '-Command','(ni package-lock.json)'",
+      "Remove-Item -Fo package-lock.json,foo",
+      "Remove-Item -R package-lock.json,foo",
+      "Remove-Item -Rec package-lock.json,foo",
+      "rm -r package-lock.json,foo",
+      "Set-Content -Fo package-lock.json '{}'",
+      "Set-Content -vb package-lock.json '{}'",
+      "Set-Content -db package-lock.json '{}'",
+      "Set-Content -LP package-lock.json '{}'",
+      "Set-Content -AsByteStream package-lock.json 1",
+      "node -e \"require('fs/promises').truncate('package-lock.json',0)\"",
+      "node -e \"const { promises } = require('fs'); promises.truncate('package-lock.json',0)\"",
+      "node -e \"const f = require('fs'); f.truncate('package-lock.json',0)\"",
+      "python -c \"from pathlib import Path; p = q = Path('package-lock.json'); q.replace('x')\"",
+      "python -c \"from pathlib import Path; p: Path = Path('package-lock.json'); p.open('w')\"",
+      "python -c \"from pathlib import Path; p = (Path('package-lock.json')); p.replace('x')\"",
+      "python -c \"from pathlib import Path; import os; Path(os.path.join('x','package-lock.json')).replace('y')\"",
+      "python -c \"from pathlib import Path; import os; Path(os.path.join('x','package-lock.json')).open('w')\"",
+      "python -c \"from pathlib import Path; p=Path('a;b'); p.replace('package-lock.json')\"",
+      "python -c \"from pathlib import PosixPath; PosixPath('package-lock.json').unlink()\"",
+      "python -c \"from pathlib import WindowsPath; p=WindowsPath('package-lock.json'); p.write_text('x')\"",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json').expanduser(); p.replace('x')\"",
+      "python -c \"from pathlib import Path; p=Path.home() / 'package-lock.json'; p.replace('x')\"",
+      "python -c \"import os as o; o.open('package-lock.json', 1)\"",
+      "python -c \"from os import open as oopen; oopen('package-lock.json', 1)\"",
+      "python -c \"import os; flags = os.O_WRONLY | os.O_CREAT; os.open('package-lock.json', flags)\"",
+      "python -c \"import os as o; flags = o.O_WRONLY; o.open('package-lock.json', flags)\"",
+      "pwsh -Command '$x = ni -Force package-lock.json'",
+      "pwsh -Command '$x=ni package-lock.json'",
+      "ruby -e \"File.new('package-lock.json','w')\"",
+      "ruby -e \"File.binwrite('package-lock.json','x')\"",
+    ];
+    t("二次补漏: Start-Process/start 载荷、PS 参数前缀、Node truncate、Python 链式 Path/os.open 别名、PS 赋值别名与 Ruby File.new 双模式硬拦",
+      (await Promise.all(r7WriteHard.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a !== "" && b !== "";
+      }))).every(Boolean));
+    t("二次补漏: Start-Process/start 位置与数组载荷内层读取 .env 非静默放行",
+      (await Promise.all([
+        "Start-Process pwsh '-Command Get-Content .env'",
+        "Start-Process -FilePath pwsh '-Command Get-Content .env'",
+        "Start-Process -Wait pwsh '-Command Get-Content .env'",
+        "start pwsh -ArgumentList @('-Command','Get-Content .env')",
+      ].map(credBlockedOrNativeAsk))).every(Boolean));
+    const r7Benign = [
+      "Set-Content -Fo note.txt 'a,.env'",
+      "Set-Content -vb note.txt 'a,.env'",
+      "python -c \"from pathlib import Path; p=Path('package-lock.json'); print('p.unlink()', p.read_text())\"",
+      "python -c \"import os as o; o.open('package-lock.json', o.O_RDONLY)\"",
+      "ruby -e \"puts File.new('package-lock.json','r').read\"",
+    ];
+    t("二次补漏: PS 开关别名良性值、Python 字符串字面量/只读 os 别名与 Ruby 只读 File.new 双模式不误伤",
+      (await Promise.all(r7Benign.map(async (command) => {
+        const [a, b] = await Promise.all([withAuto(false, () => errOf("bash", { command })), withAuto(true, () => errOf("bash", { command }))]);
+        return a === "" && b === "";
+      }))).every(Boolean));
   });
 }
 

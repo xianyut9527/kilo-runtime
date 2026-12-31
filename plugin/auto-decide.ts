@@ -41,52 +41,78 @@ function clipToChars(text, limit, tail = false) {
 // 外发裁决 prompt 前统一脱敏（复用 memory-store 纯函数脱敏 + Bearer/GitHub/Slack token、通用 URL userinfo
 // 与 URL 编码 query 密钥）。只用于送模型的文本与回显的错误摘要，不改本地 label 匹配用的原始结构。
 // 引号敏感键的值终点扫描：支持含转义的引号串、跨行且字符串内可含 ]/} 的多层配平容器 [...]/{...}、裸标量。
-// 只消费值自身区间（遇换行的未闭合引号止于行尾），既不因字符串内闭合符提前截断泄露余下元素，也不越过逗号吞后续字段。
+// 只消费值自身区间：顶部未闭合引号止于行尾；容器内引号须在本行闭合才进入引号态（撇号 don't 或未闭合
+// 引号不再吞到 EOF）；未闭合容器止于起始行尾；裸标量遇逗号/分号/括号/CJK/换行、URL、下一个 key= 或
+// 查询参数 &name= 即止。既不因字符串内闭合符提前截断泄露余下元素，也不越过边界吞后续字段。
+const SENSITIVE_KEY_SRC = String.raw`(?:set[-_])?cookies?|authorization|credentials?|signatures?|[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?keys?|[A-Za-z0-9_-]+[_-]keys?|keys?|密码|口令`;
+const QUOTED_FIELD_RE = new RegExp(String.raw`(["'])(${SENSITIVE_KEY_SRC})\1\s*[:=：]\s*`, "gi");
+const ESCAPED_QUOTED_FIELD_RE = new RegExp(String.raw`\\"(${SENSITIVE_KEY_SRC})\\"\s*[:=：]\s*\\"((?:[^"\\]|\\[\s\S])*)\\"`, "gi");
+const UNQUOTED_FIELD_RE = new RegExp(
+  String.raw`(?<![A-Za-z0-9_])((?:[A-Za-z0-9_-]*(?:(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?keys?)|credentials?|signatures?|[A-Za-z0-9_-]+[_-]keys?|keys?))(?![A-Za-z0-9])\s*[:=：]\s*`,
+  "gi",
+);
+const QUOTED_SCALAR_RE = /^(?:[^\s,;，。；}\]\n&]|&(?![A-Za-z0-9_.-]+\s*[=：]))+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])(?:[^\s,;，。；、\u4e00-\u9fff\n&]|&(?![A-Za-z0-9_.-]+\s*[=：]))+)*/;
+const CHINESE_FIELD_RE = /(密码|口令)(?:\s*(?:[:：=]|是|为)\s*|\s+)/g;
+const COOKIE_ATTR_RE = /^(?:expires|max-age|domain|path|samesite|secure|httponly|priority|partitioned|version|comment)$/i;
+
+function quoteCloseOnLine(s, from, quote) {
+  const nl = s.indexOf("\n", from);
+  const max = nl < 0 ? s.length : nl;
+  for (let j = from; j < max; j++) {
+    if (s[j] === "\\") { j++; continue; }
+    if (s[j] === quote) return j + 1;
+  }
+  return -1;
+}
+
+function containerValueEnd(s, from) {
+  const stack = [s[from] === "[" ? "]" : "}"];
+  const nl = s.indexOf("\n", from);
+  const firstLineEnd = nl < 0 ? s.length : nl;
+  let j = from + 1;
+  while (j < s.length && stack.length) {
+    const ch = s[j];
+    if (ch === '"' || ch === "'") {
+      const qEnd = quoteCloseOnLine(s, j + 1, ch);
+      j = qEnd > j ? qEnd : j + 1;
+      continue;
+    }
+    if (ch === "[") stack.push("]");
+    else if (ch === "{") stack.push("}");
+    else if (ch === "]" || ch === "}") {
+      if (stack[stack.length - 1] !== ch) return j + 1;
+      stack.pop();
+    }
+    j++;
+  }
+  return stack.length ? firstLineEnd : j;
+}
+
 function quotedSensitiveValueEnd(s, from) {
   let i = from;
   while (i < s.length && /\s/.test(s[i])) i++;
   if (i >= s.length) return -1;
   const c = s[i];
   if (c === '"' || c === "'") {
+    const qEnd = quoteCloseOnLine(s, i + 1, c);
+    if (qEnd > i) return qEnd;
     const nl = s.indexOf("\n", i);
-    const max = nl < 0 ? s.length : nl;
-    for (let j = i + 1; j < max; j++) {
-      if (s[j] === "\\") { j++; continue; }
-      if (s[j] === c) return j + 1;
-    }
-    return max;
+    return nl < 0 ? s.length : nl;
   }
-  if (c === "[" || c === "{") {
-    const stack = [c === "[" ? "]" : "}"];
-    let quote = "";
-    let j = i + 1;
-    while (j < s.length && stack.length) {
-      const ch = s[j];
-      if (quote) {
-        if (ch === "\\") { j += 2; continue; }
-        if (ch === quote) quote = "";
-        j++;
-        continue;
-      }
-      if (ch === '"' || ch === "'") { quote = ch; j++; continue; }
-      if (ch === "[") stack.push("]");
-      else if (ch === "{") stack.push("}");
-      else if (ch === "]" || ch === "}") {
-        if (stack[stack.length - 1] !== ch) return j + 1;
-        stack.pop();
-      }
-      j++;
-    }
-    return j;
-  }
-  // 裸标量值可含空格续词（如 "key": abc def），但遇逗号/分号/括号/CJK/换行、URL 或下一个 key= 字段即止。
-  const m = /^[^\s,;，。；}\]\n]+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])[^\s,;，。；、\u4e00-\u9fff\n]+)*/.exec(s.slice(i));
+  if (c === "[" || c === "{") return containerValueEnd(s, i);
+  const m = QUOTED_SCALAR_RE.exec(s.slice(i));
   return i + (m ? m[0].length : 0);
+}
+
+function redactEscapedQuotedFields(text) {
+  ESCAPED_QUOTED_FIELD_RE.lastIndex = 0;
+  return String(text ?? "").replace(ESCAPED_QUOTED_FIELD_RE, '\\"$1\\":\\"***\\"');
 }
 
 function redactQuotedFields(text) {
   const s = String(text ?? "");
-  const re = /(["'])((?:set[-_])?cookies?|authorization|credentials?|signatures?|[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?keys?|[A-Za-z0-9_-]+[_-]keys?|keys?|密码|口令)\1\s*[:=：]\s*/gi;
+  const re = QUOTED_FIELD_RE;
+  re.lastIndex = 0;
   let out = "";
   let last = 0;
   for (let m = re.exec(s); m; m = re.exec(s)) {
@@ -99,24 +125,82 @@ function redactQuotedFields(text) {
   return out + s.slice(last);
 }
 
+// 未加引号的敏感键（含复数和 credential/signature/keys 形态）同样按完整值区间脱敏：支持容器值
+// （console.log 的 token: [ 'a', 'b' ] 不再只掩首元素）与查询参数边界（?token=x&keep=1 保留 keep）。
+function redactUnquotedFields(text) {
+  const s = String(text ?? "");
+  const re = UNQUOTED_FIELD_RE;
+  re.lastIndex = 0;
+  let out = "";
+  let last = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    const start = m.index + m[0].length;
+    const end = quotedSensitiveValueEnd(s, start);
+    if (end <= start) continue;
+    out += s.slice(last, m.index) + `${m[1]}: *** `;
+    last = end;
+    re.lastIndex = end;
+  }
+  return out + s.slice(last);
+}
+
+function redactChinesePasswords(text) {
+  const s = String(text ?? "");
+  const re = CHINESE_FIELD_RE;
+  re.lastIndex = 0;
+  let out = "";
+  let last = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    const start = m.index + m[0].length;
+    const end = quotedSensitiveValueEnd(s, start);
+    if (end <= start) continue;
+    out += s.slice(last, m.index) + `${m[1]}: *** `;
+    last = end;
+    re.lastIndex = end;
+  }
+  return out + s.slice(last);
+}
+
+// Cookie/Set-Cookie 整段处理：JSON 容器只掩容器值保留后文；Set-Cookie 的 Path/Domain/Expires 等
+// 非凭据属性原样保留；无 name= 的裸值（opaque token）同样掩码，不再原样外泄。
+function maskCookieHeaderValue(value, isSetCookie) {
+  const lead = /^\s*/.exec(value)[0];
+  const rest = value.slice(lead.length);
+  if (!rest) return value;
+  if (rest[0] === "{" || rest[0] === "[") {
+    const end = containerValueEnd(rest, 0);
+    return lead + "***" + rest.slice(end);
+  }
+  return lead + rest.split(";").map((seg) => {
+    const m = /^(\s*)(.*)$/.exec(seg);
+    const ws = m[1];
+    const body = m[2];
+    if (!body) return seg;
+    const eq = body.indexOf("=");
+    const name = eq > 0 ? body.slice(0, eq) : body;
+    if (isSetCookie && COOKIE_ATTR_RE.test(name.trim())) return seg;
+    return ws + (eq > 0 ? `${name}=***` : "***");
+  }).join(";");
+}
+
 function redactOutbound(text) {
   // redactSecrets 的通用键值/Authorization 规则走 maskValue（保留首 4 尾 2）且先于本层 Bearer 规则执行，
   // 会把 Bearer *** 与长口令截成首 4 尾 2 片段；外发给网关评委前先把口令类键值与 Bearer 整值全掩。
   // 引号包裹的 JSON/JS 键先按完整值区间替换为 `键: *** `（尾部空格作分隔，防随后 redactSecrets 的 \S+ 越过逗号吞后续字段）。
-  const pre = redactQuotedFields(text)
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer ***")
-    // Authorization 值可带 scheme（Basic/Digest/Negotiate/AWS4-HMAC-SHA256 等），scheme 后的凭据 token 与值须一并整段掩码。
-    .replace(/(authorization\s*[:=：]\s*)(?:(?:basic|bearer|digest|token|negotiate|ntlm|aws4[-_]?hmac[-_]?sha256)\s+)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；]+)/gi, "$1***")
-    // AWS SigV4 的 Credential/Signature 参数与 Cookie/Set-Cookie 各 pair 值整段掩码（不允许保留首4尾2指纹）。
-    .replace(/\b(Signature\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
-    .replace(/\b(Credential\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
-    .replace(/\b((?:set[-_])?cookies?\s*[:=：]\s*)([^\r\n]*)/gi, (m, p, v) =>
-      /^\s*[[{]/.test(v) ? `${p}***` : p + v.replace(/([A-Za-z0-9_.-]+=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;\s,，。；)"']+)/g, "$1***"))
-    // 键名支持复合形态（client_secret/refresh_token/aws_secret_access_key/auth_key/裸 key 等）；未加引号值可含 ASCII 空格续词
-    // （password: my secret），但遇到下一个 key=/key: 字段、URL、CJK 或标点即止；仅接受 : = ： 分隔，避免把 "token economy" 散文误掩。
-    .replace(/(?<![A-Za-z0-9_])((?:[A-Za-z0-9_-]*(?:(?:passw(?:or)?d|pwd|secret|token)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?key)|[A-Za-z0-9_-]+[_-]key|key))(?![A-Za-z0-9])\s*[:=：]\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；、]+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])[^\s,;，。；、\u4e00-\u9fff]+)*)/gi, "$1 ***")
-    // 中文口令句式补齐“是/为”、无空格短值（密码是ab）与含空格英文短语（密码: my secret pass）。
-    .replace(/(密码|口令)(?:\s*(?:[:：=]|是|为)\s*|\s+)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；、]+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])[^\s,;，。；、\u4e00-\u9fff]+)*)/g, "$1 ***");
+  const pre = redactChinesePasswords(
+    redactUnquotedFields(
+      redactQuotedFields(redactEscapedQuotedFields(text))
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer ***")
+        // Authorization 值可带任意 scheme（Basic/Digest/Negotiate/AWS4-HMAC-SHA256/ApiKey 等），
+        // scheme 后的凭据 token 与值须一并整段掩码，不能因未知 scheme 名漏掩后面凭据。
+        .replace(/(authorization\s*[:=：]\s*)(?:(?:[A-Za-z][A-Za-z0-9_-]*)\s+)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；]+)/gi, "$1***")
+        // AWS SigV4 的 Credential/Signature 参数与 Cookie/Set-Cookie 值整段掩码（不允许保留首4尾2指纹）。
+        .replace(/\b(Signature\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
+        .replace(/\b(Credential\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
+        .replace(/\b((?:set[-_])?cookies?\s*[:=：]\s*)([^\r\n]*)/gi, (m, p, v) =>
+          p + maskCookieHeaderValue(v, /^set[-_]?cookies?/i.test(p))),
+    ),
+  );
   return redactSecrets(pre)
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "***")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "***")
