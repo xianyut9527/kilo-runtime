@@ -24,6 +24,7 @@ function decisionTimeoutMs(env = process.env) {
 
 function clipToChars(text, limit, tail = false) {
   const t = String(text ?? "");
+  if (limit <= 0) return "";
   if (t.length <= limit) return t;
   if (!tail) {
     let cut = t.slice(0, limit);
@@ -40,12 +41,21 @@ function clipToChars(text, limit, tail = false) {
 // 外发裁决 prompt 前统一脱敏（复用 memory-store 纯函数脱敏 + Bearer/GitHub/Slack token、通用 URL userinfo
 // 与 URL 编码 query 密钥）。只用于送模型的文本与回显的错误摘要，不改本地 label 匹配用的原始结构。
 function redactOutbound(text) {
-  return redactSecrets(String(text ?? ""))
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer ***")
+  // redactSecrets 的通用键值/Authorization 规则走 maskValue（保留首 4 尾 2）且先于本层 Bearer 规则执行，
+  // 会把 Bearer *** 与长口令截成首 4 尾 2 片段；外发给网关评委前先把口令类键值与 Bearer 整值全掩。
+  const pre = String(text ?? "")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer ***")
+    // Authorization 值可带 scheme（Basic/Digest/Negotiate 等），scheme 后的凭据 token 与值须一并整段掩码。
+    .replace(/(authorization\s*[:=：]\s*)(?:(?:basic|bearer|digest|token|negotiate|ntlm)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;，。；]+)/gi, "$1***")
+    // 键名支持复合形态（client_secret/refresh_token/aws_secret_access_key 等）；未加引号值可含 ASCII 空格续词
+    // （password: my secret），但遇到下一个键值/中文/标点即止；仅接受 : = ： 分隔，避免把 "token economy" 散文误掩。
+    .replace(/(?<![A-Za-z0-9_])([A-Za-z0-9_-]*(?:(?:passw(?:or)?d|pwd|secret|token)|(?:api|secret|private|access|signing|encryption)[_-]?key))(?![A-Za-z0-9])\s*[:=：]\s*("[^"]*"|'[^']*'|[^\s,;，。；、]+(?:\s+(?![A-Za-z0-9_-]*(?:passw|pwd|secret|token|key)[A-Za-z0-9_-]*\s*[:=：])[^\s,;，。；、\u4e00-\u9fff]+)*)/gi, "$1 ***")
+    // 中文口令句式补齐“是/为”与无空格形态（密码是abc）。
+    .replace(/(密码|口令)(?:\s*(?:[:：=]|是|为)\s*|\s+)("[^"]*"|'[^']*'|[^\s，。；、]{3,})/g, "$1 ***");
+  return redactSecrets(pre)
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "***")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "***")
     .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s]+)@/gi, "$1***:***@")
-    .replace(/(密码|口令)(?:\s*[:：=]\s*|\s+)([^\s，。；、]{3,})/g, "$1 ***")
     .replace(/([?&](?:token|key|secret|api[_-]?key|access[_-]?token|password)(?:=|%3d))([^&\s"']+)/gi, "$1***");
 }
 
@@ -123,7 +133,7 @@ function buildDecisionContext(list, limit = MAX_CONTEXT_CHARS) {
     const role = String(m?.info?.role ?? "");
     if (role !== "user" && role !== "assistant") continue;
     const mid = String(m?.info?.id ?? m?.info?.messageID ?? "");
-    if (mid.startsWith("msg_quality_gate_")) continue; // 门禁自动续跑注入，非用户原始意图
+    if (mid.startsWith("msg_quality_gate_") || mid.startsWith("msg_maintenance_heartbeat_")) continue; // 门禁/心跳自动注入，非用户原始意图
     const text = messageText(m);
     if (text) rows.push({ role, text });
   }
@@ -138,10 +148,25 @@ function buildDecisionContext(list, limit = MAX_CONTEXT_CHARS) {
     seen.add(key);
     picked.push(`【${r.role === "user" ? "用户" : "助手"}】${clipToChars(clean, cap, tail)}`);
   };
-  add(rows.find((r) => r.role === "user"), 1600, false);
+  const firstUserRow = rows.find((r) => r.role === "user");
+  add(firstUserRow, 1600, false);
   for (const r of rows.slice(-8)) add(r, 900, r.role === "assistant");
   let out = picked.join("\n\n");
-  if (out.length > limit) out = clipTextTail(out, limit);
+  if (out.length > limit) {
+    // 保留首条用户目标：原实现整段 clipTextTail 会从头裁掉最前面的原始目标（与裁决原则 2「优先推进用户原始目标」矛盾）。
+    const hasHead = Boolean(firstUserRow) && picked.length > 0;
+    if (hasHead) {
+      const headRaw = picked[0];
+      const headBudget = Math.max(0, Math.min(headRaw.length, Math.floor(limit * 0.35)));
+      const headText = clipToChars(headRaw, headBudget, false);
+      const restRaw = picked.slice(1).join("\n\n");
+      const restBudget = limit - headText.length - 2 - 40; // 预留 clipTextTail 中间省略标注开销
+      const restText = restBudget > 0 ? (restRaw.length > restBudget ? clipTextTail(restRaw, restBudget) : restRaw) : "";
+      out = restText ? `${headText}\n\n${restText}` : headText;
+    } else {
+      out = clipTextTail(out, limit);
+    }
+  }
   return redactOutbound(out);
 }
 
@@ -150,22 +175,52 @@ function displayLabel(label) {
   return clipToChars(redactOutbound(flatText(label)), 120, false);
 }
 
+// 评委回传展示值时兼容全/半角括号与大小写差异（sk-***（#2）/sk-***(#2)），避免碰撞编号映射失配。
+function normDisplayForMatch(s) {
+  // 评委回传展示值常在编号括号前多空格（如 "sk-*** (#2)"），折叠空白防碰撞回映射失配静默回退 default。
+  return String(s ?? "").replace(/（/g, "(").replace(/）/g, ")").toLowerCase().replace(/\s+/g, "");
+}
+
+// 展示 label 唯一化：脱敏/截断是多对一映射，两个不同 label 可能显示成同一串；碰撞项追加稳定编号
+// （#i），parseJudgeDecision 用同一变换回映射，避免评委选第二项却被 findIndex 固定映射回首项。
+// counts/used 与解析同口径做全/半角括号+大小写归一，防原始 label 自带 (#N) 时再产生归一后碰撞。
+function optionDisplayLabels(q) {
+  const base = q.options.map((o) => displayLabel(o.label));
+  const counts = new Map();
+  for (const l of base) { const k = normDisplayForMatch(l); counts.set(k, (counts.get(k) || 0) + 1); }
+  const used = new Set(base.map(normDisplayForMatch));
+  return base.map((l, i) => {
+    if (counts.get(normDisplayForMatch(l)) === 1) return l;
+    let out = `${l}（#${i + 1}）`;
+    let k = 1;
+    while (used.has(normDisplayForMatch(out))) { k++; out = `${l}（#${i + 1}-${k}）`; }
+    used.add(normDisplayForMatch(out));
+    return out;
+  });
+}
+
 function questionBlock(q, index) {
   const lines = [];
-  const hText = redactOutbound(flatText(q.header || ""));
-  const qText = redactOutbound(flatText(q.question || "（无题干）"));
+  const hText = clipToChars(redactOutbound(flatText(q.header || "")), 200, false);
+  const qText = clipToChars(redactOutbound(flatText(q.question || "（无题干）")), 2000, false);
   lines.push(`Q${index + 1}${hText ? `【${hText}】` : ""}：${qText}`);
+  const shown = q.options.length > 0 ? optionDisplayLabels(q) : [];
   if (q.options.length > 0) {
     lines.push("可选标签：");
-    for (const o of q.options) {
+    for (let i = 0; i < q.options.length; i++) {
+      const o = q.options[i];
       const desc = o.description ? `：${clipToChars(redactOutbound(flatText(o.description)), 220, true)}` : "";
-      lines.push(`- ${displayLabel(o.label)}${desc}`);
+      lines.push(`- ${shown[i]}${desc}`);
     }
   } else {
     lines.push("（无预设选项，请给出简短 answer 文本建议）");
   }
   if (q.multiple) lines.push("（允许多选）");
-  if (q.default) lines.push(`（默认推荐：${q.default}）`);
+  if (q.default) {
+    const di = q.options.findIndex((o) => o.label === q.default);
+    const dText = di >= 0 ? shown[di] : displayLabel(q.default);
+    if (dText) lines.push(`（默认推荐：${dText}）`);
+  }
   return lines.join("\n");
 }
 
@@ -232,6 +287,7 @@ function parseJudgeDecision(text, questions) {
     const q = questions[i];
     const d = list[i] && typeof list[i] === "object" ? list[i] : {};
     const labels = q.options.map((o) => o.label);
+    const shown = q.options.length > 0 ? optionDisplayLabels(q) : [];
     const rawSelected = Array.isArray(d.selected) ? d.selected : typeof d.selected === "string" ? [d.selected] : [];
     let selected = [];
     for (const raw of rawSelected) {
@@ -239,18 +295,21 @@ function parseJudgeDecision(text, questions) {
       if (!s) continue;
       let hit = labels.find((l) => l === s) || labels.find((l) => l.toLowerCase() === s.toLowerCase());
       if (!hit) {
-        // prompt 中 label 经脱敏展示，评委可能回传脱敏后的 label：映射回原 label 保证本地语义不变。
-        const rIdx = q.options.findIndex((o) => {
-          const rl = displayLabel(o.label);
-          return rl === s || rl.toLowerCase() === s.toLowerCase();
-        });
+        // prompt 中 label 经脱敏/唯一化展示，评委可能回传展示值：按同一变换映射回原 label 保证本地语义不变。
+        const ns = normDisplayForMatch(s);
+        const rIdx = q.options.findIndex((_, i) => normDisplayForMatch(shown[i]) === ns);
         if (rIdx >= 0) hit = labels[rIdx];
+        else {
+          // 碰撞项评委忽略编号回传裸展示值（sk-***）时按展示顺序取首个，避免 decision 静默丢失（兼容旧行为）。
+          const baseIdx = q.options.findIndex((o) => normDisplayForMatch(displayLabel(o.label)) === ns);
+          if (baseIdx >= 0) hit = labels[baseIdx];
+        }
       }
       if (hit && !selected.includes(hit)) selected.push(hit);
     }
     if (!q.multiple && selected.length > 1) selected = selected.slice(0, 1);
     const answer = typeof d.answer === "string" ? clipToChars(d.answer.trim(), 500, false) : "";
-    const reason = typeof d.reason === "string" ? d.reason.trim().slice(0, 180) : "";
+    const reason = typeof d.reason === "string" ? clipToChars(d.reason.trim(), 180, false) : "";
     if (labels.length > 0 && selected.length === 0) {
       out.push(decisionFallback(q, reason || "评委未返回有效选项，按默认/首选项自动选择"));
       continue;
@@ -338,19 +397,21 @@ async function resolveAutoDecideSingle(ctx, input, sessionID, list, messagesFail
   if (msgInfo.isSingle && msgInfo.pin && msgInfo.routable) {
     return { isSingle: true, pin: msgInfo.pin, blocked: false, note: "", model: msgInfo.pin };
   }
-  if (msgInfo.isSingle) {
+  // 仅当消息明确给了不可路由模型（msgInfo.blocked）或缺 ctx 时直接阻断；消息仅带 agent:"single"
+  // 而未带 model 字段（宿主部分消息形态）时不误判，继续经 session.get 取会话当前模型兜底。
+  if (msgInfo.isSingle && (msgInfo.blocked || !ctx)) {
     return { isSingle: true, pin: "", blocked: true, note: SINGLE_BLOCK_NOTE, model: "" };
   }
   // 与 singleSessionInfoOf 同一窗口判定「有无 agent/mode 标记」：最近一条 user 消息及其之后的消息
   // （无 user 消息时才看全列表）。此前扫全列表会把「旧 single 标记 + 最新无标记 user」误判为非 single
   // 而跳过 session.get 复核（fail-open）；窗口内无有效标记时一律回退 session.get（防漏判 single 走多模型网关）。
-  const arr = Array.isArray(list) ? list : [];
+  const arr = Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : [];
   let winStart = 0;
   for (let i = arr.length - 1; i >= 0; i--) {
     if (arr[i]?.info?.role === "user") { winStart = i; break; }
   }
   const hasWindowFlag = arr.slice(winStart).some((m) => Boolean(String(m?.info?.agent || m?.info?.mode || "").trim()));
-  if (!messagesFailed && !ctxSingle && hasWindowFlag) {
+  if (!messagesFailed && !ctxSingle && !msgInfo.isSingle && hasWindowFlag) {
     return { isSingle: false, pin: "", blocked: false, note: "", model: "" };
   }
   const get = ctx?.client?.session?.get;
@@ -413,7 +474,7 @@ export const AutoDecide = async (ctx: any = {}, options: any = {}) => {
   try {
     return await AutoDecideImpl(ctx && typeof ctx === "object" ? ctx : {}, options && typeof options === "object" ? options : {});
   } catch (e) {
-    console.error(TAG, "init failed (插件已降级禁用):", e?.message ?? e);
+    console.error(TAG, "init failed (插件已降级禁用):", redactOutbound(flatText(e?.message ?? String(e))));
     return {};
   }
 };
@@ -483,11 +544,17 @@ async function AutoDecideImpl(ctx: any = {}, options: any = {}) {
                 const deadline = Date.now() + budgetMs;
                 const idleMs = Math.min(30_000, Math.max(1_000, budgetMs));
                 const askFn = typeof options.ask === "function" ? options.ask : askWithDeadline;
-                modelLabel = models[0];
-                routeKey = "gw:" + String(cfg.baseURL) + "|" + pin + "|" + models.join(",") + "|" + String(effort ?? "");
+                // hx-client.ask 在 singleModel 参数为空时仍回落模块级 singleModelCache（loadCfg 写入的
+                // provider.options.singleModel）覆盖实际请求模型：此处显式对齐 routePin，避免空转重试 N 个
+                // 实际同模的候选、modelLabel 虚报未调用的候选名并漏判同源降级（与 dual-review cfgPin 同口径）。
+                const cfgPin = single.isSingle ? "" : (normalizeModelPin(cfg.singleModel) || normalizeModelPin(cfg?.options?.singleModel));
+                const routePin = pin || cfgPin;
+                const attemptModels = routePin ? [routePin] : models;
+                modelLabel = attemptModels[0];
+                routeKey = "gw:" + String(cfg.baseURL) + "|" + routePin + "|" + attemptModels.join(",") + "|" + String(effort ?? "");
                 judgeCall = async (prompt) => {
                   let lastErr = null;
-                  for (const model of models) {
+                  for (const model of attemptModels) {
                     if (Date.now() >= deadline) break;
                     try {
                       const text = await askFn(
@@ -499,7 +566,7 @@ async function AutoDecideImpl(ctx: any = {}, options: any = {}) {
                           timeoutMs: budgetMs,
                           idleMs,
                           attempts: undefined,
-                          singleModel: pin || undefined,
+                          singleModel: routePin || undefined,
                           reasoningEffort: effort,
                         },
                         deadline,
@@ -563,12 +630,13 @@ async function AutoDecideImpl(ctx: any = {}, options: any = {}) {
           if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value);
           cache.set(cacheKey, { decisions: result.decisions, meta, at: Date.now() });
         }
-        const picks = clipToChars(result.decisions.map((d) => d.selected?.join("+") || d.answer || "-").join(" | "), 160, true);
+        // d.selected 保存未脱敏的原 label（可能含 sk-... 密钥），console.error 落 stderr 前同样脱敏压平。
+        const picks = clipToChars(redactOutbound(flatText(result.decisions.map((d) => d.selected?.join("+") || d.answer || "-").join(" | "))), 160, true);
         console.error(TAG, `session=${sessionID || "-"} 自动裁决 ${questions.length} 项（${meta.model || "fallback"}）: ${picks}`);
         throw makeDecisionError(questions, result.decisions, meta);
       } catch (e) {
         if (e && e.__autoDecide) throw e;
-        console.error(TAG, "hook error:", e?.message ?? e);
+        console.error(TAG, "hook error:", redactOutbound(flatText(e?.message ?? String(e))));
       }
     },
   };

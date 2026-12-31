@@ -18,7 +18,9 @@ const WRAPPERS = String.raw`sudo|command|exec|nohup|env|nice|doas|timeout|xargs|
 // （`env -i A=1 ×150` 实测 >120s 指数回溯），值位加互斥排除——不得是危险词（r3 语义）、
 // 不得是 wrapper 名、不得是纯数字、不得含 `=`——使每段输入只有唯一分解，回溯线性化。
 // 引号开头的值依旧不吞（`-c "payload"` 落回命令位）。
-const CMD_START = String.raw`(?:^|[;&|\x60\r\n(){}])\s*(?:(?:(?:` + WRAPPERS + String.raw`)\s+)|(?:[-/]\S+(?:\s+(?!` + DANGER_WORDS + String.raw`\b)(?!(?:` + WRAPPERS + String.raw`)\b)(?!\d+\b)[^"'\-=\s][^"'\=\s]*)?\s+)|(?:\w+=\S*\s+)|(?:\d+\s+))*`;
+// 2026-12-31 ReDoS 修复（F5 双源证实）：旗标/赋值 token 不得吞入 ;&|(){} 等命令位分隔符与引号，
+// 否则 `;`×60000、内联 JSON `{a:1,`×20000 在每个锚点后吞到串尾再逐字回溯，呈二次方复杂度冻结宿主事件循环。
+const CMD_START = String.raw`(?:^|[;&|\x60\r\n(){}])\s*(?:(?:(?:` + WRAPPERS + String.raw`)\s+)|(?:[-/][^\s;&|()<>\x60{}"']+(?:\s+(?!` + DANGER_WORDS + String.raw`\b)(?!(?:` + WRAPPERS + String.raw`)\b)(?!\d+\b)[^"'\-=\s][^"'\=\s]*)?\s+)|(?:\w+=[^\s;&|()<>\x60{}]*\s+)|(?:\d+\s+))*`;
 // git 全局旗标链（r5 补）：`git -C repo push --force` / `git --git-dir=x reset --hard` 这类
 // 在 git 与子命令之间穿插全局旗标的形态，原 `\bgit\s+子命令` 锚不住。迭代用 (?=(X))\1
 // 原子化模拟（防 `-C a ×100` 指数回溯）；值不得是受控子命令（防 `--git-dir=x push` 中
@@ -35,7 +37,8 @@ const GIT_FLAGS = String.raw`(?:(?=(-{1,2}[A-Za-z][\w-]*(?:=[^\s"']*)?(?:(?:\s+"
 // 锚定命令位会打开 `find -exec rm`/`docker exec rm` 真实逃逸面，两害相权保留非锚定覆盖。
 // 本层定位为防误伤兜底而非对抗性沙箱，对抗性绕过由静态规则与人工确认兜底。
 // 可选「盘符 / 路径」前缀（`C:\Windows\System32\format.com`、`./format C:`、`C:format`）
-const PATH_PREFIX = String.raw`(?:[A-Za-z]:)?(?:[^\s]*[\\/])?`;
+// PATH_PREFIX 同样禁止跨越命令位分隔符/引号，保证路径前缀匹配段长有界、整体线性。
+const PATH_PREFIX = String.raw`(?:[A-Za-z]:)?(?:[^\s;&|()<>\x60{}"']*[\\/])?`;
 // 命令名之后必须是空白/重定向/管道/斜杠/分隔符/右括号/行尾
 // （`format>nul`、`format|more`、`format;rm`、`iex(...)` 等无空白直连同构形态），
 // 用于把 format 与只读 Format-Table（后接 `-`）区分开。
@@ -109,6 +112,7 @@ const SECRET_PATH = [
   /(^|[\\/])\.netrc$/i,
   /(^|[\\/])\.git-credentials$/i, // git credential store 明文令牌（r5 补）
   /(^|[\\/])auth\.json$/i,
+  /(^|[\\/])application_default_credentials\.json$/i,
   /(^|[\\/])id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/i,
   /(^|[\\/])\.env(\.[\w.-]+)?$/i, // .env / .env.local / .env.production
 ];
@@ -138,15 +142,180 @@ const PROTECTED_PATH = [
   /(^|[\\/])\.kilo[\\/]agent-manager\.json$/i,
 ];
 
+// 包管理器显式只写锁文件的维护形态（npm shrinkwrap 实测把 package-lock.json 转写为 npm-shrinkwrap.json；
+// cargo generate-lockfile / poetry lock / uv lock 等只生成或更新对应锁文件，锁文件名不在命令行字面出现）。
+// 2026-12-31 F4 修复：原裸正则扫全串会把 `git commit -m "chore: uv lock"`、`rg "poetry lock" x` 等引号内散文
+// 误判为锁文件改写；改为统一走 forEachShellTokens 命令位（跳过 wrapper 链后的真实包管理器 head）+ 子命令位判定。
+// isWriteCommand 与 pathsInCommand 候选注入共用本函数，避免写入判定与路径候选漂移。
+const LOCK_MGR_BIN_RE = /^(npm|pnpm|yarn|bun|cargo|poetry|pipenv|uv|bundle|composer)(?:\.(?:cmd|exe|bat|ps1))?$/i;
+const LOCK_EXTRA_VALUE_FLAGS = new Set(["--manifest-path", "--project", "--directory", "--config-file", "--script", "--config", "--working-dir", "--cwd"]);
+// --package-lock-only / --lockfile-only / --mode update-lockfile 仅在包管理器安装/更新类子命令（或裸调用）下是管理器自身旗标；
+// `npm run build -- --package-lock-only`（-- 后为脚本参数）或 `yarn run build --mode ...`（run 脚本参数）不属锁文件改写。
+const LOCK_INSTALL_SUBS = new Set(["", "install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "up", "dedupe", "rebuild", "link", "ln", "import", "prune"]);
+function pkgLockWriteTargets(cmd) {
+  const found = new Set();
+  forEachShellTokens(String(cmd ?? ""), (tokens) => {
+    const { cmdIndex } = findGitCommandIndex(tokens);
+    const baseRaw = String(tokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "");
+    const m = LOCK_MGR_BIN_RE.exec(baseRaw);
+    if (!m) return null;
+    const mgr = m[1].toLowerCase();
+    const rest = tokens.slice(cmdIndex + 1).map((t) => String(t ?? ""));
+    const lows = rest.map((t) => t.toLowerCase());
+    const dashPos = rest.indexOf("--");
+    const flagRest = dashPos >= 0 ? rest.slice(0, dashPos) : rest;
+    const flagLows = dashPos >= 0 ? lows.slice(0, dashPos) : lows;
+    const hasFlag = (name) => flagLows.some((t) => t === name || t.startsWith(name + "="));
+    const positionals = [];
+    let afterDash = false;
+    for (let i = 0; i < rest.length; i++) {
+      const raw = rest[i];
+      const low = lows[i];
+      if (!afterDash && raw === "--") { afterDash = true; continue; }
+      if (!afterDash && raw.startsWith("-") && raw.length > 1) {
+        if (!low.includes("=") && (PKG_VALUE_FLAGS.has(low) || LOCK_EXTRA_VALUE_FLAGS.has(low) || ((mgr === "yarn" || mgr === "pnpm") && low === "--mode") || (mgr === "cargo" && (raw === "-Z" || low === "--color")) || (mgr === "composer" && raw === "-d") || (mgr !== "npm" && (raw === "-C" || raw === "-F")))) i++;
+        continue;
+      }
+      if (!afterDash && mgr === "cargo" && raw.startsWith("+") && positionals.length === 0) continue; // cargo +toolchain
+      positionals.push(low);
+    }
+    const sub = positionals[0] || "";
+    const add = (...names) => names.forEach((n) => found.add(n));
+    if (mgr === "npm") {
+      if (LOCK_INSTALL_SUBS.has(sub) && hasFlag("--package-lock-only")) add("package-lock.json", "npm-shrinkwrap.json");
+      if (sub === "shrinkwrap" || sub === "shrink") add("npm-shrinkwrap.json", "package-lock.json");
+    } else if (mgr === "pnpm" || mgr === "yarn") {
+      if (mgr === "pnpm" && LOCK_INSTALL_SUBS.has(sub) && hasFlag("--lockfile-only")) add("pnpm-lock.yaml");
+      if ((sub === "" || sub === "install" || sub === "i") && ((flagLows.includes("--mode") && flagLows.includes("update-lockfile")) || flagLows.some((t) => t === "--mode=update-lockfile"))) add("yarn.lock", "pnpm-lock.yaml");
+    } else if (mgr === "bun") {
+      if (LOCK_INSTALL_SUBS.has(sub) && hasFlag("--lockfile-only")) add("bun.lock", "bun.lockb");
+    } else if (mgr === "cargo" && (sub === "generate-lockfile" || sub === "update")) {
+      // cargo update 官方 `--dry-run`（Dry run, don't actually update Cargo.lock）仅预演不改锁；`--dry-run=x` 否定形态不豁免。
+      const cargoDryRun = sub === "update" && flagRest.some((t) => t === "--dry-run") && !flagLows.some((t) => t.startsWith("--dry-run="));
+      if (!cargoDryRun) add("Cargo.lock");
+    } else if (mgr === "poetry" && sub === "lock") {
+      add("poetry.lock");
+    } else if (mgr === "pipenv" && sub === "lock") {
+      add("Pipfile.lock");
+    } else if (mgr === "uv" && sub === "lock") {
+      // 只读变体经本机 uv lock --help 与 mtime 实测不改写锁文件（--check/--check-exists/--dry-run，exit 0 且 mtime 不变）；
+      // poetry/bundle 本机未装不作未验证豁免。防 `--check=x` 或旗标值位置凑词，仅收精确布尔 token 且无 `=值` 否定形态。
+      const uvReadOnly = flagRest.some((t) => t === "--check" || t === "--check-exists" || t === "--dry-run")
+        && !flagLows.some((t) => t.startsWith("--check=") || t.startsWith("--dry-run="));
+      if (!uvReadOnly) add("uv.lock");
+    } else if (mgr === "bundle" && sub === "lock") {
+      add("Gemfile.lock");
+    } else if (mgr === "composer" && sub === "update" && lows.includes("--lock")) {
+      add("composer.lock");
+    }
+    return null;
+  });
+  return [...found];
+}
+
 // bash 写操作的判定（含 shell 重定向与常见写入器）
 const WRITE_CMD = [
   /\bsed\b[^\n]*(?:\s-[A-Za-z]*i(?=[\s.'"\w]|$)|\s--in-place\b)/i,
+  // perl/ruby 原地改写看小写布尔旗标簇内的 -i：命令名在 Windows 大小写不敏感（PERL/Ruby 同样执行，用字符类单独忽略命令名大小写），
+  // 旗标簇保持小写敏感（大写 -I 是库搜索路径且吞余参如 -Ilib，不能加整式 /i；簇内只放布尔字母 w/s/p 防 -Ilib 内 i 被误配）。
+  /\b(?:[pP][eE][rR][lL]|[rR][uU][bB][yY])(?:\.exe)?\b[^\n]*\s-[wsp]*i[wsp]*(?:\.[^\s'"]*)?(?=\s|$|'|")/,
+  // gawk 带内置 inplace 扩展支持 `gawk -i inplace`；mawk 无 -i 原地选项故不收。
+  /\bg?awk(?:\.exe)?\b[^\n]*\s-i\s*inplace\b/i,
   /\b(tee|truncate|dd)\b/i,
   /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|write_text|write_bytes|createWriteStream|copyFile(?:Sync)?|cpSync|unlink(?:Sync)?\s*\(|\.rm\s*\(|rmSync\s*\(|rename(?:Sync)?\s*\(|(?<![A-Za-z])remove\s*\(|os\.(?:unlink|rename)\s*\(|shutil\.(?:rmtree|copy\w*|move)\s*\(|open\s*\([^)\n]*,\s*(?:\w+\s*=\s*)?['"](?:[wa]|x)|Set-Content|Out-File|Add-Content|>)/i,
-  /\b(rm|mv|cp|copy|move|ren|touch|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|set-content|out-file|add-content|clear-content|sc|ri)\b/i,
+  /\b(rm|mv|cp|copy|move|ren|touch|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|new-item|set-content|out-file|add-content|clear-content|sc|ri|xcopy|robocopy|rsync|scp)\b/i,
+  // PowerShell 写别名（ni/ac/clc/cpi/mi/rni）在下方按命令位 token 判定，散文中的 ni/ac 等单词不触发。
   />>?(?!\s*&)\s*\S/,
   /\b(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines|Bytes))\s*\(|::\s*(?:Delete|Move|Copy|Replace|OpenWrite)\s*\(|\bExport-(?:Clixml|Csv)\b|\bfind\b[^\n]*\s-delete\b/i,
+  // 解包提取同样可覆盖受保护锁文件：tar/bsdtar/gtar -xf / --extract 与 BSD 无横线 tar xf 形态。
+  /\b(?:bsdtar|gtar|tar)\b[^\n]*(?:\s-[A-Za-z]*x|\s--extract\b)|\b(?:bsdtar|gtar|tar)\s+[A-Za-z]*x[A-Za-z]*(?=\s|$|["'])/i,
+  // unzip -o 免确认覆盖、7z -y/-ao* 自动确认覆盖、jar xf/-xf 直接解包覆盖（均需成员名显式落在命令行，与 tar 同口径）。
+  /\bunzip(?:\.exe)?\b[^\n]*\s-[A-Za-z]*o/i,
+  /\b7z(?:a)?(?:\.exe)?\b[^\n]*\s-(?:y|ao[a-z]*)\b/i,
+  /\bjar(?:\.exe)?\b\s+-?[A-Za-z]*x[A-Za-z]*(?=\s|$)/i,
+  // 包管理器只写锁文件参数/子命令（npm --package-lock-only、pnpm --lockfile-only、yarn --mode update-lockfile、npm shrinkwrap 等）
+  // 已移至上方 pkgLockWriteTargets（命令位 token 判定，消除引号内散文误伤；常规 npm/pnpm install 不触发）。
+  // 下载器/HTTP 客户端落盘通道（-OutFile 与 curl/wget 旗标/默认落盘），同样可覆盖受保护锁文件。
+  // 短参 o/O 不要求后接空白：curl -opkg / wget -Opkg 这类紧贴值写法同样会落盘；--remote-name/--remote-header-name 默认按远端名落盘。
+  // curl 输出落盘检查已移至下方 curlOutputWrite（按行线性扫描，消除 `"curl ".repeat(n)` 每个 curl 扫到行尾的 O(n²) 回溯）。
+  // wget 默认按 URL basename 落盘（无参数也写 cwd）；不做 --spider 全行豁免以免遮蔽后续裸 wget。
+  /\bwget(?:\.exe)?\b/i,
+  // PS 参数最短无歧义前缀经 Get-Command 元数据实证：OutFile 为 OutF（OutVariable/OutBuffer 不以 OutF 开头），Destination 为 Dest。
+  /\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n]*\s-OutF\w*\b/i,
+  /\bStart-BitsTransfer\b[^\n]*\s-Dest\w*\b/i,
+  /\bbitsadmin(?:\.exe)?\b[^\n]*\/transfer\b/i,
+  /\bcertutil(?:\.exe)?\b[^\n]*[-/]urlcache\b/i,
 ];
+
+// 经 pwsh 7 / Windows PowerShell 5.1 Get-Alias 与实测确认的写文件别名（全名均已在上方 WRITE_CMD）：
+// ac=Add-Content（追加）、clc=Clear-Content（清空）、cpi=Copy-Item、mi=Move-Item、rni=Rename-Item、ni=New-Item。
+// 不含 si（Set-Item 在 FileSystem 提供程序实测报「提供程序不支持此操作」不改文件内容）；sc（WinPS 5.1 Set-Content）已在上方词表。
+// 仅在命令位判定（scanShell 切分 ; & | { } ( ) 换行并递归 shell -c/$() 内嵌脚本），避免 `echo ni package-lock.json` 散文误伤。
+// 2026-12-31 经本机 pwsh 7 `Get-Alias` 补验：cp=Copy-Item、mv=Move-Item、rm/ri=Remove-Item、ren=Rename-Item、ni=New-Item、ac=Add-Content；
+// sc 在 pwsh 7 无别名、Windows PowerShell 5.1 为 Set-Content（已在上方 WRITE_CMD 词表，此处命令位同步识别）。
+// 2026-12-31 经 pwsh 7 与 Windows PowerShell 5.1 双端 `Get-Alias` 实证：del/erase/rd/rmdir→Remove-Item、copy→Copy-Item、move→Move-Item。
+const PS_WRITE_ALIAS_HEADS = new Set(["ni", "ac", "clc", "cpi", "mi", "rni", "cp", "mv", "rm", "ri", "ren", "sc", "del", "erase", "rd", "rmdir", "copy", "move"]);
+function hasPsWriteAliasCommand(script) {
+  return Boolean(forEachShellTokens(script, (tokens) => {
+    const head = String(tokens[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    return PS_WRITE_ALIAS_HEADS.has(head) ? "write" : null;
+  }));
+}
+
+// 归档解包命令位判定（2026-12-31 补漏）：unzip / 7z 仅带成员名即可解包覆盖受保护锁文件（无需 -o/-y），
+// 旧 WRITE_CMD 只认 -o/-y 会漏放 `unzip b.zip package-lock.json`、`7z x b.zip package-lock.json`；
+// 同时按模式旗标/子命令区分只读列表校验（unzip -l/-t/-p/-c/-v/-Z、7z l/t/h/i），避免 `unzip -l`/`7z l` 误拦。
+function hasArchiveExtractCommand(script) {
+  return Boolean(forEachShellTokens(script, (tokens) => {
+    const { cmdIndex } = findGitCommandIndex(tokens);
+    const head = String(tokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    const rest = tokens.slice(cmdIndex + 1).map((t) => String(t ?? ""));
+    if (/^unzip(?:\.exe)?$/.test(head)) {
+      let hasReadOnly = false;
+      let hasWrite = false;
+      for (const t of rest) {
+        if (!t || t === "--") continue;
+        if (t.startsWith("--")) {
+          const low = t.toLowerCase();
+          if (low === "--list" || low === "--test" || low === "--version") hasReadOnly = true;
+          else if (low === "--help") return null;
+          else hasWrite = true;
+          continue;
+        }
+        if (!t.startsWith("-") || t === "-") continue;
+        // unzip 短旗标大小写敏感：-l/-t/-p/-c/-v/-Z 只读（-L 是转小写文件名，仍属解包写）；
+        // -d/-x/-P 取值后簇内余字符是附着值（如 -d/tmp、-x*.log），不得误当成模式字母。
+        for (const ch of t.slice(1)) {
+          if (ch === "d" || ch === "x" || ch === "P") { hasWrite = true; break; }
+          if ("ltpcvZ".includes(ch)) hasReadOnly = true;
+          else hasWrite = true;
+        }
+      }
+      if (hasReadOnly && !hasWrite) return null;
+      return rest.some((t) => t && !t.startsWith("-")) ? "unzip" : null;
+    }
+    if (/^7z(?:a)?(?:\.exe)?$/.test(head)) {
+      const sub = rest.find((t) => t && !t.startsWith("-"));
+      // 只认 x/e 提取（成员名落盘覆盖）；l/t/h/i 列表测试与 a/u/d/rn 归档维护不按锁文件写入处理。
+      return sub && /^(?:x|e)$/i.test(sub) ? "7z" : null;
+    }
+    return null;
+  }));
+}
+
+// curl 输出落盘判定（等价原 `/\bcurl(?:\.exe)?\b[^\n]*(?:\s-[A-Za-z]*o|\s--output(?!-)|\s--remote(?:-header)?-name\b)/i`，纯线性 O(n)）：
+// 取每行首个 curl（后缀最长，若其后无输出旗标则本行任何 curl 后亦无；`[^\n]*` 后接 `\s` 单字符可恰跨单个换行符，故保留行尾 \n）。
+const CURL_HEAD_RE = /\bcurl(?:\.exe)?\b/i;
+const CURL_OUT_FLAG_RE = /\s(?:-[A-Za-z]*o|--output(?!-)|--remote(?:-header)?-name\b)/i;
+function curlOutputWrite(text) {
+  const lines = String(text ?? "").split(/(?<=\n)/);
+  for (const line of lines) {
+    const cm = CURL_HEAD_RE.exec(line);
+    if (cm && CURL_OUT_FLAG_RE.test(line.slice(cm.index + cm[0].length))) return true;
+  }
+  return false;
+}
+
 // 匹配前补三种等价归一形态（不替换原串判定，只增候选）：
 // 1) flat 折叠连续空白为单空格：让 `python3 - <<'EOF'\n…os.unlink(…)\nEOF` 等 heredoc/跨行脚本可命中同一正则；
 // 2) unquoted 再去单双引号：让 `s"ed" -i`、`r"m" -f` 等 shell 引号拼接命令词在字面归一后命中；
@@ -157,7 +326,15 @@ function isWriteCommand(cmd) {
   const flat = s.replace(/\s+/g, " ");
   const unquoted = flat.replace(/["']/g, "");
   const plain = unquoted.split("`").join("");
-  return WRITE_CMD.some((re) => re.test(s) || (flat !== s && re.test(flat)) || (unquoted !== flat && re.test(unquoted)) || (plain !== unquoted && re.test(plain)));
+  if (curlOutputWrite(s) || (flat !== s && curlOutputWrite(flat)) || (unquoted !== flat && curlOutputWrite(unquoted)) || (plain !== unquoted && curlOutputWrite(plain)) ||
+    WRITE_CMD.some((re) => re.test(s) || (flat !== s && re.test(flat)) || (unquoted !== flat && re.test(unquoted)) || (plain !== unquoted && re.test(plain)))) {
+    return true;
+  }
+  // 命令位别名检查跑原串（保留引号上下文，tokenizeSegment 处理 n'i' 拼接）与去反引号原串（``n`i`` → ni）两路。
+  const btPlain = s.split("`").join("");
+  return hasPsWriteAliasCommand(s) || (btPlain !== s && hasPsWriteAliasCommand(btPlain)) ||
+    hasArchiveExtractCommand(s) || (btPlain !== s && hasArchiveExtractCommand(btPlain)) ||
+    pkgLockWriteTargets(s).length > 0;
 }
 
 function isProtected(p) {
@@ -184,6 +361,35 @@ function pathsFrom(args) {
   return out;
 }
 
+// 文件系统路径等价归一（2026-12-31 F1/S2）：归一后形态是底层真实落点，统一以它做模板豁免/凭证/锁文件判定，
+// 避免原始串（如 `.env.example.` 尾点误入 SECRET_PATH 的 `[\w.-]+` 却又绕过 ENV_TEMPLATE 的 `$` 锚）与归一串判定漂移。
+// 1) PowerShell FileSystem:: 提供器前缀（FileSystem::.env、Microsoft.PowerShell.Core\FileSystem::C:\…\.env）；
+// 2) NTFS 数据流后缀（.env::$DATA 读主数据流实测可读、package-lock.json:stream；冒号须在最后路径分隔符之后且非盘符位）；
+// 3) Win32 尾点/尾空格归一（.env.、package-lock.json.）。归一后 `.env.example` 仍命中 ENV_TEMPLATE 豁免。
+// PowerShell -Path/-LiteralPath/-PSPath 参数名前缀缩写（如 -Pa、-L）均可被参数绑定解析；`--` 双横线参数不属于 PS 命名参数惯例。
+function isPsPathFlagToken(s) {
+  const t = String(s ?? "").toLowerCase();
+  if (!t.startsWith("-") || t.startsWith("--")) return false;
+  const b = t.slice(1);
+  return b.length > 0 && ("path".startsWith(b) || "literalpath".startsWith(b) || "pspath".startsWith(b));
+}
+
+function normalizeFsPathForMatch(p) {
+  const raw = String(p ?? "");
+  if (!raw) return "";
+  let s = raw.replace(/^(?:[A-Za-z][\w.]*[\\/])*FileSystem::/i, "");
+  // 盘符相对路径 `C:.env`（pwsh 实测 Get-Content C:.env 读当前盘当前目录 .env）：剥盘符冒号使其回归相对路径形态；
+  // `C:\...` 或 `C:/...`（冒号后是分隔符）不受影响。
+  s = s.replace(/^[A-Za-z]:(?![\\/])/, "");
+  if (!s.includes(":") && !s.includes("/") && !s.includes("\\") && !/[. ]$/.test(s)) return s;
+  const lastSep = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  const colon = s.indexOf(":", lastSep + 1);
+  if (colon > lastSep) s = s.slice(0, colon);
+  // Win32 逐段剥尾点/尾空格（pwsh 实测 `dir\sub.\a.txt` 可读）：`.`/`..` 段原样保留，分隔符不变，纯线性无回溯。
+  s = s.split(/([\\/])/).map((part) => (part === "/" || part === "\\" || part === "." || part === ".." ? part : part.replace(/[. ]+$/, ""))).join("");
+  return s || raw;
+}
+
 // 从 shell 命令行里抽取可能的文件路径（引号包裹、含盘符/斜杠/点的 token）。
 // 2026-09-27 二轮审查补：外层是双引号的 token 内部可能再嵌单引号路径——
 // `node -e "require('fs').readFileSync('proj/.env')"` 实测漏过：整个 JS 表达式
@@ -196,28 +402,92 @@ function pathsInCommand(cmd) {
   // 2026-12-31 三轮审查补：裸名过滤曾漏掉 SECRET_PATH 新增的 `.npmrc`/`.pypirc` 与裸目录
   // `.ssh/.aws/.kube/.gnupg`，导致 `Get-Content .npmrc`、`node --env-file=.npmrc` 命中静态
   // allow 后绕过动态守护；外层候选直接与 SECRET_PATH 单一真源对齐。
-  const accept = (t, inner = false) => {
+  // innerProse：双引号字符串内未加单引号的空白散词（如提交信息 "docs: explain .env setup" 中的 ".env"）。
+  // 这类散词多为自然语言而非文件参数，只接收带显式路径分隔符的形态，不收裸凭证名/裸文件名
+  // （与内层裸目录 .ssh 同口径；此前 bareSecret/扩展名放行导致 git commit -m 提到 .env/auth.json 被硬误拦）。
+  // 内层单引号字面量（node -e "readFileSync('.env')" 的 im[1]）与内嵌 -c 脚本 token（forEachShellTokens）不受此限。
+  const accept = (t, inner = false, innerProse = false) => {
     if (!t) return;
+    const form = normalizeFsPathForMatch(t);
+    if (innerProse) {
+      // 内层散词仅在形如绝对/相对前缀路径时才可能是真实读取目标（ssh 远程串等非 shell wrapper 场景）；
+      // 普通散文里的 `docs/.env` 不接收，避免提交信息被误拦。真实 shell -c 内嵌脚本由下方遍历兜底。
+      if (/(?:^[\\/]|^[A-Za-z]:[\\/]|^\.{1,2}[\\/]|^~[\\/])/.test(form) && !seen.has(form)) { seen.add(form); out.push(form); }
+      return;
+    }
     // 裸密钥文件名（无分隔符也能读取内容）：.env 系/auth.json/id_*/凭证明文文件。
     // 裸目录名（.ssh/.aws 等）不在此列：双引号内层拆出的自然语言（如提交信息提到 .ssh）
     // 不接收，避免把 `.ssh` 单词误当访问；外层独立 token（`Get-Content .ssh`）仍由 SECRET_PATH 命中。
-    const bareSecret = /^(?:\.env(?:\.[\w.-]+)?|auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|\.netrc|\.git-credentials|\.npmrc|\.pypirc)$/i.test(t);
-    const secret = SECRET_PATH.some((re) => re.test(t));
-    if ((secret && (!inner || bareSecret || /[\\/]/.test(t))) || /[\\/]/.test(t) || /^[\w.-]+\.[A-Za-z0-9]{1,6}$/.test(t)) {
-      if (!seen.has(t)) { seen.add(t); out.push(t); }
+    // 快速等价短路：下方三个收候选条件都要求 form 含 `.`/`/`/`\` 或以 `id_` 开头（bareSecret/SECRET_PATH/id_* 逐项核对）；
+    // 大量纯字母散词（如 `"curl ".repeat(n)` 拆出的上万个 curl）不再逐个跑十余条正则，保持 O(n) 低常数。
+    if (!/[./\\]/.test(form) && !/^id_/i.test(form)) return;
+    const bareSecret = /^(?:\.env(?:\.[\w.-]+)?|auth\.json|application_default_credentials\.json|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|\.netrc|\.git-credentials|\.npmrc|\.pypirc)$/i.test(form);
+    const secret = SECRET_PATH.some((re) => re.test(form));
+    if ((secret && (!inner || bareSecret || /[\\/]/.test(form))) || /[\\/]/.test(form) || /^[\w.-]+\.[A-Za-z0-9]{1,6}$/.test(form)) {
+      if (!seen.has(form)) { seen.add(form); out.push(form); }
     }
   };
-  const inspectValue = (val, inner, splitFlag = true) => {
-    if (!val) return;
-    accept(val, inner);
+  const copyCmd = /\b(?:scp|rsync)(?:\.exe)?\b/i.test(cmd);
+  const atFileRefCmd = /\b(?:curl|wget)(?:\.exe)?\b/i.test(cmd);
+  // 外层正则拆 token 不切花括号，可捕获 forEachShellTokens（按 {} 切段）会拆开的 `stash@{0}:.env` 等引用；
+  // rev 右半要求非空白首字符，提交信息散文 `docs: git show ...` 不会剥出有效路径。
+  // revCmdGlobal 按分隔符切段后在段内跑原正则（段内无分隔符，语义与原整串正则严格等价；各段长度和 ≤ cmd 长度，O(n) 无跨段扫尾）。
+  const revCmdGlobal = cmd.split(/[;&|\n]+/).some((seg) => /\bgit(?:\.exe)?\b[^;&|\n]*\b(?:show|cat-file|archive|ls-tree)\b/i.test(seg));
+  const inspectValue = (val, inner, splitFlag = true, innerProse = false, excludeArg = false, psArray = false, revSplit = false, depth = 0) => {
+    if (!val || depth > 16) return;
+    // PowerShell 逗号数组参数（-Path .env,a.json、Get-Content .env,package.json）：仅由 PS 路径读取参数位/路径旗标显式触发，
+    // 不在通用散文 token 上拆逗号，避免 `git commit -m "fix,.env"` 之类误伤。
+    if (psArray && val.includes(",")) {
+      for (const part of val.split(",")) {
+        const p = part.trim();
+        if (p) inspectValue(p, inner, splitFlag, innerProse, excludeArg, false, revSplit, depth + 1);
+      }
+      return;
+    }
+    if (excludeArg) {
+      // rsync --exclude / robocopy /XF / rg --exclude 等排除模式值只是匹配模式而非读写目标：
+      // 连凭证名也一律不注入（`rg --exclude .env`、`tar --exclude=.env`、`robocopy /XF .env` 实测被误拦）。
+      return;
+    }
+    // curl/wget 的 @file / <file 引用语法（--data-binary @.env、-F f=@auth.json、-d @.npmrc、-F "f=<.env"）：
+    // 整 token 以 @/< 开头不命中任何路径锚点，剥去引用前缀（表单 ;type= 等后缀截断）后按真实文件路径复核。
+    if (atFileRefCmd && !inner && val.length > 1 && (val[0] === "@" || val[0] === "<")) {
+      const ref = val[0] === "@" ? val.slice(1).split(";")[0].trim() : val.slice(1).trim();
+      if (ref) inspectValue(ref, inner, splitFlag, innerProse, false, psArray, revSplit, depth + 1);
+    }
+    accept(val, inner, innerProse);
+    // scp/rsync 远端路径 `host:package-lock.json` / `user@host:path`：冒号前宿主名使整 token 匹配不上
+    // 受保护/凭证锚点，剥出冒号后的远端路径补查（排除盘符 C:\ 与 http:// 形态）。
+    if (!inner && copyCmd && !/^[A-Za-z]:/.test(val)) {
+      const remote = /^(?:[^@\s\\/:]+@)?[^\\/:\s]+:(?!\/)(.+)$/.exec(val);
+      if (remote && remote[1] && remote[1].indexOf(":") < 0) {
+        accept(remote[1], false, false);
+        if (/[*?[{]/.test(remote[1])) {
+          for (const s of pathGlobSecretSamples(remote[1])) accept(s, false);
+        }
+      }
+    }
     if (splitFlag) {
       // --flag=value / VAR=value 形态：整 token 既不是裸名也常无路径样子（`--env-file=.env`
       // 被「路径样子」过滤丢弃 → 绕开 .env 守护，2026-12-23 查漏）。按首个 = 拆出值再判。
       const eq = val.indexOf("=");
-      if (eq >= 0 && eq < val.length - 1) inspectValue(val.slice(eq + 1), inner, false);
-      // PowerShell 命名参数冒号形态 -Path:.env / -LiteralPath:.env（2026-12-31 pwsh 实测读取 .env 成功）。
+      if (eq >= 0 && eq < val.length - 1) inspectValue(val.slice(eq + 1), inner, false, innerProse, false, false, revSplit, depth + 1);
+      // PowerShell 命名参数冒号形态 -Path:.env / -LiteralPath:.env（2026-12-31 pwsh 实测读取 .env 成功）；
+      // 路径类参数的值允许继续按逗号数组拆分（-Path:.env,a.json）。
       const colon = /^-[A-Za-z][\w-]*:(.+)$/.exec(val);
-      if (colon) inspectValue(colon[1], inner, false);
+      if (colon) inspectValue(colon[1], inner, false, innerProse, false, isPsPathFlagToken(val.slice(0, val.indexOf(":"))), revSplit, depth + 1);
+    }
+    // PowerShell 提供器路径 `FileSystem::.env`（pwsh 实测 `Get-Content FileSystem::kilo.json.tmpl` 可读，2026-12-31 F3）：
+    // 冒号紧邻双写且无空白的路径提供器前缀剥出右半递归复核；排除盘符（由上方首字符盘符守卫排除）。
+    if (!inner && !/^[A-Za-z]:/.test(val)) {
+      const prov = /^[^\\/:\s]+::(.+)$/.exec(val);
+      if (prov && prov[1]) inspectValue(prov[1], inner, false, innerProse, false, psArray, revSplit, depth + 1);
+    }
+    // git 对象引用路径 `<rev>:<path>`（git show HEAD:.env、git cat-file -p HEAD:auth.json、stash@{0}:.env）：
+    // 仅在 git show/cat-file/archive/ls-tree 调用的参数 token 上拆分（revSplit=true），不碰 git commit -m 散文。
+    if (revSplit && !inner && !/^[A-Za-z]:/.test(val)) {
+      const rev = /^[^\\/:\s]+:(?!\/|:)([^\s].*)$/.exec(val);
+      if (rev && rev[1]) inspectValue(rev[1], inner, false, innerProse, false, psArray, false, depth + 1);
     }
     // PowerShell 反引号转义路径（`.env 解码为 .env、.npmr`c 解码为 .npmrc）按 PS 转义表解码后补查一次；
     // 只增候选不改原值。注意 `n/`t/`v 在 PowerShell 中是换行/制表/垂直制表转义，不能简单删反引号（实测验证）。
@@ -229,34 +499,81 @@ function pathsInCommand(cmd) {
     // SECRET_PATH 的 $ 锚点，但展开后可读凭证；补入正则实际命中的凭证样本交由外层 SECRET_PATH 判定。
     if (!inner && /[*?[{]/.test(val)) {
       for (const s of pathGlobSecretSamples(val)) accept(s, inner);
+      for (const s of protectedGlobSamples(val)) accept(s, false, false);
     }
   };
-  const push = (t, inner = false) => {
+  const push = (t, inner = false, innerProse = false, excludeArg = false, psArray = false, revSplit = false) => {
     if (!t) return;
-    inspectValue(t, inner);
+    inspectValue(t, inner, true, innerProse, excludeArg, psArray, revSplit);
   };
+  // curl/wget 短参紧贴输出值（-opackage-lock.json / -sSopackage-lock.json / -Opackage-lock.json）：
+  // 整 token 以 -o/-O 前缀开头，isProtected 的目录/文件名锚点对不上，单独剥出输出路径补查。
+  // 间隙上限 {0,160}? 给每次候选匹配封顶常数扫描长度（修复前 *? 在 `"curl ".repeat(n)` 上每次 curl 扫到段尾致 O(n²)，实测 120KB 2.8s）。
+  const dlAttached = /\b(?:curl|wget)(?:\.exe)?\b[^\r\n;&|]{0,160}?\s-[A-Za-z]*[oO]([^\s"'|;&<>()]+)/gi;
+  for (let dm = dlAttached.exec(cmd); dm; dm = dlAttached.exec(cmd)) {
+    if (dm[1]) push(dm[1]);
+  }
   const re = /"([^"]+)"|'([^']+)'|([^\s"'|;&<>()]+)/g;
   let m;
+  let prevToken = "";
+  let roboEx = false; // robocopy /XF 与 /XD 接受空格分隔的多个排除项，直到下一个 / 开关（与单值 rsync --exclude 不同）
+  const isExcludeFlag = (s) => s === "--exclude" || s === "/xf" || s === "/xd";
+  const stepRoboEx = (t) => {
+    const prevIn = roboEx;
+    const tl = t.toLowerCase();
+    if (tl === "/xf" || tl === "/xd") roboEx = true;
+    else if (t.startsWith("/")) roboEx = false;
+    return prevIn;
+  };
   while ((m = re.exec(cmd)) !== null) {
     const t = m[1] ?? m[2] ?? m[3];
     if (!t) continue;
-    push(t);
-    // 双引号 token 内部再挖一层：单引号片段（'…'）与路径样子子串（非贪婪扫到空白/引号）
-    if (m[1]) {
-      const inner = /'([^']+)'|([^\s'"]+)/g;
+    const exEq = /^--exclude=/i.test(t);
+    const exArg = stepRoboEx(t) || isExcludeFlag(prevToken.toLowerCase());
+    if (exEq) inspectValue(t.slice(t.indexOf("=") + 1), false, false, false, true);
+    else push(t, false, false, exArg, false, revCmdGlobal);
+    // 引号 token 内部再挖一层：内层引号字面量（代码参数）按 innerProse=false 处理；
+    // 未加内层引号的散词（im[2]）按 innerProse=true 只收带路径分隔符的形态，避免提交信息散文误伤。
+    // 外层双引号对应内层单引号（node -e "... '.env' ..."），外层单引号对称对应内层双引号。
+    if (!exEq && (m[1] || m[2])) {
+      const inner = m[1] ? /'([^']+)'|([^\s'"]+)/g : /"([^"]+)"|([^\s'"]+)/g;
+      const body = m[1] ?? m[2];
       let im;
-      while ((im = inner.exec(m[1])) !== null) {
+      while ((im = inner.exec(body)) !== null) {
         const it = im[1] ?? im[2];
-        if (it && it !== m[1]) push(it, true);
+        if (it && it !== body) push(it, true, im[1] === undefined);
       }
     }
+    prevToken = t;
   }
   // 2026-12-31 复审补：`echo "$(cat .env)"`（命令替换内路径带右括号）与 `bash -c 'cat .env'`
   // （单引号内嵌脚本）均不会被上方正则完整拆成裸路径；复用统一 shell 遍历进入 $() 子脚本与
   // sh/bash/pwsh/cmd -c 内嵌脚本，逐 token 作为外层候选复核，避免子命令读凭证漏拦。
+  // 包管理器显式锁文件维护参数的目标文件名不在命令行字面出现，按命令位 token 判定注入对应锁文件候选
+  // （与 isWriteCommand 共用 pkgLockWriteTargets，散文引号内提及不注入；npm 存在 shrinkwrap 时改 shrinkwrap 故两者均注入）。
+  for (const target of pkgLockWriteTargets(cmd)) push(target);
   forEachShellTokens(cmd, (tokens) => {
-    for (const tk of tokens) {
-      if (typeof tk === "string" && tk) push(tk);
+    roboEx = false;
+    const headTok = String(tokens[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    const psReadHead = /^(?:get-content|gc|cat|type|select-string|sls)(?:\.exe)?$/.test(headTok);
+    // PS 写 cmdlet 的 -Path/-LiteralPath 同样接受逗号 string[]（pwsh 实测 Set-Content a,b val 同时改写两个文件）；
+    // 别名经本机 pwsh 7 Get-Alias 核对（含 WinPS 5.1 sc）；仅路径旗标值/首位置参数（及紧随的非值布尔开关位）拆逗号，
+    // 避免把 -Value/-ItemType 内容串拆出受保护名误伤。
+    const psWriteHead = /^(?:set-content|sc|add-content|ac|clear-content|clc|remove-item|rm|ri|del|erase|rd|rmdir|copy-item|cp|cpi|copy|move-item|mv|mi|move|rename-item|ren|rni|new-item|ni)(?:\.exe)?$/.test(headTok);
+    const gitInv = parseGitInvocation(tokens);
+    const revPathGit = Boolean(gitInv && (gitInv.sub === "show" || gitInv.sub === "cat-file" || gitInv.sub === "archive" || gitInv.sub === "ls-tree"));
+    for (let i = 0; i < tokens.length; i++) {
+      const tk = tokens[i];
+      if (typeof tk !== "string" || !tk) continue;
+      const prev = i > 0 ? String(tokens[i - 1] ?? "").toLowerCase() : "";
+      const exArg = stepRoboEx(tk) || isExcludeFlag(prev);
+      const psArr = i > 0 && !tk.startsWith("-") && (
+        (psReadHead && prev !== "-pattern" && prev !== "-encoding" && prev !== "-filter") ||
+        (psWriteHead && (isPsPathFlagToken(prev) || i === 1 || /^-(?:force|nonewline|raw)$/i.test(prev)))
+      );
+      const revArg = revPathGit && i > 0 && !tk.startsWith("-") && !exArg;
+      if (/^--exclude=/i.test(tk)) inspectValue(tk.slice(tk.indexOf("=") + 1), false, false, false, true);
+      else push(tk, false, false, exArg, psArr, revArg);
     }
     return null;
   });
@@ -272,13 +589,22 @@ function pathsInCommand(cmd) {
 // 命中 SECRET_PATH 形态时注入一个真实命中样本让外层 SECRET_PATH 统一拦截。
 const GREP_SECRET_BASENAMES = [
   ".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
-  "auth.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+  "auth.json", "application_default_credentials.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
   "id_rsa.pub", "id_ed25519.pub", "id_ecdsa.pub", "id_dsa.pub",
   "config", "credentials", "secring.gpg", "config.json", "credentials.db",
 ];
 // 自身即匹配 SECRET_PATH 的凭证基名样本：bash 通配路径命中任一样本即补入 cands，由 SECRET_PATH 统一复核。
 // 排除 config/config.json/credentials 等非独立命中项（它们须位于 .docker/.ssh 等目录才算 SECRET_PATH）。
 const SECRET_GLOB_SAMPLE_BASENAMES = GREP_SECRET_BASENAMES.filter((name) => SECRET_PATH.some((re) => re.test(name)));
+// grep include 的基名 glob 不绑定目录：命中需位于敏感目录的基名时，注入可命中 SECRET_PATH 的路径样本
+// 交给外层统一拦截（gcloud 默认凭据库映射到 SECRET_PATH 已覆盖的 .config/gcloud 路径）。
+const GREP_SECRET_DIR_SAMPLE = {
+  "config": ".ssh/config",
+  "credentials": ".aws/credentials",
+  "secring.gpg": ".gnupg/secring.gpg",
+  "config.json": ".docker/config.json",
+  "credentials.db": ".config/gcloud/credentials.db",
+};
 function grepGlobToRegExp(glob) {
   let out = "";
   for (let i = 0; i < glob.length; i++) {
@@ -338,18 +664,78 @@ function unescapePsBackticks(text) {
   }
   return out;
 }
-// bash 路径 token 的 glob 通配可命中的凭证基名样本：只测基名（避免 Windows 路径反斜杠被当 glob 转义）。
+// bash 路径 token 的 glob 通配可命中的凭证样本：
+// 1) 目录段通配/花括号/字符类（如 `~/.ss*/config`、`~/.a*/sso/cache/x`、`~/{.ssh,.aws}/credentials`、`.d*/config.json`）：
+//    先对完整路径做花括号展开（>16 返回 null → fail-closed `.env` 哨兵），再逐非末段匹配敏感目录名；
+//    命中敏感目录即补该目录下的凭证路径样本（敏感目录任意后代均匹配 SECRET_PATH 的目录锚点）。
+// 2) 基名通配（沿用 SECRET_GLOB_SAMPLE_BASENAMES）与 `.docker/config.json` 目录+基名联合判定。
 function pathGlobSecretSamples(token) {
   const raw = String(token ?? "");
-  const base = raw.slice(Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\")) + 1);
-  if (!base || !/[*?[{]/.test(base)) return [];
+  const norm = raw.replace(/\\/g, "/");
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  const hits = [];
+  const addHit = (s) => { if (!hits.includes(s)) hits.push(s); };
+  const fullPats = expandGlobBraces(norm);
+  if (!fullPats) return [".env"];
+  const segRes = new Map();
+  const segRe = (seg) => {
+    if (!segRes.has(seg)) segRes.set(seg, grepGlobToRegExp(seg));
+    return segRes.get(seg);
+  };
+  for (const pat of fullPats) {
+    const segs = pat.split("/").filter(Boolean);
+    for (let k = 0; k < segs.length - 1; k++) {
+      const re = segRe(segs[k]);
+      if (!re) continue;
+      if (re.test(".ssh")) addHit(".ssh/config");
+      if (re.test(".aws")) addHit(".aws/credentials");
+      if (re.test(".kube")) addHit(".kube/config");
+      if (re.test(".gnupg")) addHit(".gnupg/secring.gpg");
+      if (re.test(".docker")) {
+        const nextRe = segRe(segs[k + 1]);
+        if (nextRe && nextRe.test("config.json")) addHit(".docker/config.json");
+      }
+      // `.config/gcloud/<file>` 须至少隔两层（`.config` → `gcloud` → 文件），防 `.config/*` 只读一层目录被误伤。
+      if (re.test(".config") && k + 2 < segs.length) {
+        const gRe = segRe(segs[k + 1]);
+        if (gRe && gRe.test("gcloud")) addHit(".config/gcloud/credentials.db");
+      }
+    }
+  }
+  if (!base || !/[*?[{]/.test(base)) return hits;
   const pats = expandGlobBraces(base);
   if (!pats) return [".env"];
+  const inDockerDir = /(?:^|\/)\.docker\/$/i.test(norm.slice(0, norm.length - base.length));
+  for (const pat of pats) {
+    const re = grepGlobToRegExp(pat);
+    if (!re) continue;
+    if (inDockerDir && re.test("config.json")) addHit(".docker/config.json");
+    for (const name of SECRET_GLOB_SAMPLE_BASENAMES) {
+      if (re.test(name)) addHit(name);
+    }
+  }
+  return hits;
+}
+
+// 受保护锁文件基名样本：覆盖 `Remove-Item package-lo*` / `rm bun.l*` 等通配删除/改写（pwsh 实测 `Remove-Item package-lo*` 真删锁文件）。
+// `.lock` 兜底后缀另以 `x.lock` 样本覆盖（如 `*.lock`）；`Get-Content` 等纯读命令不进入受保护写分支，不受影响。
+const PROTECTED_GLOB_BASENAMES = [
+  "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-lock.yml", "yarn.lock",
+  "bun.lock", "bun.lockb", "Cargo.lock", "composer.lock", "poetry.lock", "Gemfile.lock", "Pipfile.lock", "uv.lock",
+  "x.lock",
+];
+function protectedGlobSamples(token) {
+  const raw = String(token ?? "");
+  const norm = raw.replace(/\\/g, "/");
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  if (!base || !/[*?[{]/.test(base)) return [];
+  const pats = expandGlobBraces(base);
+  if (!pats) return ["package-lock.json"];
   const hits = [];
   for (const pat of pats) {
     const re = grepGlobToRegExp(pat);
     if (!re) continue;
-    for (const name of SECRET_GLOB_SAMPLE_BASENAMES) {
+    for (const name of PROTECTED_GLOB_BASENAMES) {
       if (re.test(name) && !hits.includes(name)) hits.push(name);
     }
   }
@@ -393,7 +779,7 @@ function grepIncludeCandidates(args) {
     const re = base ? grepGlobToRegExp(base) : null;
     if (re) {
       const hit = GREP_SECRET_BASENAMES.find((name) => re.test(name));
-      if (hit) out.push(hit);
+      if (hit) out.push(GREP_SECRET_DIR_SAMPLE[hit] || hit);
     }
   };
   for (const raw of positives) {
@@ -2428,11 +2814,13 @@ const PermissionGuardImpl = async (ctx) => {
       const fileLike = tool === "read" || tool === "edit" || tool === "write" || tool === "list" || tool === "grep";
       if (!bashLike && !fileLike) return;
 
-      // 命令行/路径只解析一次（r5 性能：原实现在 bash 分支对同一命令行重复解析两遍）
+      // 命令行/路径只解析一次（r5 性能：原实现在 bash 分支对同一命令行重复解析两遍）；
+      // cands 统一按 ADS/提供器/尾点归一形态复核，工具参数（read/edit/list/grep）与 bash 抽取候选同一口径。
       const cmd = bashLike ? bashString(args) : "";
-      const cands = bashLike
+      const rawCands = bashLike
         ? pathsInCommand(cmd)
         : [...pathsFrom(args), ...(tool === "grep" ? grepIncludeCandidates(args) : [])];
+      const cands = [...new Set(rawCands.map(normalizeFsPathForMatch).filter(Boolean))];
 
       const canDeferBash = makeBashDeferChecker(tool, cmd, input);
       const canDeferRead = makeReadDeferChecker(tool, input);
