@@ -1055,6 +1055,131 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
   }
 }
 
+// ── 交互授权：静态 ask 预判命中时，动态守护放行到原生确认；静态 allow 绕过形态与 --auto 仍硬拦 ──
+{
+  const { permissionGlobMatch, evaluatePermissionRules, normalizePermissionConfig } = mod._export ?? {};
+  t("授权: 通配符大小写不敏感/反斜杠归一/末位匹配",
+    permissionGlobMatch("Git Status --short", "git status*") &&
+    permissionGlobMatch("D:\\work\\proj\\.env", "*.env") &&
+    evaluatePermissionRules([{ pattern: "*", action: "allow" }, { pattern: "*.env", action: "ask" }], "proj/.env") === "ask" &&
+    normalizePermissionConfig([{ permission: "bash", pattern: "*", action: "ask" }])?.bash?.length === 1);
+
+  const p = await mod.PermissionGuard({});
+  const configHook = p.config;
+  t("授权: 插件返回 config 钩子", typeof configHook === "function");
+  await configHook({
+    permission: {
+      bash: {
+        "*": "ask",
+        "npm run*": "allow",
+        "node *": "allow",
+        "bun *": "allow",
+        "bun publish*": "ask",
+        "Get-ChildItem *": "allow",
+        "Get-Content *": "allow",
+        "git push*": "ask",
+        "git merge*": "ask",
+        "git reset*": "ask",
+        "git checkout*": "ask",
+        "git restore*": "ask",
+        "git clean*": "ask",
+        "rm -rf *": "ask",
+        "Remove-Item -Recurse -Force *": "ask",
+        "format *": "ask",
+        "diskpart*": "ask",
+        "iex *": "ask",
+        "bash -c*": "ask",
+        "pwsh -Command*": "ask",
+        "del *": "deny",
+      },
+      read: {
+        "*": "allow",
+        "*.env": "ask",
+        "*.env.*": "ask",
+        "*.env.example": "allow",
+        "*.ssh": "ask",
+        "*.ssh/*": "ask",
+        "*.npmrc": "ask",
+        "*/.npmrc": "ask",
+        "*.docker/config.json": "ask",
+        "*.gnupg/*": "ask",
+      },
+    },
+  });
+  const h = p["tool.execute.before"];
+  const errOf = async (tool, args) => {
+    try { await h({ tool }, { args }); return ""; }
+    catch (e) { return String(e?.message ?? e); }
+  };
+  const prevArgvA = process.argv;
+  const prevAutoA = process.env.KILO_PERMISSION_GUARD_AUTO;
+  const prevDisA = process.env.KILO_PERMISSION_GUARD_DISABLE;
+  try {
+    delete process.env.KILO_PERMISSION_GUARD_AUTO;
+    delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    process.argv = ["node", "kilo", "run", "hi"];
+    for (const cmd of [
+      "rm -rf /tmp/x",
+      "Remove-Item -Recurse -Force C:\\tmp\\x",
+      "git reset --hard",
+      "git clean -fdx",
+      "git push --force origin main",
+      "format C: /q",
+      "diskpart /s script.txt",
+      "iex $x",
+      'bash -c "echo hi"',
+      "pwsh -Command Get-Date",
+      "bun publish --tag latest",
+      "cat /tmp/proj/.env",
+    ]) {
+      t(`授权: 交互模式静态 ask 放行待确认: ${cmd}`, (await errOf("bash", { command: cmd })) === "");
+    }
+    for (const [name, filePath] of [
+      ["read .env", "proj/.env"],
+      ["read .ssh", "/home/u/.ssh/config"],
+      ["read .npmrc", "/home/u/.npmrc"],
+      ["read docker config", "/home/u/.docker/config.json"],
+      ["read gnupg", "/home/u/.gnupg/private-keys-v1.d/x.key"],
+    ]) {
+      t(`授权: 交互模式敏感读取放行待确认: ${name}`, (await errOf("read", { filePath })) === "");
+    }
+    t("授权: 静态 deny 交互模式仍硬拦", (await errOf("bash", { command: "del /s /q x" })).includes("blocked by permission-guard"));
+    t("授权: edit/write 敏感路径仍硬拦",
+      (await errOf("write", { filePath: "proj/.env" })).includes("blocked by permission-guard") &&
+      (await errOf("edit", { filePath: "/home/u/.ssh/config" })).includes("blocked by permission-guard"));
+    t("授权: .env.example 仍放行", (await errOf("read", { filePath: "proj/.env.example" })) === "");
+    t("授权: 普通文件读取放行", (await errOf("read", { filePath: "src/main.ts" })) === "");
+    for (const cmd of [
+      "node --env-file=.env server.js",
+      "Get-Content proj/.env",
+      "node -e \"require('fs').readFileSync('proj/.env')\"",
+      "Get-ChildItem . | Remove-Item -Recurse -Force x",
+    ]) {
+      t(`授权: 静态 allow 绕过形态仍硬拦: ${cmd.slice(0, 50)}`, (await errOf("bash", { command: cmd })).includes("blocked by permission-guard"));
+    }
+    t("授权: 受保护文件 PowerShell 写仍硬拦",
+      (await errOf("bash", { command: "Remove-Item package-lock.json" })).includes("blocked by permission-guard"));
+    process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+    for (const [name, tool, args] of [
+      ["rm -rf", "bash", { command: "rm -rf /tmp/x" }],
+      ["git reset --hard", "bash", { command: "git reset --hard" }],
+      ["bash -c rm", "bash", { command: 'bash -c "rm -rf /tmp/x"' }],
+      ["pwsh Remove-Item", "bash", { command: 'pwsh -Command "Remove-Item -Recurse -Force C:\\\\tmp\\\\x"' }],
+      ["diskpart", "bash", { command: "diskpart /s script.txt" }],
+      ["read .env", "read", { filePath: "proj/.env" }],
+      ["read .npmrc", "read", { filePath: "/home/u/.npmrc" }],
+    ]) {
+      t(`授权: --auto 无人值守仍硬拦 ${name}`, (await errOf(tool, args)).includes("blocked by permission-guard"));
+    }
+  } finally {
+    process.argv = prevArgvA;
+    if (prevAutoA === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO;
+    else process.env.KILO_PERMISSION_GUARD_AUTO = prevAutoA;
+    if (prevDisA === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+    else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDisA;
+  }
+}
+
 // ── P0-3：explore 标量只读收口 + system.transform 语法提示 + ScheduledTask 规则收窄 ──
 {
   const {
@@ -1248,6 +1373,22 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
     tpl.agent?.verify?.permission?.bash?.["*Set-ScheduledTask*"] === "deny" &&
     tpl.agent?.verify?.permission?.bash?.["*egister-ScheduledTask*"] === "deny" &&
     !("*et-ScheduledTask*" in (tpl.agent?.verify?.permission?.bash ?? {})));
+  t("授权: 模板全局危险 bash 改 ask 且 verify/explore 只读收口未被放宽",
+    tpl.permission?.bash?.["git clean*"] === "ask" &&
+    tpl.permission?.bash?.["rm -rf *"] === "ask" &&
+    tpl.agent?.verify?.permission?.bash?.["git clean*"] === "deny" &&
+    tpl.agent?.verify?.permission?.bash?.["rm *"] === "deny" &&
+    !("bash" in (tpl.agent?.explore?.permission ?? {})));
+  t("授权: 模板 read 敏感凭证路径 ask、模板 .env 变体 allow、默认 allow",
+    tpl.permission?.read?.["*"] === "allow" &&
+    tpl.permission?.read?.["*.env"] === "ask" &&
+    tpl.permission?.read?.["*.env.*"] === "ask" &&
+    tpl.permission?.read?.["*.env.example"] === "allow" &&
+    tpl.permission?.read?.["*.ssh/*"] === "ask" &&
+    tpl.permission?.read?.["*/auth.json"] === "ask" &&
+    tpl.permission?.read?.["*/.npmrc"] === "ask" &&
+    tpl.permission?.read?.["*.gnupg/*"] === "ask" &&
+    tpl.permission?.read?.["*.docker/config.json"] === "ask");
 }
 
 console.log(`\n${fail === 0 ? "✅" : "❌"} permission-guard 回归：${pass} 通过 / ${fail} 失败`);

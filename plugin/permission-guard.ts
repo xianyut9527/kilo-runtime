@@ -102,6 +102,10 @@ const SECRET_PATH = [
   /(^|[\\/])\.aws([\\/]|$)/i,
   /(^|[\\/])\.config[\\/]gcloud([\\/]|$)/i,
   /(^|[\\/])\.kube([\\/]|$)/i,
+  /(^|[\\/])\.gnupg([\\/]|$)/i,
+  /(^|[\\/])\.docker[\\/]config\.json$/i,
+  /(^|[\\/])\.npmrc$/i,
+  /(^|[\\/])\.pypirc$/i,
   /(^|[\\/])\.netrc$/i,
   /(^|[\\/])\.git-credentials$/i, // git credential store 明文令牌（r5 补）
   /(^|[\\/])auth\.json$/i,
@@ -139,7 +143,7 @@ const WRITE_CMD = [
   /\bsed\b[^\n]*\s-i(\s|$)/i,
   /\b(tee|truncate|dd)\b/i,
   /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|open\s*\(|Set-Content|Out-File|Add-Content|>)/i,
-  /\b(rm|mv|cp|del|erase|chmod|attrib|icacls)\b/i,
+  /\b(rm|mv|cp|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|set-content|out-file|add-content|clear-content)\b/i,
   />>?\s*\S/,
 ];
 
@@ -219,7 +223,8 @@ function pathsInCommand(cmd) {
 // 本层仅在检测到无人值守 --auto 时附加拦截（交互模式零变化）；--auto 由宿主进程 argv 体现，
 // 对 `kilo serve` + `kilo --attach ... --auto` 形态服务端 argv 不含 --auto，需显式设服务端环境
 // 变量 KILO_PERMISSION_GUARD_AUTO=1 开启（仅精确值 "1"）。KILO_PERMISSION_GUARD_DISABLE=1
-// 总开关仍在 hook 第一行优先生效。显式 deny（rm -rf 等）与 DENY_BASH 常时规则不受任何模式影响。
+// 总开关仍在 hook 第一行优先生效。静态 deny、受保护文件写入与静态 allow 绕过形态仍不受模式影响；
+// DENY_BASH 在交互模式且静态预判为 ask 时放行到原生确认，--auto 下保持硬拦。
 function unattendedAutoActive(argv = process.argv, env = process.env) {
   if (env && env.KILO_PERMISSION_GUARD_AUTO === "1") return true;
   const list = Array.isArray(argv) ? argv : [];
@@ -230,6 +235,57 @@ function unattendedAutoActive(argv = process.argv, env = process.env) {
     else if (a === "--no-auto" || a === "--auto=false" || a === "--auto=0") on = false;
   }
   return on;
+}
+
+// ── 静态权限规则捕获与匹配（交互模式交原生 ask 弹窗确认）──────────────────
+// 运行时在配置加载后调用插件 config 钩子；捕获 permission.bash / permission.read，按运行时
+// 同口径（通配 * ?、反斜杠归一、大小写不敏感、末位匹配生效、无命中默认 ask）预判静态动作。
+// 只有预判为 ask 时动态守护才放行到原生权限弹窗；静态 allow 的绕过形态与 --auto 无人值守
+// 仍由动态守护硬拦截；未捕获到配置时一律维持原硬拦截（fail-closed）。
+const PERMISSION_ACTIONS = new Set(["allow", "ask", "deny"]);
+function permissionGlobMatch(input, pattern) {
+  const text = String(input ?? "").replaceAll("\\", "/");
+  let glob = String(pattern ?? "").replaceAll("\\", "/").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  if (glob.endsWith(" .*")) glob = glob.slice(0, -3) + "( .*)?";
+  try {
+    return new RegExp("^" + glob + "$", "si").test(text);
+  } catch {
+    return false;
+  }
+}
+function evaluatePermissionRules(rules, input) {
+  if (!Array.isArray(rules)) return "";
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const r = rules[i];
+    if (r && permissionGlobMatch(input, r.pattern)) return r.action;
+  }
+  return "";
+}
+function normalizePermissionConfig(permission) {
+  const out = { bash: [], read: [] };
+  let captured = false;
+  const push = (name, pattern, action) => {
+    const perm = String(name ?? "").trim();
+    const act = String(action ?? "").trim().toLowerCase();
+    if ((perm !== "bash" && perm !== "read") || !PERMISSION_ACTIONS.has(act)) return;
+    out[perm].push({ pattern: String(pattern ?? "*"), action: act });
+    captured = true;
+  };
+  if (Array.isArray(permission)) {
+    for (const r of permission) {
+      if (r && typeof r === "object") push(r.permission, r.pattern, r.action);
+    }
+  } else if (permission && typeof permission === "object") {
+    for (const [perm, value] of Object.entries(permission)) {
+      if (perm !== "bash" && perm !== "read") continue;
+      if (typeof value === "string") {
+        push(perm, "*", value);
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        for (const [pattern, action] of Object.entries(value)) push(perm, pattern, action);
+      }
+    }
+  }
+  return captured ? out : null;
 }
 
 // posix 控制词法规则：win32 顶层 bash 命令经 PowerShell 5.1 解析——双引号内反斜杠是普通字符不转义 `"`（实测 `git -C "DIR\" reset --hard`
@@ -1604,7 +1660,51 @@ const PermissionGuardImpl = async (ctx) => {
 
   // 禁用态每工厂实例 stderr 告警一次：静默放行必须可观测（防变量被环境继承后长期失效）。
   let disabledWarned = false;
+  let capturedPermission = null;
+  let permissionFetch = null;
+  let permissionFetchAt = 0;
+  const PERMISSION_FETCH_RETRY_MS = 5000;
+  const ensurePermissionCaptured = async () => {
+    if (capturedPermission) return;
+    try {
+      const clientCfg = ctx?.client?.config ?? ctx?.config;
+      const get = clientCfg?.get;
+      if (typeof get !== "function") return;
+      if (permissionFetch && Date.now() - permissionFetchAt < PERMISSION_FETCH_RETRY_MS) {
+        await permissionFetch;
+        return;
+      }
+      permissionFetchAt = Date.now();
+      permissionFetch = (async () => {
+        let timer = null;
+        try {
+          const timeoutP = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); });
+          const res = await Promise.race([Promise.resolve().then(() => get.call(clientCfg)), timeoutP]);
+          const cfg = res?.data ?? res;
+          if (!capturedPermission) capturedPermission = normalizePermissionConfig(cfg?.permission);
+        } catch { /* fail-closed：取不到配置维持硬拦截 */ }
+        finally { if (timer) clearTimeout(timer); }
+      })();
+      await permissionFetch;
+    } catch { /* fail-closed */ }
+  };
+  const staticActionFor = (kind, target) => {
+    if (!capturedPermission) return "";
+    const rules = kind === "bash" ? capturedPermission.bash : capturedPermission.read;
+    return evaluatePermissionRules(rules, target) || "ask";
+  };
+  const canDeferToPrompt = (kind, target) => {
+    if (unattendedAutoActive()) return false;
+    return staticActionFor(kind, target) === "ask";
+  };
   return {
+    config: async (config) => {
+      try {
+        capturedPermission = normalizePermissionConfig(config?.permission);
+      } catch {
+        capturedPermission = null;
+      }
+    },
     "experimental.chat.system.transform": async (input, output) => {
       try {
         if (process.env.KILO_PERMISSION_GUARD_DISABLE === "1") return;
@@ -1625,6 +1725,7 @@ const PermissionGuardImpl = async (ctx) => {
         }
         return;
       }
+      await ensurePermissionCaptured();
       const tool = input?.tool;
       const args = output?.args;
       // 长时 task 子代理硬约束（2026-10-01 反向审查必修项）：父会话 180s 内未见工具回执
@@ -1667,25 +1768,25 @@ const PermissionGuardImpl = async (ctx) => {
 
       if (bashLike) {
         const wtWhy = gitWorktreeConstantBlockReason(cmd);
-        if (wtWhy) {
+        if (wtWhy && !canDeferToPrompt("bash", cmd)) {
           throw new Error(
             `blocked by permission-guard: ${wtWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
           );
         }
         const pubWhy = packagePublishBlockReason(cmd);
-        if (pubWhy) {
+        if (pubWhy && !canDeferToPrompt("bash", cmd)) {
           throw new Error(
             `blocked by permission-guard: ${pubWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
           );
         }
         const rmPsWhy = forEachShellTokens(cmd, (tokens) => rmRecursiveForceInTokens(tokens) || psRemoveItemRecurseForceInTokens(tokens));
-        if (rmPsWhy) {
+        if (rmPsWhy && !canDeferToPrompt("bash", cmd)) {
           throw new Error(
             `blocked by permission-guard: ${rmPsWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
           );
         }
         for (const rule of DENY_BASH) {
-          if (rule.re.test(cmd)) {
+          if (rule.re.test(cmd) && !canDeferToPrompt("bash", cmd)) {
             throw new Error(
               `blocked by permission-guard: ${rule.why} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
             );
@@ -1713,16 +1814,18 @@ const PermissionGuardImpl = async (ctx) => {
         }
       }
 
-      // 敏感凭证目录：只读亦不放开（避免被读取后写入上下文/外发）
+      // 敏感凭证目录：交互模式下若静态权限预判为 ask，则放行到原生弹窗由用户授权；
+      // 静态 allow 的命令载体（如 node --env-file=.env）与 --auto 无人值守仍硬拦。
       // 路径匹配同时覆盖工具参数与 bash 命令行（cp ~/.ssh/id_rsa 这类）
       for (const p of cands) {
         if (ENV_TEMPLATE.test(p)) continue; // 模板型 .env 变体放行（只含占位符，非机密）
         for (const re of SECRET_PATH) {
-          if (re.test(p)) {
-            throw new Error(
-              `blocked by permission-guard: 拒绝访问凭证/密钥路径 ${p}（动态守护）。`
-            );
-          }
+          if (!re.test(p)) continue;
+          const deferKind = tool === "read" ? "read" : bashLike ? "bash" : "";
+          if (deferKind && canDeferToPrompt(deferKind, deferKind === "bash" ? cmd : p)) break;
+          throw new Error(
+            `blocked by permission-guard: 拒绝访问凭证/密钥路径 ${p}（动态守护）。`
+          );
         }
       }
       // 受保护文件的 read 不禁（允许查看），但 edit/write 一律拒绝
@@ -1754,6 +1857,9 @@ export const PermissionGuard = async (ctx = {}) => {
 export const _export = {
   unattendedAutoActive,
   autoUnattendedBlockReason,
+  permissionGlobMatch,
+  evaluatePermissionRules,
+  normalizePermissionConfig,
   isExploreAgentName,
   isExploreSessionRow,
   appendExploreSystemNote,
