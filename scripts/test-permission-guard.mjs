@@ -65,6 +65,39 @@ t("bash --env-file=proj/.env.production 拦截", await blocked("bash", { command
 t("bash cp .env.production 拦截", await blocked("bash", { command: "cp proj/.env.production /tmp/x" }));
 t("Windows 反斜杠路径 .env.local 拦截", await blocked("read", { filePath: "D:\\work\\proj\\.env.local" }));
 t("Windows 反斜杠路径 .env.example 放行", !(await blocked("read", { filePath: "D:\\work\\proj\\.env.example" })));
+// 2026-12-31 三轮审查补：裸 .npmrc/.pypirc 与裸敏感目录名此前被候选过滤丢弃，命中静态 allow 绕过动态守护
+t("bash Get-Content .npmrc 拦截（裸名）", await blocked("bash", { command: "Get-Content .npmrc" }));
+t("bash node --env-file=.npmrc 拦截（flag=value 裸名）", await blocked("bash", { command: "node --env-file=.npmrc server.js" }));
+t("bash cat .pypirc 拦截（裸名）", await blocked("bash", { command: "cat .pypirc" }));
+t("bash Get-Content .ssh 拦截（裸目录名）", await blocked("bash", { command: "Get-Content .ssh" }));
+t("bash node 内嵌 .npmrc 拦截（双引号内层）", await blocked("bash", { command: "node -e \"require('fs').readFileSync('.npmrc','utf8')\"" }));
+t("bash 提交信息提到 .ssh 不误伤（内层裸目录名）", !(await blocked("bash", { command: 'git commit -m "docs: mention .ssh directory"' })));
+t("bash 命令替换内 cat .env 拦截（$(...) 子脚本）", await blocked("bash", { command: 'echo "$(cat .env)"' }));
+t("bash 单引号内嵌脚本 cat .env 拦截（bash -c）", await blocked("bash", { command: "bash -c 'cat .env'" }));
+t("bash Get-Content .env.example 放行（模板豁免保持）", !(await blocked("bash", { command: "Get-Content .env.example" })));
+t("grep 目标 .env 拦截（工具 path）", await blocked("grep", { pattern: "KEY", path: ".env" }));
+t("grep 目标 .npmrc 拦截（工具 path）", await blocked("grep", { pattern: "registry", path: ".npmrc" }));
+t("grep 普通目录放行", !(await blocked("grep", { pattern: "KEY", path: "src" })));
+t("grep include *.env 拦截（宿主 include 会开 --hidden）", await blocked("grep", { pattern: "KEY", path: ".", include: "*.env" }));
+t("grep include **/.env* 拦截（通配剥除形态）", await blocked("grep", { pattern: "KEY", path: ".", include: "**/.env*" }));
+t("grep include * 拦截（--hidden 通配覆盖隐藏凭证）", await blocked("grep", { pattern: "KEY", path: ".", include: "*" }));
+t("grep include *.json 拦截（可匹配 auth.json/.docker/config.json）", await blocked("grep", { pattern: "KEY", path: ".", include: "*.json" }));
+t("grep include *.env.* 拦截（可匹配 .env.local）", await blocked("grep", { pattern: "KEY", path: ".", include: "*.env.*" }));
+t("grep include 花括号 *.env,npmrc 拦截（展开形态）", await blocked("grep", { pattern: "KEY", path: ".", include: "*.{env,npmrc}" }));
+t("grep include 路径段 .ssh/*.ts 拦截（目录命中凭证目录）", await blocked("grep", { pattern: "KEY", path: ".", include: ".ssh/*.ts" }));
+t("grep include 仅否定 !*.ts 拦截（仍开启 --hidden 全量）", await blocked("grep", { pattern: "KEY", path: ".", include: "!*.ts" }));
+t("grep include 仅否定 !*.log 拦截（rg 15.1 --hidden 实测仍扫隐藏凭证）", await blocked("grep", { pattern: "KEY", path: ".", include: "!*.log" }));
+t("grep include 空字符串拦截（显式 include 即按高危）", await blocked("grep", { pattern: "KEY", path: ".", include: "" }));
+t("grep include 空数组拦截（显式 include 即按高危）", await blocked("grep", { pattern: "KEY", path: ".", include: [] }));
+t("grep include [null] 全无效项拦截", await blocked("grep", { pattern: "KEY", path: ".", include: [null] }));
+t("grep include null 显式提供拦截", await blocked("grep", { pattern: "KEY", path: ".", include: null }));
+t("grep include 反斜杠转义 *.en\\v 命中 .env 拦截（rg 15.1 实测）", await blocked("grep", { pattern: "KEY", path: ".", include: "*.en\\v" }));
+t("grep include 反斜杠转义 \\.env 拦截（rg 15.1 实测）", await blocked("grep", { pattern: "KEY", path: ".", include: "\\.env" }));
+t("grep include 字符类 *.en[v] 拦截", await blocked("grep", { pattern: "KEY", path: ".", include: "*.en[v]" }));
+t("grep include 单字符通配 *.en? 拦截", await blocked("grep", { pattern: "KEY", path: ".", include: "*.en?" }));
+t("grep include *.ts 放行", !(await blocked("grep", { pattern: "KEY", path: ".", include: "*.ts" })));
+t("grep include 花括号 *.ts,tsx 放行", !(await blocked("grep", { pattern: "KEY", path: ".", include: "*.{ts,tsx}" })));
+t("grep include .env.example 放行（模板豁免）", !(await blocked("grep", { pattern: "KEY", path: ".", include: ".env.example" })));
 
 // ── 其它 SECRET_PATH 抽测（防本次改动误伤） ──
 t("auth.json 拦截", await blocked("read", { filePath: "proj/auth.json" }));
@@ -1064,7 +1097,7 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
     evaluatePermissionRules([{ pattern: "*", action: "allow" }, { pattern: "*.env", action: "ask" }], "proj/.env") === "ask" &&
     normalizePermissionConfig([{ permission: "bash", pattern: "*", action: "ask" }])?.bash?.length === 1);
 
-  const p = await mod.PermissionGuard({});
+  const p = await mod.PermissionGuard({ directory: process.cwd(), worktree: process.cwd() });
   const configHook = p.config;
   t("授权: 插件返回 config 钩子", typeof configHook === "function");
   await configHook({
@@ -1131,6 +1164,7 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
       "pwsh -Command Get-Date",
       "bun publish --tag latest",
       "cat /tmp/proj/.env",
+      "cat .pypirc",
     ]) {
       t(`授权: 交互模式静态 ask 放行待确认: ${cmd}`, (await errOf("bash", { command: cmd })) === "");
     }
@@ -1151,12 +1185,20 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
     t("授权: 普通文件读取放行", (await errOf("read", { filePath: "src/main.ts" })) === "");
     for (const cmd of [
       "node --env-file=.env server.js",
+      "node --env-file=.npmrc server.js",
       "Get-Content proj/.env",
+      "Get-Content .npmrc",
+      "Get-Content .ssh",
       "node -e \"require('fs').readFileSync('proj/.env')\"",
       "Get-ChildItem . | Remove-Item -Recurse -Force x",
     ]) {
       t(`授权: 静态 allow 绕过形态仍硬拦: ${cmd.slice(0, 50)}`, (await errOf("bash", { command: cmd })).includes("blocked by permission-guard"));
     }
+    t("授权: grep 目标敏感文件/通配 include 仍硬拦（无原生按路径 ask 通道）",
+      (await errOf("grep", { pattern: "x", path: ".env" })).includes("blocked by permission-guard") &&
+      (await errOf("grep", { pattern: "x", path: ".npmrc" })).includes("blocked by permission-guard") &&
+      (await errOf("grep", { pattern: "x", path: ".", include: "*.env" })).includes("blocked by permission-guard"));
+    t("授权: grep 普通路径放行", (await errOf("grep", { pattern: "x", path: "src" })) === "");
     t("授权: 受保护文件 PowerShell 写仍硬拦",
       (await errOf("bash", { command: "Remove-Item package-lock.json" })).includes("blocked by permission-guard"));
     process.env.KILO_PERMISSION_GUARD_AUTO = "1";
@@ -1389,6 +1431,696 @@ t("非 task 工具无 background 概念不受影响", !(await blocked("bash", { 
     tpl.permission?.read?.["*/.npmrc"] === "ask" &&
     tpl.permission?.read?.["*.gnupg/*"] === "ask" &&
     tpl.permission?.read?.["*.docker/config.json"] === "ask");
+}
+
+// ── 查漏补缺（2026-12-31）：permission-guard 宿主等价 defer（shellMode/pattern 保真/规则集镜像/fail-closed/真实文法门禁）──
+{
+  const ex = mod._export ?? {};
+  const {
+    pureBashHostPattern, permissionToRuleset, evaluateHostRule, hardenHostRule,
+    hostNeverSilentAllows, buildEffectiveRules, shellModeForExecutable, pureReadHostPatterns,
+  } = ex;
+
+  const parseJsoncLocal = (text) => {
+    let out = "", i = 0, inStr = false;
+    while (i < text.length) {
+      const c = text[i];
+      if (inStr) {
+        out += c;
+        if (c === "\\") { out += text[i + 1] ?? ""; i += 2; continue; }
+        if (c === '"') inStr = false;
+        i++; continue;
+      }
+      if (c === '"') { inStr = true; out += c; i++; continue; }
+      if (c === "/" && text[i + 1] === "/") { while (i < text.length && text[i] !== "\n") i++; continue; }
+      if (c === "/" && text[i + 1] === "*") { i += 2; while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++; i += 2; continue; }
+      if (c === ",") {
+        let j = i + 1;
+        for (;;) {
+          while (j < text.length && /\s/.test(text[j])) j++;
+          if (text[j] === "/" && text[j + 1] === "/") { while (j < text.length && text[j] !== "\n") j++; continue; }
+          if (text[j] === "/" && text[j + 1] === "*") { j += 2; while (j < text.length && !(text[j] === "*" && text[j + 1] === "/")) j++; j += 2; continue; }
+          break;
+        }
+        if (text[j] === "}" || text[j] === "]") { i++; continue; }
+      }
+      out += c; i++;
+    }
+    return JSON.parse(out);
+  };
+  const tplPerm = parseJsoncLocal(fs.readFileSync(path.join(ROOT, "kilo.json.tmpl"), "utf8")).permission;
+
+  const hasPure = typeof pureBashHostPattern === "function";
+  t("查漏: pureBashHostPattern bash/ps 合法纯命令保真返回原文",
+    hasPure &&
+    pureBashHostPattern("rm -rf /tmp/x", "bash") === "rm -rf /tmp/x" &&
+    pureBashHostPattern("rm -rf /tmp/x", "ps") === "rm -rf /tmp/x" &&
+    pureBashHostPattern("iex $x", "ps") === "iex $x" &&
+    pureBashHostPattern("git reset --hard", "bash") === "git reset --hard");
+
+  t("查漏: pureBashHostPattern 拒绝复合/替换/重定向/cd/env 前缀/首尾空格/超长与模式不符语法",
+    hasPure &&
+    pureBashHostPattern("iex $x", "bash") === "" &&
+    pureBashHostPattern("rm -rf a && echo ok", "bash") === "" &&
+    pureBashHostPattern("rm -rf a && echo ok", "ps") === "" &&
+    pureBashHostPattern("Get-ChildItem . | Remove-Item -Recurse -Force x", "ps") === "" &&
+    pureBashHostPattern("cd foo", "bash") === "" &&
+    pureBashHostPattern("pushd /tmp", "ps") === "" &&
+    pureBashHostPattern("FOO=1 rm -rf /tmp/x", "bash") === "" &&
+    pureBashHostPattern(" ls", "ps") === "" &&
+    pureBashHostPattern("rm -rf /tmp/x ", "ps") === "" &&
+    pureBashHostPattern("rm -rf " + "a".repeat(4100), "ps") === "" &&
+    pureBashHostPattern("iex `whoami`", "ps") === "" &&
+    pureBashHostPattern("", "ps") === "" &&
+    pureBashHostPattern(null, "ps") === "" &&
+    pureBashHostPattern("rm -rf /tmp/x", "zsh") === "");
+
+  t("查漏: permissionToRuleset 覆盖全部权限键（含顶层 * 与对象/数组两种形态）",
+    (() => {
+      if (typeof permissionToRuleset !== "function") return false;
+      const r = permissionToRuleset({ "*": "ask", bash: { "*": "allow", "rm -rf *": "ask" }, read: "deny", edit: { "a.txt": "bogus" } });
+      return r.some((x) => x.permission === "*" && x.pattern === "*" && x.action === "ask") &&
+        r.some((x) => x.permission === "bash" && x.pattern === "rm -rf *" && x.action === "ask") &&
+        r.some((x) => x.permission === "read" && x.pattern === "*" && x.action === "deny") &&
+        !r.some((x) => x.action === "bogus") &&
+        permissionToRuleset([{ permission: "bash", pattern: "x", action: "ALLOW" }, { permission: "bash", pattern: "y", action: "bad" }]).length === 1 &&
+        permissionToRuleset(null).length === 0;
+    })());
+
+  t("查漏: evaluateHostRule 镜像 Cz（permission 与 pattern 双通配、末位匹配、默认 ask）",
+    typeof evaluateHostRule === "function" &&
+    evaluateHostRule("bash", "git status", [
+      { permission: "bash", pattern: "*", action: "ask" },
+      { permission: "*", pattern: "git status", action: "allow" },
+    ]).action === "allow" &&
+    evaluateHostRule("bash", "git status", [{ permission: "read", pattern: "*", action: "allow" }]).action === "ask" &&
+    evaluateHostRule("bash", "ls", []).pattern === "*");
+
+  t("查漏: hardenHostRule 镜像 R5o.harden（read 宽 allow 命中 .env 升 ask，.env.example 豁免，窄 allow 不升）",
+    typeof hardenHostRule === "function" &&
+    hardenHostRule("read", "proj/.env", { permission: "read", pattern: "*", action: "allow" }).action === "ask" &&
+    hardenHostRule("read", "proj/.env.local", { permission: "*", pattern: "*", action: "allow" }).action === "ask" &&
+    hardenHostRule("read", "proj/.env.example", { permission: "read", pattern: "*", action: "allow" }).action === "allow" &&
+    hardenHostRule("read", "proj/.env", { permission: "read", pattern: "proj/.env", action: "allow" }).action === "allow" &&
+    hardenHostRule("bash", "cat proj/.env", { permission: "bash", pattern: "*", action: "allow" }).action === "allow");
+
+  t("查漏: hostNeverSilentAllows 仅在任一 pattern 非 allow（ask/deny/roi deny）时为真",
+    typeof hostNeverSilentAllows === "function" &&
+    hostNeverSilentAllows("bash", ["rm -rf /tmp/x"], [{ permission: "bash", pattern: "*", action: "ask" }], undefined) === true &&
+    hostNeverSilentAllows("bash", ["rm -rf /tmp/x"], [{ permission: "bash", pattern: "*", action: "allow" }], undefined) === false &&
+    hostNeverSilentAllows("read", ["proj/.env"], [{ permission: "read", pattern: "*", action: "allow" }], undefined) === true &&
+    hostNeverSilentAllows("read", ["proj/.env.example"], [{ permission: "read", pattern: "*", action: "allow" }], undefined) === false &&
+    hostNeverSilentAllows("bash", ["a", "b"], [{ permission: "bash", pattern: "*", action: "allow" }, { permission: "bash", pattern: "b", action: "ask" }], undefined) === true &&
+    hostNeverSilentAllows("bash", ["rm -rf /tmp/x"], [{ permission: "bash", pattern: "*", action: "ask" }], [{ permission: "bash", pattern: "rm -rf *", action: "deny" }]) === true);
+
+  t("查漏: buildEffectiveRules 普通会话合入 session 规则，特殊 agent 附 hardRuleset 与 agent deny",
+    (() => {
+      if (typeof buildEffectiveRules !== "function") return false;
+      const ag = [{ permission: "bash", pattern: "rm -rf *", action: "ask" }, { permission: "edit", pattern: "*", action: "deny" }];
+      const ses = [{ permission: "bash", pattern: "rm -rf *", action: "allow" }];
+      const normal = buildEffectiveRules(ag, ses, "code");
+      const special = buildEffectiveRules(ag, ses, "plan");
+      return !normal.hardRuleset &&
+        hostNeverSilentAllows("bash", ["rm -rf /tmp/x"], normal.ruleset, normal.hardRuleset) === false &&
+        special.hardRuleset?.length === 2 &&
+        special.ruleset[special.ruleset.length - 1].action === "deny";
+    })());
+
+  t("查漏: shellModeForExecutable 仅认 bash 与 pwsh/powershell",
+    typeof shellModeForExecutable === "function" &&
+    shellModeForExecutable("C:\\Program Files\\PowerShell\\7\\pwsh.exe") === "ps" &&
+    shellModeForExecutable("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe") === "ps" &&
+    shellModeForExecutable("C:\\Program Files\\Git\\bin\\bash.exe") === "bash" &&
+    shellModeForExecutable("/usr/bin/bash") === "bash" &&
+    shellModeForExecutable("C:\\Windows\\System32\\cmd.exe") === "" &&
+    shellModeForExecutable("/bin/zsh") === "" &&
+    shellModeForExecutable("/bin/sh") === "" &&
+    shellModeForExecutable("") === "");
+
+  t("查漏: pureReadHostPatterns 输出工作区相对路径",
+    (() => {
+      const r = typeof pureReadHostPatterns === "function" ? pureReadHostPatterns("proj/.env", "E:\\work\\proj", "E:\\work\\proj") : [];
+      return Array.isArray(r) && r.length >= 1 && r.every((s) => typeof s === "string" && !/^[A-Za-z]:/.test(s)) && r.some((s) => ex.permissionGlobMatch(s, "*.env"));
+    })());
+
+  // ── Hook 集成：离线回退与真实 client 规则解析 ──
+  const askCfg = {
+    shell: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    permission: {
+      bash: {
+        "*": "ask",
+        "node *": "allow",
+        "rm -rf *": "ask",
+        "git reset*": "ask",
+        "iex *": "ask",
+        "del *": "deny",
+      },
+      read: { "*": "allow", "*.env": "ask", "*.env.example": "allow", "*.ssh/*": "ask", "*.npmrc": "ask" },
+    },
+  };
+  const codeAgentRules = [
+    { permission: "bash", pattern: "*", action: "ask" },
+    { permission: "bash", pattern: "node *", action: "allow" },
+    { permission: "bash", pattern: "iex *", action: "ask" },
+    { permission: "bash", pattern: "del *", action: "deny" },
+    { permission: "read", pattern: "*", action: "allow" },
+    { permission: "read", pattern: "*.env", action: "ask" },
+    { permission: "read", pattern: "*.ssh/*", action: "ask" },
+  ];
+  const makeClient = ({ row = { id: "s1", agent: "code", permission: [] }, agents = [{ name: "code", permission: codeAgentRules }], getImpl, agentsImpl } = {}) => ({
+    session: {
+      get: getImpl ?? (async () => ({ data: row })),
+    },
+    app: {
+      agents: agentsImpl ?? (async () => ({ data: agents })),
+    },
+  });
+  const runWith = async (ctxArg, cfgArg, fn) => {
+    const p = await mod.PermissionGuard(ctxArg);
+    await p.config(cfgArg);
+    const h = p["tool.execute.before"];
+    const prevArgv = process.argv;
+    const prevAuto = process.env.KILO_PERMISSION_GUARD_AUTO;
+    const prevDis = process.env.KILO_PERMISSION_GUARD_DISABLE;
+    try {
+      delete process.env.KILO_PERMISSION_GUARD_AUTO;
+      delete process.env.KILO_PERMISSION_GUARD_DISABLE;
+      process.argv = ["node", "kilo", "run", "hi"];
+      const errOf = async (tool, args, extra = {}) => {
+        try { await h({ tool, sessionID: "s1", ...extra }, { args }); return ""; }
+        catch (e) { return String(e?.message ?? e); }
+      };
+      return await fn(errOf);
+    } finally {
+      process.argv = prevArgv;
+      if (prevAuto === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO; else process.env.KILO_PERMISSION_GUARD_AUTO = prevAuto;
+      if (prevDis === undefined) delete process.env.KILO_PERMISSION_GUARD_DISABLE; else process.env.KILO_PERMISSION_GUARD_DISABLE = prevDis;
+    }
+  };
+
+  t("查漏: 真实 client + pwsh：静态 ask 危险命令与 iex $x defer，allow 绕过形态与 deny 仍硬拦",
+    await runWith({ client: makeClient(), directory: process.cwd(), worktree: process.cwd() }, askCfg, async (errOf) => {
+      const r1 = (await errOf("bash", { command: "rm -rf /tmp/x" })) === "";
+      const r2 = (await errOf("bash", { command: "iex $x" })) === "";
+      const r3 = (await errOf("bash", { command: "node --env-file=.env server.js" })).includes("blocked by permission-guard");
+      const r4 = (await errOf("bash", { command: "del /s /q x" })).includes("blocked by permission-guard");
+      const r5 = (await errOf("read", { filePath: "proj/.env" })) === "";
+      const r6 = (await errOf("read", { filePath: "proj/.env.example" })) === "";
+      return r1 && r2 && r3 && r4 && r5 && r6;
+    }));
+
+  t("查漏: shellMode 决定语法口径：bash shell 下 iex $x 硬拦而 rm -rf defer，cmd shell 下全部不 defer",
+    await runWith({ client: makeClient() }, { ...askCfg, shell: "C:\\Program Files\\Git\\bin\\bash.exe" }, async (errOfBash) => {
+      const a = (await errOfBash("bash", { command: "iex $x" })).includes("blocked by permission-guard");
+      const b = (await errOfBash("bash", { command: "rm -rf /tmp/x" })) === "";
+      return a && b;
+    }) &&
+    await runWith({ client: makeClient() }, { ...askCfg, shell: "C:\\Windows\\System32\\cmd.exe" }, async (errOfCmd) =>
+      (await errOfCmd("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")));
+
+  t("查漏: 用户点「始终允许」产生的 session allow 交互模式尊重授权放行，--auto 仍硬拦且不认 yolo/静态 allow",
+    await runWith({
+      client: makeClient({ row: { id: "s1", agent: "code", permission: [{ permission: "bash", pattern: "rm -rf *", action: "allow" }] } }),
+    }, askCfg, async (errOf) => {
+      const interactivePass = (await errOf("bash", { command: "rm -rf /tmp/x" })) === "";
+      process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+      const autoBlock = (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard");
+      delete process.env.KILO_PERMISSION_GUARD_AUTO;
+      return interactivePass && autoBlock;
+    }) &&
+    await runWith({
+      client: makeClient({ row: { id: "s1", agent: "code", permission: [{ permission: "*", pattern: "*", action: "allow" }] } }),
+    }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")) &&
+    typeof mod._export.sessionAllowedByUser === "function" &&
+    mod._export.sessionAllowedByUser(
+      "bash",
+      ["rm -rf build"],
+      [
+        { permission: "bash", pattern: "*", action: "ask" },
+        { permission: "bash", pattern: "rm -rf *", action: "ask" },
+        { permission: "bash", pattern: "rm -rf *", action: "allow", source: "session" },
+      ],
+      [],
+    ) === true &&
+    mod._export.sessionAllowedByUser(
+      "bash",
+      ["rm -rf build"],
+      [{ permission: "bash", pattern: "rm -rf *", action: "allow" }],
+      [],
+    ) === false);
+
+  t("查漏: grep 凭证路径不被仅绑定搜索 pattern 的 session allow 穿透（交互/--auto/yolo 均硬拦）",
+    await runWith({
+      client: makeClient({ row: { id: "s1", agent: "code", permission: [{ permission: "grep", pattern: "x", action: "allow" }] } }),
+    }, askCfg, async (errOf) => {
+      const targetBlocked = (await errOf("grep", { pattern: "x", path: ".env" })).includes("blocked by permission-guard");
+      const includeBlocked = (await errOf("grep", { pattern: "x", path: ".", include: "*.env" })).includes("blocked by permission-guard");
+      const normalPass = (await errOf("grep", { pattern: "x", path: "src" })) === "";
+      process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+      const autoBlock = (await errOf("grep", { pattern: "x", path: ".env" })).includes("blocked by permission-guard");
+      delete process.env.KILO_PERMISSION_GUARD_AUTO;
+      return targetBlocked && includeBlocked && normalPass && autoBlock;
+    }) &&
+    await runWith({
+      client: makeClient({ row: { id: "s1", agent: "code", permission: [{ permission: "*", pattern: "*", action: "allow" }] } }),
+    }, askCfg, async (errOf) =>
+      (await errOf("grep", { pattern: "x", path: ".env" })).includes("blocked by permission-guard")));
+
+  t("查漏: read defer 缺 ctx.worktree/directory 时不回退 cwd 猜测而硬拦（fail-closed）",
+    await runWith({ client: makeClient(), directory: process.cwd() }, askCfg, async (errOf) =>
+      (await errOf("read", { filePath: "proj/.env" })).includes("blocked by permission-guard")) &&
+    await runWith({ client: makeClient(), worktree: process.cwd() }, askCfg, async (errOf) =>
+      (await errOf("read", { filePath: "proj/.env" })).includes("blocked by permission-guard")));
+
+  t("查漏: input.agent 与 session 行 agent 不一致时 fail-closed 硬拦，一致或无 input.agent 正常 defer",
+    await runWith({ client: makeClient() }, askCfg, async (errOf) => {
+      const mismatch = (await errOf("bash", { command: "rm -rf /tmp/x" }, { agent: "plan" })).includes("blocked by permission-guard");
+      const match = (await errOf("bash", { command: "rm -rf /tmp/x" }, { agent: "code" })) === "";
+      return mismatch && match;
+    }));
+
+  t("查漏: agents 权限规则不做 15s TTL 缓存（同实例权限改为 allow 后下一次立即硬拦而非按旧缓存 defer）",
+    await (async () => {
+      const mutableAgents = [{ name: "code", permission: codeAgentRules.map((r) => ({ ...r })) }];
+      const p = await mod.PermissionGuard({ client: makeClient({ agents: mutableAgents }), directory: process.cwd(), worktree: process.cwd() });
+      await p.config(askCfg);
+      const prevArgv = process.argv;
+      const prevAuto = process.env.KILO_PERMISSION_GUARD_AUTO;
+      try {
+        delete process.env.KILO_PERMISSION_GUARD_AUTO;
+        process.argv = ["node", "kilo", "run", "hi"];
+        const callOnce = async () => {
+          try { await p["tool.execute.before"]({ tool: "bash", sessionID: "s1" }, { args: { command: "rm -rf /tmp/x" } }); return ""; }
+          catch (e) { return String(e?.message ?? e); }
+        };
+        const firstAsk = (await callOnce()) === "";
+        mutableAgents[0].permission.push({ permission: "bash", pattern: "rm -rf *", action: "allow" });
+        const secondAllow = (await callOnce()).includes("blocked by permission-guard");
+        return firstAsk && secondAllow;
+      } finally {
+        process.argv = prevArgv;
+        if (prevAuto === undefined) delete process.env.KILO_PERMISSION_GUARD_AUTO; else process.env.KILO_PERMISSION_GUARD_AUTO = prevAuto;
+      }
+    })());
+
+  t("查漏: buildEffectiveRules 镜像 tagSession source（* * allow 标 yolo，其余 session）且 special agent 尾部附 session deny",
+    (() => {
+      const r = buildEffectiveRules(
+        [{ permission: "bash", pattern: "*", action: "ask" }],
+        [{ permission: "*", pattern: "*", action: "allow" }, { permission: "bash", pattern: "rm *", action: "deny" }],
+        "Plan",
+      );
+      // 宿主 b 从右去重保留末次出现，去重后顺序 [ses_allow, ag_ask, ses_deny]（与 S=b(TM($e, L(...))) 逐字一致）。
+      return r.hardRuleset?.length === 1 && r.ruleset.length === 3 &&
+        r.ruleset[0].source === "yolo" && r.ruleset[1].action === "ask" && r.ruleset[1].source === undefined &&
+        r.ruleset[2].source === "session" && r.ruleset[2].action === "deny" &&
+        evaluateHostRule("bash", "rm -x", r.ruleset).action === "deny" &&
+        evaluateHostRule("bash", "git status", r.ruleset).action === "ask";
+    })());
+
+  t("查漏: 命令头含引号/反斜杠/路径分隔或赋值前缀时 pureBashHostPattern 一律 fail-closed 返回空串",
+    pureBashHostPattern("'rm' -rf /tmp/x", "bash") === "" &&
+    pureBashHostPattern('r"m" -rf /tmp/x', "bash") === "" &&
+    pureBashHostPattern("r\\m -rf /tmp/x", "bash") === "" &&
+    pureBashHostPattern("./rm -rf /tmp/x", "bash") === "" &&
+    pureBashHostPattern("C:\\tools\\rm.exe -rf /tmp/x", "bash") === "" &&
+    pureBashHostPattern("A=1 rm -rf /tmp/x", "bash") === "" &&
+    pureBashHostPattern("rm -rf /tmp/x", "bash") === "rm -rf /tmp/x");
+
+  t("查漏: 真实 client 的 fail-closed（session.get 失败/超时、agents 失败/缺失、无 sessionID、未知 agent）均硬拦",
+    await runWith({ client: makeClient({ getImpl: async () => { throw new Error("session down"); } }) }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")) &&
+    await runWith({ client: makeClient({ getImpl: () => new Promise(() => {}) }) }, askCfg, async (errOf) => {
+      const t0 = Date.now();
+      const msg = await errOf("bash", { command: "rm -rf /tmp/x" });
+      const dt = Date.now() - t0;
+      return msg.includes("blocked by permission-guard") && dt >= 1400 && dt < 3000;
+    }) &&
+    await runWith({ client: makeClient({ agentsImpl: async () => { throw new Error("agents down"); } }) }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")) &&
+    await runWith({ client: { session: { get: async () => ({ data: { agent: "code" } }) } } }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")) &&
+    await runWith({ client: makeClient() }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" }, { sessionID: "" })).includes("blocked by permission-guard")) &&
+    await runWith({ client: makeClient({ row: { id: "s1", agent: "ghost-agent", permission: [] } }) }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")));
+
+  t("查漏: 特殊 agent（plan）hardRuleset deny 压过 session allow 仍硬拦",
+    await runWith({
+      client: makeClient({
+        row: { id: "s1", agent: "plan", permission: [{ permission: "bash", pattern: "rm -rf *", action: "allow" }] },
+        // 与真实 permission 规则表一致："*" 兜底在前、具体 deny 在后（宿主 Cz 用 findLast，后写覆盖先写）
+        agents: [{ name: "code", permission: codeAgentRules }, { name: "plan", permission: [{ permission: "bash", pattern: "*", action: "ask" }, { permission: "bash", pattern: "rm -rf *", action: "deny" }] }],
+      }),
+    }, askCfg, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")));
+
+  // ── 查漏补缺（2026-12-31 复审）：unpublish / branch --delete / EncodedCommand / 凭证读取模板收窄 ──
+  {
+    const tplAgentRules = permissionToRuleset(tplPerm).map((r) => ({ permission: r.permission, pattern: r.pattern, action: r.action }));
+    const tplCfgPs = { permission: tplPerm, shell: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" };
+    const runTpl = async (clientOverride, fn) =>
+      runWith(
+        { client: clientOverride ?? makeClient({ agents: [{ name: "code", permission: tplAgentRules }] }), directory: process.cwd(), worktree: process.cwd() },
+        tplCfgPs,
+        async (errOf) => {
+          try { return await fn(errOf); } finally { delete process.env.KILO_PERMISSION_GUARD_AUTO; }
+        },
+      );
+
+    t("查漏: 交互模式 unpublish / git branch --delete / EncodedCommand 由原生 ask 弹窗授权（放行给宿主）",
+      await runTpl(null, async (errOf) => {
+        for (const c of ["npm unpublish foo", "bun unpublish foo", "git branch --delete foo", "git branch -d foo",
+          "pwsh -EncodedCommand SQBFAFgA", "powershell -EncodedCommand SQBFAFgA"]) {
+          if ((await errOf("bash", { command: c })) !== "") return false;
+        }
+        return true;
+      }));
+
+    t("查漏: --auto 下 unpublish（含 --dry-run、前置全局旗标）与 git branch -D/-f 硬拦（非强制 -d 保持既有放行设计）",
+      await runTpl(null, async (errOf) => {
+        process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+        for (const c of ["npm unpublish", "npm unpublish foo --force", "npm unpublish foo --dry-run", "npm --tag next unpublish foo",
+          "bun unpublish foo", "pnpm unpublish foo", "yarn unpublish foo", "git branch -D foo", "git branch -f foo"]) {
+          const m = await errOf("bash", { command: c });
+          if (!m.includes("blocked by permission-guard")) return false;
+        }
+        return (await errOf("bash", { command: "npm publish --dry-run" })) === "" &&
+          (await errOf("bash", { command: "git status" })) === "";
+      }));
+
+    t("查漏: --auto 下 PowerShell -EncodedCommand 及 -e/-en/-enc 前缀硬拦，明文 -Command 不误判旗标字样",
+      await runTpl(null, async (errOf) => {
+        process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+        for (const c of ["pwsh -EncodedCommand SQBFAFgA", "pwsh -enc SQBFAFgA", "pwsh -en SQBFAFgA", "pwsh -e SQBFAFgA",
+          "powershell -ExecutionPolicy Bypass -EncodedCommand SQBFAFgA", "powershell.exe /EncodedCommand SQBFAFgA",
+          'cmd /c pwsh -EncodedCommand SQBFAFgA', 'pwsh -Command "pwsh -EncodedCommand SQBFAFgA"',
+          "pwsh /c \"pwsh -EncodedCommand SQBFAFgA\"", 'echo "$(pwsh -EncodedCommand SQBFAFgA)"']) {
+          if (!(await errOf("bash", { command: c })).includes("blocked by permission-guard")) return false;
+        }
+        return (await errOf("bash", { command: 'pwsh -Command "echo -enc"' })) === "";
+      }));
+
+    t("查漏: 模板 Get-Content/Select-String/rg 凭证路径交互 defer 原生弹窗、--auto 硬拦，普通文件与 .env 模板变体不受影响",
+      await runTpl(null, async (errOf) => {
+        for (const c of ["Get-Content .env", "Get-Content sub/.env", "Get-Content ~/.ssh/id_rsa", "Get-Content .ssh/id_rsa",
+          "Get-Content .aws/credentials", "Get-Content .npmrc", "Get-Content .pypirc", "Get-Content auth.json",
+          "Select-String foo .npmrc", "Select-String password .env", "rg key ~/.ssh", "rg token .git-credentials",
+          "cat .npmrc", "type .pypirc"]) {
+          const m = await errOf("bash", { command: c });
+          if (m !== "") return false;
+        }
+        process.env.KILO_PERMISSION_GUARD_AUTO = "1";
+        for (const c of ["Get-Content .env", "Get-Content sub/.env", "Get-Content ~/.ssh/id_rsa", "Get-Content .npmrc",
+          "Get-Content .pypirc", "Select-String foo .npmrc", "Select-String password .env", "rg key ~/.ssh", "cat .npmrc", "type .pypirc", "Get-Content auth.json"]) {
+          const m = await errOf("bash", { command: c });
+          if (!m.includes("blocked by permission-guard")) return false;
+        }
+        delete process.env.KILO_PERMISSION_GUARD_AUTO;
+        for (const c of ["Get-Content package.json", "Get-Content src/index.ts", "Get-Content .env.example",
+          "Get-Content .env.sample", "Get-Content config/.env.template", "Get-Content .env.tmpl", "Get-Content .env.dist",
+          "rg pattern src", "Select-String foo README.md"]) {
+          const m = await errOf("bash", { command: c });
+          if (m !== "") return false;
+        }
+        return true;
+      }));
+
+    t("查漏: 用户点过 session allow 的 Get-Content 凭证读取交互放行（静态 allow 仍硬拦）",
+      await runWith({
+        client: makeClient({
+          row: { id: "s1", agent: "code", permission: [{ permission: "bash", pattern: "Get-Content .env", action: "allow", source: "session" }] },
+          agents: [{ name: "code", permission: tplAgentRules }],
+        }),
+        directory: process.cwd(),
+        worktree: process.cwd(),
+      }, tplCfgPs, async (errOf) => (await errOf("bash", { command: "Get-Content .env" })) === ""));
+  }
+
+  t("查漏: 离线回退（无 client）合并 config.agent 对应 agent 规则且未捕获配置时 fail-closed",
+    await runWith({}, {
+      ...askCfg,
+      agent: { code: { permission: { bash: { "rm -rf *": "deny" } } } },
+    }, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard") &&
+      (await errOf("bash", { command: "git reset --hard" })) === "") &&
+    await runWith({}, { shell: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }, async (errOf) =>
+      (await errOf("bash", { command: "rm -rf /tmp/x" })).includes("blocked by permission-guard")));
+
+  // ── 真实宿主文法门禁（Kilo 7.11.3）：自包含从 kilo.exe 提取 web-tree-sitter 与三份 wasm ──
+  // 证明纯函数判为可 defer 的 s 满足：s === cmd 且 s ∈ 宿主 patterns 且 patterns.size > 0，
+  // 且宿主 Permission.ask 循环不会静默 allow（必须 ask 或 deny）。
+  await (async () => {
+    const explicitExe = String(process.env.KILO_HOST_EXE ?? "").trim();
+    const findHostExe = () => {
+      if (explicitExe) return explicitExe;
+      const extRoot = path.join(os.homedir(), ".vscode", "extensions");
+      try {
+        const dirs = fs.readdirSync(extRoot).filter((d) => d.startsWith("kilocode.kilo-code-")).sort().reverse();
+        for (const d of dirs) {
+          const p = path.join(extRoot, d, "bin", "kilo.exe");
+          if (fs.existsSync(p)) return p;
+        }
+      } catch { /* ignore */ }
+      return "";
+    };
+    const exePath = findHostExe();
+    if (!exePath || !fs.existsSync(exePath)) {
+      if (explicitExe) t("宿主文法门禁：显式 KILO_HOST_EXE 必须存在", false);
+      else console.log("[test] 未找到宿主 kilo.exe，跳过真实 tree-sitter 文法门禁");
+      return;
+    }
+    const ver = String(execFileSync(exePath, ["--version"], { encoding: "utf8", timeout: 20000 })).trim();
+    if (ver !== "7.11.3") {
+      if (explicitExe) t(`宿主文法门禁：显式 KILO_HOST_EXE 版本须为 7.11.3（实际 ${ver}）`, false);
+      else console.log(`[test] 宿主 kilo.exe 版本 ${ver} 非固定基线 7.11.3，跳过真实文法门禁`);
+      return;
+    }
+
+    const hostBuf = fs.readFileSync(exePath);
+    const anchor = hostBuf.indexOf(Buffer.from('var __dirname="/home/runner/_work/kilocode/kilocode/node_modules/.bun/web-tree-sitter@0.25.10', "utf8"));
+    const endMarker = Buffer.from('});import*as si from"path";', "utf8");
+    const endIdx = anchor >= 0 ? hostBuf.indexOf(endMarker, anchor) : -1;
+    t("宿主文法门禁：kilo.exe 内嵌 web-tree-sitter 锚点定位成功", anchor >= 0 && endIdx > anchor);
+    if (anchor < 0 || endIdx <= anchor) return;
+    if (typeof pureBashHostPattern !== "function" || typeof permissionToRuleset !== "function" || typeof evaluateHostRule !== "function" || typeof hardenHostRule !== "function" || typeof hostNeverSilentAllows !== "function") {
+      t("宿主文法门禁：纯函数已导出（未导出则跳过文法对比）", false);
+      return;
+    }
+
+    const extractWasm = (off) => {
+      if (hostBuf.toString("latin1", off, off + 4) !== "\0asm") throw new Error("bad wasm magic at " + off);
+      let p = off + 8;
+      const leb = () => { let r = 0, s = 0, x; do { x = hostBuf[p++]; r |= (x & 0x7f) << s; s += 7; } while (x & 0x80); return r >>> 0; };
+      while (p < hostBuf.length) {
+        const id = hostBuf[p++];
+        if (id > 12) { p--; break; }
+        const sz = leb();
+        if (sz > 64 * 1024 * 1024) throw new Error("bad wasm section size");
+        p += sz;
+      }
+      let best = null;
+      for (let endP = p - 24; endP <= p + 24; endP++) {
+        if (endP <= off + 8) continue;
+        try { new WebAssembly.Module(hostBuf.subarray(off, endP)); if (best === null || endP < best) best = endP; } catch { /* next */ }
+      }
+      if (best === null) throw new Error("no compiling wasm near " + off);
+      return Buffer.from(hostBuf.subarray(off, best));
+    };
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pg-host-grammar-"));
+    try {
+      const rawSrc = hostBuf.toString("utf8", anchor, endIdx);
+      const tsSrc = "const require = (x) => process.getBuiltinModule(x); const St = require; const exports = module.exports;\n" + rawSrc;
+      const m = { exports: {} };
+      new Function("module", "__dirname", "__filename", tsSrc)(m, tmp, path.join(tmp, "tree-sitter.cjs"));
+      const Parser = m.exports.Parser, Language = m.exports.Language;
+      const rtPath = path.join(tmp, "tree-sitter.wasm");
+      fs.writeFileSync(rtPath, extractWasm(266325470));
+      const bWasm = path.join(tmp, "bash.wasm"), pWasm = path.join(tmp, "ps.wasm");
+      fs.writeFileSync(bWasm, extractWasm(266530959));
+      fs.writeFileSync(pWasm, extractWasm(267911729));
+      await Parser.init({ locateFile: () => rtPath });
+      const bParser = new Parser(); bParser.setLanguage(await Language.load(bWasm));
+      const pParser = new Parser(); pParser.setLanguage(await Language.load(pWasm));
+
+      const Iwm = /[<>|&;$`\n]/g;
+      const xwm = new Set(["word", "number", "string_content", "heredoc_start"]);
+      const bwm = new Set([">", ">>", ">|", "&>", "&>>", "<"]);
+      const vwm = new Set([">&", "<&"]);
+      const $wm = new Set([">&-", "<&-"]);
+      const Swm = new Set(["string", "heredoc_redirect"]);
+      const SKu = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"]);
+      const nai = (e) => e.replace(Iwm, "_");
+      const wwm = (e) => {
+        let t0 = null;
+        for (const c of e.children) if (c && !c.isNamed) { t0 = c.type; break; }
+        if (!t0 || $wm.has(t0)) return !!t0 && $wm.has(t0);
+        let r = null;
+        for (const c of e.children) if (c && c.isNamed) r = c;
+        if (!r || r.type === "file_descriptor") return false;
+        if (bwm.has(t0)) return r.type === "word" && r.text === "/dev/null";
+        if (vwm.has(t0)) return r.type === "number" || r.text === "-";
+        return false;
+      };
+      const nKu = (e, t0) => {
+        if ((e.type === "raw_string" || e.type === "ansi_c_string") && e.namedChildCount === 0) return nai(e.text);
+        if (xwm.has(e.type) && e.childCount === 0) return nai(e.text);
+        if (e.type === "heredoc_body" && e.childCount === 0) return nai(e.text);
+        if (e.type === "file_redirect" && wwm(e)) return nai(e.text);
+        if (e.childCount === 0) return e.text;
+        const r = t0 || Swm.has(e.type);
+        let n = "", o = e.startIndex;
+        for (const s of e.children) {
+          if (!s) continue;
+          const a = e.text.slice(o - e.startIndex, s.startIndex - e.startIndex);
+          n += r ? a.replaceAll("\n", "_") : a;
+          n += nKu(s, r);
+          o = s.endIndex;
+        }
+        return n + e.text.slice(o - e.startIndex);
+      };
+      const iKu = (e, t0, r) => {
+        const n = e.parent && e.parent.type === "redirected_statement" ? e.parent : e;
+        if (t0 !== "bash" || n.hasError) return r;
+        return nKu(n, false);
+      };
+      const gTm = (e) => (e.parent && e.parent.type === "redirected_statement" ? e.parent.text : e.text).trim();
+      const cai = (e) => {
+        const t0 = [];
+        for (let i = 0; i < e.childCount; i++) {
+          const n = e.child(i);
+          if (!n) continue;
+          if (n.type === "command_elements") {
+            for (let o = 0; o < n.childCount; o++) {
+              const s = n.child(o);
+              if (!s || s.type === "command_argument_sep" || s.type === "redirection") continue;
+              t0.push({ type: s.type, text: s.text });
+            }
+            continue;
+          }
+          if (n.type !== "command_name" && n.type !== "command_name_expr" && n.type !== "glob_pattern" && n.type !== "word" && n.type !== "string" && n.type !== "raw_string" && n.type !== "concatenation") continue;
+          t0.push({ type: n.type, text: n.text });
+        }
+        return t0;
+      };
+      const hostCollectPatterns = (rootNode, L, m) => {
+        const patterns = new Set();
+        const I = rootNode.descendantsOfType("command").filter(Boolean);
+        for (const b of I) {
+          const S = cai(b), T = S.map((j) => j.text), M = (m || L === "cmd") ? T[0] && T[0].toLowerCase() : T[0];
+          if (T.length && (!M || !SKu.has(M))) patterns.add(iKu(b, L, gTm(b)));
+        }
+        if (rootNode.hasError || I.length === 0) {
+          const errs = rootNode.descendantsOfType("ERROR").filter((o) => o && o.descendantsOfType("command_name").length > 0).map((o) => o.text.trim()).filter(Boolean);
+          if (errs.length) errs.forEach((x) => patterns.add(x));
+          else { const n = rootNode.text.trim(); if (n) patterns.add(n); }
+        }
+        return patterns;
+      };
+      // 宿主 Permission.ask 非 manual/非 managedOnly 且内存 Always-allow 为空时的精确循环：
+      // M=J=[] 时 Zii ≡ hardenHostRule(Cz)，roi 即 hardRuleset 命中 deny。
+      const hostAskVerdict = (perm, patterns, F, N) => {
+        let ye = false;
+        for (const He of patterns) {
+          if (N && evaluateHostRule(perm, He, N).action === "deny") return "deny";
+          const eff = hardenHostRule(perm, He, evaluateHostRule(perm, He, F));
+          if (eff.action === "deny") return "deny";
+          if (eff.action === "allow") continue;
+          ye = true;
+        }
+        return ye ? "ask" : "silent-allow";
+      };
+
+      const tplRules = permissionToRuleset(tplPerm);
+      const mixedRules = permissionToRuleset({ bash: { "*": "allow", "rm -rf *": "ask", "git *": "ask" }, read: { "*": "allow", "*.env": "ask" } });
+      const Fsets = [tplRules, mixedRules];
+
+      const words = [
+        "rm", "git", "reset", "--hard", "cat", ".env", "iex", "$x", "$env:PATH", "@args", "-", "--", "-a", "-a=b", "--a=b",
+        ".", ".\\a", "a:b", "*", "?", "a=b", "npm", "run", "test", "node", "status", "-rf", "origin", "main",
+        "'a b'", '"a b"', "'a;b'", '"a;b"', 'a"b', "a'b", "a\\b", "a#b", "pushd", "cd", "chdir", "Set-Location",
+        ".npmrc", ".ssh/id_rsa", "src/*.ts", "HEAD~1", "~", "~/a", "C:\\tmp\\x", "/tmp/x",
+        // 2026-12-31 审查补强：shell 前缀关键字/包装器与混合引号转义 token
+        "time", "command", "builtin", "exec", "env", "nohup", "nice", "xargs", "timeout", "Remove-Item", "Get-Content", "r'm'",
+      ];
+      let seed = 20261231;
+      const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+      const seeds = [
+        "rm -rf /tmp/x", "Remove-Item -Recurse -Force C:\\tmp\\x", "git reset --hard", "git clean -fdx",
+        "git push --force origin main", "format C: /q", "diskpart /s script.txt", "bash -c \"echo hi\"",
+        "pwsh -Command Get-Date", "bun publish --tag latest", "cat /tmp/proj/.env", "Get-Content proj/.env",
+        "node --env-file=.env server.js", "sudo rm -rf /tmp/x", "iex $x", "cd foo", ". pushd .",
+        "time rm -rf /tmp/x", "time -p rm -rf /tmp/x", "command rm -rf /tmp/x", "builtin rm -rf /tmp/x",
+        "exec rm -rf /tmp/x", "env A=1 rm -rf /tmp/x", "nohup rm -rf /tmp/x", "nice -n 5 rm -rf /tmp/x",
+        "'rm' -rf /tmp/x", '"rm" -rf /tmp/x', "r'm' -rf /tmp/x", "r\\m -rf /tmp/x", "./rm -rf /tmp/x",
+      ];
+      const corpus = [...seeds];
+      for (let i = 0; i < 22000; i++) {
+        const n = 1 + Math.floor(rnd() * 6);
+        const parts = [];
+        for (let k = 0; k < n; k++) parts.push(words[Math.floor(rnd() * words.length)]);
+        corpus.push(parts.join(rnd() < 0.9 ? " " : "  "));
+      }
+
+      let passB = 0, passP = 0, vB = 0, vP = 0, loopViol = 0, deferOkSeeds = 0;
+      const badSamples = [];
+      for (const raw of corpus) {
+        const sb = pureBashHostPattern(raw, "bash");
+        if (sb) {
+          passB++;
+          const patterns = hostCollectPatterns(bParser.parse(raw).rootNode, "bash", false);
+          if (!(sb === raw && patterns.has(sb) && patterns.size > 0)) {
+            vB++;
+            if (badSamples.length < 8) badSamples.push({ mode: "bash", raw, pats: [...patterns].slice(0, 4) });
+          } else {
+            for (const F of Fsets) {
+              if (hostNeverSilentAllows("bash", [sb], F, undefined) && hostAskVerdict("bash", patterns, F, undefined) === "silent-allow") {
+                loopViol++;
+                if (badSamples.length < 8) badSamples.push({ mode: "bash-loop", raw, F: F.slice(-3) });
+              }
+            }
+          }
+        }
+        const sp = pureBashHostPattern(raw, "ps");
+        if (sp) {
+          passP++;
+          const patterns = hostCollectPatterns(pParser.parse(raw).rootNode, "powershell", true);
+          if (!(sp === raw && patterns.has(sp) && patterns.size > 0)) {
+            vP++;
+            if (badSamples.length < 8) badSamples.push({ mode: "ps", raw, pats: [...patterns].slice(0, 4) });
+          } else {
+            for (const F of Fsets) {
+              if (hostNeverSilentAllows("bash", [sp], F, undefined) && hostAskVerdict("bash", patterns, F, undefined) === "silent-allow") {
+                loopViol++;
+                if (badSamples.length < 8) badSamples.push({ mode: "ps-loop", raw, F: F.slice(-3) });
+              }
+            }
+          }
+        }
+      }
+      if (badSamples.length > 0) console.error("  文法门禁违规样例:", JSON.stringify(badSamples));
+
+      for (const cmd of ["rm -rf /tmp/x", "git reset --hard", "git clean -fdx", "git push --force origin main", "format C: /q", "diskpart /s script.txt", "bash -c \"echo hi\"", "pwsh -Command Get-Date", "bun publish --tag latest", "cat /tmp/proj/.env", "Remove-Item -Recurse -Force C:\\tmp\\x"]) {
+        const okB = pureBashHostPattern(cmd, "bash") === cmd && hostCollectPatterns(bParser.parse(cmd).rootNode, "bash", false).has(cmd);
+        const okP = pureBashHostPattern(cmd, "ps") === cmd && hostCollectPatterns(pParser.parse(cmd).rootNode, "powershell", true).has(cmd);
+        if (okB || okP) deferOkSeeds++;
+        else console.error("  目标用例未通过文法保真:", cmd, { okB, okP });
+      }
+      t(`宿主文法门禁：纯函数保真零违规且覆盖非空洞（bash 通过 ${passB}/${corpus.length}、ps 通过 ${passP}/${corpus.length}，语料违规 bash=${vB} ps=${vP}）`,
+        vB === 0 && vP === 0 && passB >= 1200 && passP >= 1200);
+      t("宿主文法门禁：凡 guard 判为不静默放行的命令，宿主 Permission.ask 循环绝不静默 allow（违规=" + loopViol + "）",
+        loopViol === 0);
+      t(`宿主文法门禁：目标高危命令语料全部在 bash 或 ps 至少一个模式下保真（${deferOkSeeds}/11）且 iex $x 在 ps 保真`,
+        deferOkSeeds === 11 && pureBashHostPattern("iex $x", "ps") === "iex $x" &&
+        hostCollectPatterns(pParser.parse("iex $x").rootNode, "powershell", true).has("iex $x"));
+    } catch (e) {
+      t("宿主文法门禁执行无异常（异常：" + String(e?.message ?? e) + "）", false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  })();
 }
 
 console.log(`\n${fail === 0 ? "✅" : "❌"} permission-guard 回归：${pass} 通过 / ${fail} 失败`);

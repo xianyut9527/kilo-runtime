@@ -180,23 +180,27 @@ function pathsInCommand(cmd) {
   if (!cmd) return [];
   const out = [];
   const seen = new Set();
-  const accept = (t) => {
+  // 2026-12-31 三轮审查补：裸名过滤曾漏掉 SECRET_PATH 新增的 `.npmrc`/`.pypirc` 与裸目录
+  // `.ssh/.aws/.kube/.gnupg`，导致 `Get-Content .npmrc`、`node --env-file=.npmrc` 命中静态
+  // allow 后绕过动态守护；外层候选直接与 SECRET_PATH 单一真源对齐。
+  const accept = (t, inner = false) => {
     if (!t) return;
-    // 裸密钥文件名（无目录分隔符的 .env / auth.json / id_rsa…）也算候选：
-    // `readFileSync('.env')` 类形态无分隔符，靠「路径样子」过滤会整个漏掉
-    // （2026-09-27 二轮审查实测）。SECRET_PATH 本身带 ^ 锚点，裸名也能命中。
-    const bareSecret = /^(?:\.env(?:\.[\w.-]+)?|auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|\.netrc|\.git-credentials)$/i.test(t);
-    if (bareSecret || /[\\/]/.test(t) || /^[\w.-]+\.[A-Za-z0-9]{1,6}$/.test(t)) {
+    // 裸密钥文件名（无分隔符也能读取内容）：.env 系/auth.json/id_*/凭证明文文件。
+    // 裸目录名（.ssh/.aws 等）不在此列：双引号内层拆出的自然语言（如提交信息提到 .ssh）
+    // 不接收，避免把 `.ssh` 单词误当访问；外层独立 token（`Get-Content .ssh`）仍由 SECRET_PATH 命中。
+    const bareSecret = /^(?:\.env(?:\.[\w.-]+)?|auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|\.netrc|\.git-credentials|\.npmrc|\.pypirc)$/i.test(t);
+    const secret = SECRET_PATH.some((re) => re.test(t));
+    if ((secret && (!inner || bareSecret || /[\\/]/.test(t))) || /[\\/]/.test(t) || /^[\w.-]+\.[A-Za-z0-9]{1,6}$/.test(t)) {
       if (!seen.has(t)) { seen.add(t); out.push(t); }
     }
   };
-  const push = (t) => {
+  const push = (t, inner = false) => {
     if (!t) return;
-    accept(t);
+    accept(t, inner);
     // --flag=value / VAR=value 形态：整 token 既不是裸名也常无路径样子（`--env-file=.env`
     // 被「路径样子」过滤丢弃 → 绕开 .env 守护，2026-12-23 查漏）。按首个 = 拆出值再判。
     const eq = t.indexOf("=");
-    if (eq >= 0 && eq < t.length - 1) accept(t.slice(eq + 1));
+    if (eq >= 0 && eq < t.length - 1) accept(t.slice(eq + 1), inner);
   };
   const re = /"([^"]+)"|'([^']+)'|([^\s"'|;&<>()]+)/g;
   let m;
@@ -210,7 +214,123 @@ function pathsInCommand(cmd) {
       let im;
       while ((im = inner.exec(m[1])) !== null) {
         const it = im[1] ?? im[2];
-        if (it && it !== m[1]) push(it);
+        if (it && it !== m[1]) push(it, true);
+      }
+    }
+  }
+  // 2026-12-31 复审补：`echo "$(cat .env)"`（命令替换内路径带右括号）与 `bash -c 'cat .env'`
+  // （单引号内嵌脚本）均不会被上方正则完整拆成裸路径；复用统一 shell 遍历进入 $() 子脚本与
+  // sh/bash/pwsh/cmd -c 内嵌脚本，逐 token 作为外层候选复核，避免子命令读凭证漏拦。
+  forEachShellTokens(cmd, (tokens) => {
+    for (const tk of tokens) {
+      if (typeof tk === "string" && tk) push(tk);
+    }
+    return null;
+  });
+  return out;
+}
+
+// grep 的 include 是文件 glob，宿主为 include 会启用 --hidden 并按该 glob 预筛：
+// `include: ".env"` / `"*.env"` 等价于按模式读取隐藏文件内容（2026-12-31 三轮审查补）。
+// 不能只做字面匹配：rg 15.1 实测 `--hidden -g "*"` / `-g "*.json"` / `-g "*.{env,npmrc}"`
+// 都会命中隐藏凭证；仅否定 glob 同样实测命中：`rg -l --hidden -g '!*.log' TOP_SECRET`
+// 输出 `rg-probe-secret.txt`、`.npmrc`、`.hidden-secret`（仅排除 *.log 仍扫全部隐藏文件），
+// 故全否定 include 也必须按高危处理。这里对 include 做花括号展开、剥通配符 + 基名 glob 风险判定，
+// 命中 SECRET_PATH 形态时注入一个真实命中样本让外层 SECRET_PATH 统一拦截。
+const GREP_SECRET_BASENAMES = [
+  ".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+  "auth.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+  "id_rsa.pub", "id_ed25519.pub", "id_ecdsa.pub", "id_dsa.pub",
+  "config", "credentials", "secring.gpg", "config.json", "credentials.db",
+];
+function grepGlobToRegExp(glob) {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") {
+      while (glob[i + 1] === "*") i++;
+      out += "[^/]*";
+    } else if (c === "?") {
+      out += "[^/]";
+    } else if (c === "[") {
+      const end = glob.indexOf("]", i + 1);
+      if (end > i + 1) {
+        let cls = glob.slice(i + 1, end);
+        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
+        out += "[" + cls.replace(/\\/g, "\\\\") + "]";
+        i = end;
+      } else {
+        out += "\\[";
+      }
+    } else {
+      out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  try { return new RegExp("^" + out + "$", "i"); } catch { return null; }
+}
+function expandGlobBraces(pattern) {
+  const m = /\{([^{}]*)\}/.exec(pattern);
+  if (!m) return [pattern];
+  const alts = m[1].split(",");
+  if (alts.length < 2 || alts.length > 16) return [pattern];
+  const out = [];
+  for (const alt of alts) {
+    for (const rest of expandGlobBraces(pattern.slice(0, m.index) + alt + pattern.slice(m.index + m[0].length))) {
+      out.push(rest);
+      if (out.length >= 16) return out;
+    }
+  }
+  return out;
+}
+// glob 语法中反斜杠转义下一个字符：rg 15.1 实测 `-g '*.en\v'`、`-g '\.env'` 均命中 `.env`；
+// 检测前先反转义出等价字面形态，防止转义写法绕过基名 glob/剥通配符判定。
+function unescapeGlob(pattern) {
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === "\\" && i + 1 < pattern.length) {
+      out += pattern[i + 1];
+      i++;
+    } else {
+      out += pattern[i];
+    }
+  }
+  return out;
+}
+function grepIncludeCandidates(args) {
+  const inc = args?.include;
+  // include 一经显式提供（含空字符串、空数组、null 或全无效项）即按高危处理：宿主为 include 打开
+  // --hidden 且空前缀可能几乎不过滤；不能因 list 过滤后为空就误当「未传 include」放行。
+  const hasInclude = Boolean(args && typeof args === "object"
+    && Object.prototype.hasOwnProperty.call(args, "include") && inc !== undefined);
+  if (!hasInclude) return [];
+  const list = typeof inc === "string" ? [inc] : Array.isArray(inc) ? inc.filter((v) => typeof v === "string") : [];
+  const positives = [];
+  for (const raw of list) {
+    const t = raw.trim();
+    if (!t || t.startsWith("!")) continue;
+    positives.push(t);
+  }
+  // 仅有否定 glob 或全是无效项时，include 仍会为宿主打开 --hidden 且几乎不过滤 → 按高危处理
+  if (positives.length === 0) return [".env"];
+  const out = [];
+  const inspect = (form) => {
+    const stripped = form.replace(/[*?\[\]{}]/g, "").replace(/[\\/]+$/, "").replace(/\.+$/, "");
+    if (stripped && stripped !== form) out.push(stripped);
+    const base = form.slice(Math.max(form.lastIndexOf("/"), form.lastIndexOf("\\")) + 1);
+    const re = base ? grepGlobToRegExp(base) : null;
+    if (re) {
+      const hit = GREP_SECRET_BASENAMES.find((name) => re.test(name));
+      if (hit) out.push(hit);
+    }
+  };
+  for (const raw of positives) {
+    for (const pat of expandGlobBraces(raw)) {
+      out.push(pat);
+      inspect(pat);
+      const unescaped = unescapeGlob(pat);
+      if (unescaped !== pat) {
+        out.push(unescaped);
+        inspect(unescaped);
       }
     }
   }
@@ -238,10 +358,10 @@ function unattendedAutoActive(argv = process.argv, env = process.env) {
 }
 
 // ── 静态权限规则捕获与匹配（交互模式交原生 ask 弹窗确认）──────────────────
-// 运行时在配置加载后调用插件 config 钩子；捕获 permission.bash / permission.read，按运行时
-// 同口径（通配 * ?、反斜杠归一、大小写不敏感、末位匹配生效、无命中默认 ask）预判静态动作。
-// 只有预判为 ask 时动态守护才放行到原生权限弹窗；静态 allow 的绕过形态与 --auto 无人值守
-// 仍由动态守护硬拦截；未捕获到配置时一律维持原硬拦截（fail-closed）。
+// 运行时在配置加载后调用插件 config 钩子；捕获原始 permission / agent / shell 配置。
+// 仅当宿主等价规则集预判会弹原生权限确认（非 allow 且非 deny）且命令 pattern 在宿主文法下
+// 保真（s ∈ hostPatterns）时才 defer；静态 allow 绕过形态、session allow、--auto 无人值守、
+// 上下文拉取失败/超时/缺字段一律维持硬拦截（fail-closed）。
 const PERMISSION_ACTIONS = new Set(["allow", "ask", "deny"]);
 function permissionGlobMatch(input, pattern) {
   const text = String(input ?? "").replaceAll("\\", "/");
@@ -1012,7 +1132,7 @@ function gitWorktreeConstantBlockReason(cmd, inherited = null, seen = null, budg
   return forEachShellTokens(cmd, (tokens) => gitWorktreeTokensBlockReason(tokens, inherited, seen, b));
 }
 
-// 包发布常时检查（替代原 DENY_BASH publish 正则，第 7 轮已要求覆盖 pnpm/yarn/bun）：
+// 包发布/撤回常时检查（替代原 DENY_BASH publish 正则，第 7 轮已要求覆盖 pnpm/yarn/bun；2026-12-31 补 unpublish）：
 // npm nopt 实测真值表（10.9.9 `npm config list <flags>`）：
 // - 只有精确小写 "false" 使 dry-run 变 false（`--dry-run=false`、`--dry-run false`；`--dry-run False`、`--dry-run 0` 均仍为 true 且不消费下一 token）；
 // - `=` 附着值仅字面 "false" 为假（`=0`/`=off`/`=no` 实测均 dry-run=true）；
@@ -1079,10 +1199,17 @@ function packagePublishBlockReason(cmd) {
     }
     if (!positionals.length) return null;
     const firstSub = positionals[0].toLowerCase();
+    // unpublish 从 registry 撤回已发布版本，属不可逆外发变更：与 publish 同口径入常时层，
+    // 使 --auto 下静态 unpublish ask（自动批准）仍被硬拦；不豁免 --dry-run（npm 对 unpublish
+    // 的 dry-run 支持无稳定版本证据，fail-closed）。unpublish 留在 PKG_NON_PUBLISH_SUBS 中，
+    // 防止 `npm unpublish publish` 之类包名再走 publish 参数兜底产生重复/歧义文案。
+    const isUnpublish = firstSub === "unpublish";
     const isPublish = firstSub === "publish" || (!PKG_NON_PUBLISH_SUBS.has(firstSub) && positionals.some((p) => p.toLowerCase() === "publish"));
-    if (!isPublish) return null;
-    if (dryRun === true) return null;
-    return "包发布到 registry（publish 未处于有效 --dry-run 预演状态，或预演被 --dry-run=false/--no-dry-run 关闭）";
+    if (!isPublish && !isUnpublish) return null;
+    if (!isUnpublish && dryRun === true) return null;
+    return isUnpublish
+      ? "从 registry 撤回已发布包（unpublish 不可逆外发操作，无人值守不予自动批准）"
+      : "包发布到 registry（publish 未处于有效 --dry-run 预演状态，或预演被 --dry-run=false/--no-dry-run 关闭）";
   });
 }
 
@@ -1424,6 +1551,8 @@ function gitTokensBlockReason(tokens, curDir) {
   }
   if (sub === "branch") {
     const brValOpts = ["u"];
+    // 非强制 `-d`/`--delete` 仅删已合并分支（git 拒删未合并分支），按既有设计放行；
+    // 交互模式仍由静态 ask 弹窗确认，仅 `-D`/`-f`/`--force` 入常时/--auto 硬拦。
     if (hasShortFlag(args, "D", brValOpts) || hasShortFlag(args, "f", brValOpts) || hasLongFlag(args, "force") || hasShortFlag(args, "M", brValOpts) || hasShortFlag(args, "C", brValOpts)) {
       return "git branch 删除/强制覆盖/强制改名分支选项";
     }
@@ -1560,6 +1689,24 @@ function blockAutoWalk(raw, depth, startDir, posix = process.platform !== "win32
         }
       }
     }
+    // PowerShell -EncodedCommand 载荷为 base64，内层脚本对静态解析不可见（shellInnerScriptEntries
+    // 只提取 -Command/-c 明文脚本）；--auto 下任何人都能用 base64 编码 push/rm 绕过上述全部内层护栏，
+    // 故无人值守模式对 PowerShell 的 EncodedCommand（含 -en 起全部无歧义前缀与常用 -e 简写）一律硬拦。
+    // 扫描到 -Command/-c//c/-- 为止（其后是内层脚本文本，交给下方 shellInnerScriptEntries 递归判定）。
+    for (let j = 0; j < tokens.length; j++) {
+      if (!PS_BIN_RE.test(String(tokens[j] ?? ""))) continue;
+      const limit = Math.min(tokens.length, j + 16);
+      for (let k = j + 1; k < limit; k++) {
+        const tk = String(tokens[k] ?? "");
+        const tl = tk.toLowerCase();
+        if (tk === "--" || tl === "/c" || tl === "-command" || /^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/.test(tl)) break;
+        if (!/^[-/]/.test(tk)) continue;
+        const body = tl.slice(1);
+        if (body.length >= 1 && body.length <= "encodedcommand".length && "encodedcommand".startsWith(body)) {
+          return "PowerShell -EncodedCommand 编码载荷（编码脚本无法静态审查内层命令，须改用明文命令或人工执行）";
+        }
+      }
+    }
     for (const e of shellInnerScriptEntries(tokens)) {
       const r = blockAutoWalk(e.script, depth + 1, curDir, e.posix);
       if (r) return r;
@@ -1605,6 +1752,307 @@ function appendExploreSystemNote(output, isExplore) {
   if (!isExplore || !output || !Array.isArray(output.system)) return false;
   if (!output.system.includes(EXPLORE_SYSTEM_NOTE)) output.system.push(EXPLORE_SYSTEM_NOTE);
   return true;
+}
+
+// ── 宿主等价 defer 纯函数与 shell 解析（Kilo 7.11.3 逆向实证）─────────────────
+// 动态守护在「宿主原生权限弹窗必然会弹出（或显式拒绝），绝不会静默 allow」时才放行 defer；
+// 否则一律维持本插件硬拦截。宿主口径：
+//   f4(text, pattern)：\ -> /，转义正则元字符后 * -> .*、? -> .，尾部 " .*" -> "( .*)?"，^...$ si。
+//   Cz(perm, text, ...sets)：sets.flat().findLast(r => f4(perm, r.permission) && f4(text, r.pattern)) 或默认 ask。
+//   R5o.harden：仅 read 且 action==="allow" 时，*.env.example 豁免，*.env/*.env.* 命中且宽规则
+//     (permission==="*" || pattern==="*") 升为 ask（pattern 改为 "*.env"/"*.env.*"）。bash 恒等。
+//   Permission.ask 循环：ye 初值 false，一旦任一 pattern 求值为 ask 则 ye=true 且循环内不再复位；
+//     任一 pattern 命中 hardRuleset deny（roi）或 F deny 立即抛 Denied（不弹窗）。
+const HOST_SKU = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"]);
+const HOST_SPECIAL_AGENTS = new Set(["ask", "plan", "architect"]);
+const HOST_ACTIONS = new Set(["allow", "ask", "deny"]);
+
+// 纯函数：仅当 cmd 在指定 shell 下满足「s === 原文且宿主 collect 必把 s 收进 patterns」时才返回 s，否则 ""。
+// 已用宿主 7.11.3 web-tree-sitter bash/ps wasm 跑 2 万确定性语料对抗验证零违规。
+function pureBashHostPattern(cmd, shellMode) {
+  if (typeof cmd !== "string" || !cmd || cmd !== cmd.trim()) return "";
+  if (cmd.length > 4096) return "";
+  if (shellMode !== "bash" && shellMode !== "ps") return "";
+  const isBash = shellMode === "bash";
+  if (/[\n\r\x00`]/.test(cmd)) return "";
+  if (isBash && /[<>|&;$]/.test(cmd)) return "";
+  if (!/^[A-Za-z0-9_.]/.test(cmd)) return "";
+
+  let q = null;
+  const tokens = [];
+  let cur = "";
+  const flush = () => { if (cur) tokens.push(cur); cur = ""; };
+
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q === "'") {
+      if (c === "'") q = null;
+      cur += c;
+      continue;
+    }
+    if (q === '"') {
+      if (isBash && c === "\\") {
+        if (i + 1 < cmd.length) { cur += c + cmd[i + 1]; i++; continue; }
+        return "";
+      }
+      if (c === '"') q = null;
+      cur += c;
+      continue;
+    }
+    if (c === "\\") {
+      if (isBash) {
+        if (i + 1 >= cmd.length) return "";
+        cur += c + cmd[i + 1];
+        i++;
+        continue;
+      }
+      if (cmd[i + 1] === '"' || cmd[i + 1] === "'") return "";
+      cur += c;
+      continue;
+    }
+    if (c === " " || c === "\t") { flush(); continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    if (c === "#") return "";
+    if (/[;|&<>(){}[\]]/.test(c)) return "";
+    cur += c;
+  }
+  if (q !== null) return "";
+  flush();
+  if (tokens.length === 0) return "";
+
+  for (const tok of tokens) {
+    if (!isBash) {
+      if (/^-+$/.test(tok)) return "";
+      if (/^-[^=\s]*=/.test(tok)) return "";
+    }
+  }
+  const first = tokens[0];
+  // 命令名 token 进一步限定纯 ASCII 字面子命令名（禁引号/反斜杠/路径分隔/变量/空白注入），
+  // 消除 c'a't'、r\m、'time' 等转义或拼接命令名在 collect/cai 与权限通配间的任何解释分歧（fail-closed 返回 ""）。
+  if (!/^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/.test(first)) return "";
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(first) || (first.includes("=") && first.startsWith("$"))) return "";
+  const cleanFirst = first.replace(/['"]/g, "").replace(/\\(.)/g, "$1");
+  if (HOST_SKU.has(first) || HOST_SKU.has(first.toLowerCase()) || HOST_SKU.has(cleanFirst) || HOST_SKU.has(cleanFirst.toLowerCase())) return "";
+  // PowerShell 下 `.` 是点源运算符而非普通命令名（collect 会产出 ". <head>" 等拆分 pattern 而非原文），一律拒绝 defer；
+  // bash 下 `.` 亦非本插件需要放行的常用命令，同样保守拒绝。
+  if (first === ".") return "";
+  return cmd;
+}
+
+function permissionToRuleset(permission) {
+  const out = [];
+  const push = (perm, pattern, action) => {
+    const p = typeof perm === "string" ? perm : String(perm ?? "");
+    if (!p) return;
+    const act = typeof action === "string" ? action.trim().toLowerCase() : "";
+    if (!HOST_ACTIONS.has(act)) return;
+    out.push({ permission: p, pattern: typeof pattern === "string" ? pattern : "*", action: act });
+  };
+  if (Array.isArray(permission)) {
+    for (const r of permission) {
+      if (r && typeof r === "object") push(r.permission, r.pattern, r.action);
+    }
+  } else if (permission && typeof permission === "object") {
+    for (const [perm, value] of Object.entries(permission)) {
+      if (typeof value === "string") push(perm, "*", value);
+      else if (value && typeof value === "object" && !Array.isArray(value)) {
+        for (const [pat, act] of Object.entries(value)) push(perm, pat, act);
+      }
+    }
+  }
+  return out;
+}
+
+// 镜像 Cz：permission 与 pattern 双通配（f4）、末位匹配、无命中默认 ask。支持多规则集参数（flat 一层）。
+function evaluateHostRule(permission, pattern, ...rulesets) {
+  const list = rulesets.flat();
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i];
+    if (r && typeof r === "object" && permissionGlobMatch(permission, r.permission) && permissionGlobMatch(pattern, r.pattern)) return r;
+  }
+  return { action: "ask", permission: String(permission ?? ""), pattern: "*" };
+}
+
+// 镜像 R5o.harden（eoi.harden 对 bash/read 恒等）。
+function hardenHostRule(permission, pattern, rule) {
+  if (permission !== "read" || !rule || rule.action !== "allow") return rule;
+  if (permissionGlobMatch(pattern, "*.env.example")) return rule;
+  let s = "";
+  if (permissionGlobMatch(pattern, "*.env")) s = "*.env";
+  else if (permissionGlobMatch(pattern, "*.env.*")) s = "*.env.*";
+  if (!s) return rule;
+  if (rule.permission !== "*" && rule.pattern !== "*") return rule;
+  return { permission, pattern: s, action: "ask" };
+}
+
+// 真值条件：宿主在 patterns 循环中不会静默 allow（存在任一 pattern 非 allow 或命中 hardRuleset deny）。
+// 注意：本函数为真时宿主仍可能直接 Denied（无弹窗）——需要「只 defer 到弹窗」的调用方应结合
+// canHostPromptDefer（排除 deny）使用。
+function hostNeverSilentAllows(permission, patterns, ruleset, hardRuleset) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  const F = Array.isArray(ruleset) ? ruleset : [];
+  const N = Array.isArray(hardRuleset) ? hardRuleset : null;
+  for (const p of patterns) {
+    if (N && N.length > 0 && evaluateHostRule(permission, p, N).action === "deny") return true;
+    const eff = hardenHostRule(permission, p, evaluateHostRule(permission, p, F));
+    if (!eff || eff.action !== "allow") return true;
+  }
+  return false;
+}
+
+// 用户在交互会话中对原生弹窗点了「始终允许」产生的 session 放行规则（buildEffectiveRules 标
+// source:"session"）：属显式授权，非 --auto 下应尊重并放行，不再由动态守护硬拦。
+// 仅认 source==="session" 且 action==="allow"（不认 * * allow 的 yolo 标记，也不认静态配置 allow），
+// 且 hardRuleset（特殊 agent 硬规则集）若判 deny 仍不放行。--auto 拦截由调用方先行排除。
+function sessionAllowedByUser(permission, patterns, ruleset, hardRuleset) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  const N = Array.isArray(hardRuleset) && hardRuleset.length > 0 ? hardRuleset : null;
+  for (const p of patterns) {
+    if (N && evaluateHostRule(permission, p, N).action === "deny") return false;
+    const r = evaluateHostRule(permission, p, ruleset);
+    if (!r || r.action !== "allow" || r.source !== "session") return false;
+  }
+  return true;
+}
+
+// 仅当宿主会「弹原生权限确认」（无 hardRuleset deny、无 F deny、且至少一个 pattern ask）时为真；
+// 用户 session allow 放行走上方 sessionAllowedByUser 单独判定，避免与「非静默 allow」判据混淆。
+function canHostPromptDefer(permission, patterns, ruleset, hardRuleset) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  const F = Array.isArray(ruleset) ? ruleset : [];
+  const N = Array.isArray(hardRuleset) && hardRuleset.length > 0 ? hardRuleset : null;
+  for (const p of patterns) {
+    if (N && evaluateHostRule(permission, p, N).action === "deny") return false;
+    const eff = hardenHostRule(permission, p, evaluateHostRule(permission, p, F));
+    if (!eff || eff.action === "deny") return false;
+  }
+  return hostNeverSilentAllows(permission, patterns, F, hardRuleset);
+}
+
+function dedupeHostRules(rules) {
+  const seen = new Set();
+  const out = [];
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const r = rules[i];
+    if (!r || typeof r !== "object") continue;
+    const key = `${r.permission}\x00${r.pattern}\x00${r.action}\x00${r.source ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out.reverse();
+}
+
+// 镜像 buildAskRuleset（S）+ guardPermissions（L）+ Yue.tagSession：普通 agent 合入 session 规则在后追加；
+// ask/plan/architect（name.toLowerCase()）hardRuleset=agent.permission，ruleset 末尾再附 agent deny。
+function buildEffectiveRules(agentRules, sessionRules, agentName) {
+  const ag = (Array.isArray(agentRules) ? agentRules : []).filter((r) => r && typeof r === "object").map((r) => ({ ...r }));
+  const ses = (Array.isArray(sessionRules) ? sessionRules : []).filter((r) => r && typeof r === "object").map((r) => ({
+    ...r,
+    source: r.permission === "*" && r.pattern === "*" && r.action === "allow" ? "yolo" : "session",
+  }));
+  const special = HOST_SPECIAL_AGENTS.has(String(agentName ?? "").toLowerCase());
+  const inner = special ? [...ses, ...ag, ...ses.filter((r) => r.action === "deny")] : ses;
+  const ruleset = dedupeHostRules([...ag, ...inner].flat());
+  const hardRuleset = special ? dedupeHostRules(ag) : undefined;
+  return { ruleset, hardRuleset };
+}
+
+function shellModeForExecutable(executable) {
+  if (typeof executable !== "string" || !executable) return "";
+  const name = path.win32.parse(executable.replaceAll("/", "\\")).name.toLowerCase();
+  if (name === "pwsh" || name === "powershell") return "ps";
+  if (name === "bash") return "bash";
+  return "";
+}
+
+// 宿主 ReadTool 在所有分支（文件/目录/miss）都把 path.relative(worktree, g)（g 为解析后绝对路径）收进 patterns[0]，
+// 且 Permission.ask 的 ye 一旦置 true 不复位，故单元素 [relG] 属宿主 patterns 子集即可保证不静默 allow。
+function pureReadHostPatterns(filePath, directory, worktree) {
+  if (typeof filePath !== "string" || !filePath) return [];
+  // 宿主 m.directory/m.worktree 来自 Fl Instance 上下文（插件 ctx.directory/ctx.worktree 同源注入）；
+  // 缺任一参数不得回退 process.cwd() 猜测（猜测可能把 ask 错算到另一路径上），直接 fail-closed。
+  if (typeof directory !== "string" || !directory || typeof worktree !== "string" || !worktree) return [];
+  const dir = directory;
+  const wt = worktree;
+  try {
+    let h = filePath;
+    if (!path.isAbsolute(h)) h = path.resolve(dir, h);
+    h = path.normalize(h);
+    const rel = path.relative(wt, h);
+    return rel ? [rel] : [];
+  } catch {
+    return [];
+  }
+}
+
+// 镜像宿主 shell 解析链（j5r → bJn(acceptable:true) → Tko/Gru → wko/vko/sA，Vru 排除 fish/nu）。
+function shellWinName(p) {
+  return path.win32.parse(String(p ?? "").replaceAll("/", "\\")).name.toLowerCase();
+}
+function stripEnvQuotes(s) {
+  const t = String(s ?? "").trim();
+  return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t;
+}
+function findExecutableOnPath(name) {
+  if (typeof name !== "string" || !name) return null;
+  const rawPath = process.env.PATH ?? process.env.Path ?? "";
+  const dirs = String(rawPath).split(path.delimiter).map(stripEnvQuotes).filter(Boolean);
+  const exts = [""];
+  if (process.platform === "win32" && path.win32.extname(name) === "") {
+    const rawExt = process.env.PATHEXT ?? process.env.PathExt ?? ".COM;.EXE;.BAT;.CMD";
+    for (const e of String(rawExt).split(";")) { const v = e.trim(); if (v) exts.push(v); }
+  }
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, name + ext);
+      try { if (fs.statSync(full)?.isFile()) return full; } catch { /* next */ }
+    }
+  }
+  return null;
+}
+function gitBashPath() {
+  if (process.env.KILO_GIT_BASH_PATH) return process.env.KILO_GIT_BASH_PATH;
+  const git = findExecutableOnPath("git");
+  if (!git) return undefined;
+  const candidate = path.win32.join(git, "..", "..", "bin", "bash.exe");
+  try { if (fs.statSync(candidate)?.size) return candidate; } catch { /* ignore */ }
+  return undefined;
+}
+function wkoShellPath(input) {
+  const t = process.platform === "win32" ? String(input).replaceAll("/", "\\") : String(input);
+  if (path.win32.dirname(t) !== ".") {
+    if (t.startsWith("/") && shellWinName(t) === "bash") return gitBashPath() || t;
+    return t;
+  }
+  if (shellWinName(t) === "bash") return gitBashPath() || findExecutableOnPath(t) || t;
+  return findExecutableOnPath(t) || t;
+}
+function isAcceptableShell(p) {
+  const n = shellWinName(p);
+  return n !== "fish" && n !== "nu";
+}
+function tkoShellPath(input) {
+  const t = wkoShellPath(input);
+  if (path.isAbsolute(t)) {
+    try { if (fs.statSync(t)?.isFile()) return t; } catch { /* ignore */ }
+    return undefined;
+  }
+  return findExecutableOnPath(t) ?? undefined;
+}
+function gruShellCandidates() {
+  const raw = [findExecutableOnPath("pwsh"), findExecutableOnPath("powershell"), gitBashPath(), process.env.COMSPEC || "cmd.exe"]
+    .filter(Boolean)
+    .map(wkoShellPath);
+  return Array.from(new Set(raw));
+}
+function resolveHostShellPath(configShell) {
+  const e = (typeof configShell === "string" && configShell) || process.env.SHELL || "";
+  if (e && isAcceptableShell(e)) {
+    const r = tkoShellPath(e);
+    if (r) return r;
+  }
+  return gruShellCandidates()[0] || "";
 }
 
 // 不得 export：Kilo vE2 加载器会把模块里每个导出的函数都当插件工厂调用一遍
@@ -1661,11 +2109,28 @@ const PermissionGuardImpl = async (ctx) => {
   // 禁用态每工厂实例 stderr 告警一次：静默放行必须可观测（防变量被环境继承后长期失效）。
   let disabledWarned = false;
   let capturedPermission = null;
+  let capturedRawPermission = null;
+  let capturedAgentPermissions = null;
+  let capturedShell = "";
+  let capturedDefaultAgent = "code";
+  let shellModeCacheKey = null;
+  let shellModeCacheVal = "";
   let permissionFetch = null;
   let permissionFetchAt = 0;
   const PERMISSION_FETCH_RETRY_MS = 5000;
+  const applyCapturedConfig = (cfg) => {
+    if (!cfg || typeof cfg !== "object") return;
+    if ("permission" in cfg) {
+      capturedRawPermission = cfg.permission ?? null;
+      capturedPermission = normalizePermissionConfig(cfg.permission);
+    }
+    if (cfg.agent && typeof cfg.agent === "object" && !Array.isArray(cfg.agent)) capturedAgentPermissions = cfg.agent;
+    if (typeof cfg.shell === "string") capturedShell = cfg.shell;
+    if (typeof cfg.default_agent === "string" && cfg.default_agent.trim()) capturedDefaultAgent = cfg.default_agent.trim();
+    shellModeCacheKey = null;
+  };
   const ensurePermissionCaptured = async () => {
-    if (capturedPermission) return;
+    if (capturedPermission || capturedRawPermission !== null) return;
     try {
       const clientCfg = ctx?.client?.config ?? ctx?.config;
       const get = clientCfg?.get;
@@ -1681,28 +2146,154 @@ const PermissionGuardImpl = async (ctx) => {
           const timeoutP = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); });
           const res = await Promise.race([Promise.resolve().then(() => get.call(clientCfg)), timeoutP]);
           const cfg = res?.data ?? res;
-          if (!capturedPermission) capturedPermission = normalizePermissionConfig(cfg?.permission);
+          if (cfg && typeof cfg === "object" && capturedRawPermission === null) applyCapturedConfig(cfg);
         } catch { /* fail-closed：取不到配置维持硬拦截 */ }
         finally { if (timer) clearTimeout(timer); }
       })();
       await permissionFetch;
     } catch { /* fail-closed */ }
   };
-  const staticActionFor = (kind, target) => {
-    if (!capturedPermission) return "";
-    const rules = kind === "bash" ? capturedPermission.bash : capturedPermission.read;
-    return evaluatePermissionRules(rules, target) || "ask";
+
+  // shellMode 镜像宿主 ShellTool 的 j5r(config.shell) 解析结果再判 bash/ps（cmd/zsh/sh 等 fail-closed 返回 ""）。
+  const resolveShellMode = () => {
+    const key = capturedShell || process.env.SHELL || "";
+    if (shellModeCacheKey === key) return shellModeCacheVal;
+    const resolved = resolveHostShellPath(capturedShell || undefined);
+    const mode = shellModeForExecutable(resolved || "");
+    shellModeCacheKey = key;
+    shellModeCacheVal = mode;
+    return mode;
   };
-  const canDeferToPrompt = (kind, target) => {
-    if (unattendedAutoActive()) return false;
-    return staticActionFor(kind, target) === "ask";
+
+  // 带硬超时的 Promise 包装：计时器保持 ref（防事件循环排空导致悬挂 Promise 永不返回），
+  // 一旦 settle 立即 clearTimeout（不留尾计时器拖慢进程退出）；超时/拒绝均 resolve(null)。
+  const withDeadline = (promise, ms): Promise<any> => new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, ms);
+    Promise.resolve(promise).then(
+      (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
+      () => { if (!settled) { settled = true; clearTimeout(timer); resolve(null); } },
+    );
+  });
+
+  const DEFER_LOOKUP_TIMEOUT_MS = 1500;
+  let agentsInflight = null; // 仅 in-flight 合并，不做跨调用 TTL 缓存（避免配置/agent 权限修改后 15s 内误用旧 allow 规则 defer）
+  const getAgentsList = () => {
+    if (agentsInflight) return agentsInflight;
+    agentsInflight = (async () => {
+      try {
+        const res = await withDeadline(Promise.resolve().then(() => client.app.agents()), DEFER_LOOKUP_TIMEOUT_MS);
+        const list = Array.isArray(res) ? res : (res && typeof res === "object" && Array.isArray(res.data) ? res.data : null);
+        if (!list) return null;
+        return list;
+      } catch {
+        return null;
+      } finally {
+        agentsInflight = null;
+      }
+    })();
+    return agentsInflight;
+  };
+
+  // 解析当前会话生效的宿主规则集 { ruleset, hardRuleset }；任何上下文不确定一律返回 null（fail-closed 不 defer）。
+  const loadEffectiveRulesForCall = async (input) => {
+    if (typeof client?.session?.get === "function") {
+      const sid = input?.sessionID;
+      if (typeof sid !== "string" || !sid.trim()) return null;
+      if (typeof client?.app?.agents !== "function") return null;
+      const [sessRes, agentsList] = await Promise.all([
+        withDeadline(Promise.resolve().then(() => client.session.get({ path: { id: sid } })).catch(() => null), DEFER_LOOKUP_TIMEOUT_MS),
+        getAgentsList(),
+      ]);
+      if (!sessRes || typeof sessRes !== "object" || sessRes.error || !Array.isArray(agentsList)) return null;
+      const row = sessRes.data && typeof sessRes.data === "object" ? sessRes.data : sessRes;
+      if (!row || typeof row !== "object" || Array.isArray(row) || row.error) return null;
+      const rowAgent = typeof row.agent === "string" && row.agent.trim()
+        ? row.agent.trim()
+        : (typeof row.mode === "string" && row.mode.trim() ? row.mode.trim() : "");
+      const inputAgent = typeof input?.agent === "string" && input.agent.trim() ? input.agent.trim() : "";
+      // 宿主 tool.execute.before 不携带 agent，规则集按会话当前 agent（session 行）取；两者都有但冲突时 fail-closed。
+      if (inputAgent && rowAgent && inputAgent !== rowAgent) return null;
+      const agentName = rowAgent || inputAgent;
+      if (!agentName) return null;
+      const sessionRules = row.permission == null ? [] : (Array.isArray(row.permission) ? row.permission : null);
+      if (!sessionRules) return null;
+      const agentObj = agentsList.find((a) => a && a.name === agentName)
+        ?? agentsList.find((a) => a && typeof a.name === "string" && a.name.toLowerCase() === agentName.toLowerCase());
+      if (!agentObj || !Array.isArray(agentObj.permission)) return null;
+      return buildEffectiveRules(agentObj.permission, sessionRules, agentName);
+    }
+    // 离线回退（宿主无 session.get API）：仅在捕获到 permission 配置时合并全局 + config.agent[name].permission 预判。
+    if (capturedRawPermission === null || capturedRawPermission === undefined) return null;
+    const agentName = (typeof input?.agent === "string" && input.agent.trim()) ? input.agent.trim() : (capturedDefaultAgent || "code");
+    let agentEntry = null;
+    if (capturedAgentPermissions) {
+      const key = Object.prototype.hasOwnProperty.call(capturedAgentPermissions, agentName)
+        ? agentName
+        : Object.keys(capturedAgentPermissions).find((k) => k.toLowerCase() === agentName.toLowerCase());
+      if (key !== undefined && capturedAgentPermissions[key] && typeof capturedAgentPermissions[key] === "object") {
+        agentEntry = capturedAgentPermissions[key];
+      }
+    }
+    const globalRules = permissionToRuleset(capturedRawPermission);
+    const agentRules = permissionToRuleset(agentEntry?.permission);
+    return buildEffectiveRules([...globalRules, ...agentRules], [], agentName);
+  };
+
+  // canDeferBash/canDeferRead 仅在工具确实命中动态守护规则时才懒调用；每次工具调用内 memoize，
+  // 正常未命中命令零 session.get / app.agents 开销。--auto 无人值守永不 defer（静态 ask 在 --auto 下等同 allow）。
+  const makeBashDeferChecker = (tool, cmd, input) => {
+    let memo = null;
+    return () => {
+      if (memo) return memo;
+      memo = (async () => {
+        if (tool !== "bash" || unattendedAutoActive()) return false;
+        const mode = resolveShellMode();
+        if (!mode) return false;
+        const s = pureBashHostPattern(cmd, mode);
+        if (!s || s !== cmd) return false;
+        const eff = await loadEffectiveRulesForCall(input);
+        if (!eff) return false;
+        // 单个 [s] 已由文法实证属于宿主 patterns；宿主 ye 一旦因 s=ask 置 true 便不再复位。
+        // 或用户已在会话中对该命令显式点过「始终允许」（session allow），非 --auto 下尊重授权。
+        return canHostPromptDefer("bash", [s], eff.ruleset, eff.hardRuleset)
+          || sessionAllowedByUser("bash", [s], eff.ruleset, eff.hardRuleset);
+      })();
+      return memo;
+    };
+  };
+  const makeReadDeferChecker = (tool, input) => {
+    const cache = new Map();
+    return (p) => {
+      if (cache.has(p)) return cache.get(p);
+      const job = (async () => {
+        if (tool !== "read" || unattendedAutoActive()) return false;
+        const pats = pureReadHostPatterns(p, ctx?.directory, ctx?.worktree);
+        if (!pats.length) return false;
+        const eff = await loadEffectiveRulesForCall(input);
+        if (!eff) return false;
+        return canHostPromptDefer("read", pats, eff.ruleset, eff.hardRuleset)
+          || sessionAllowedByUser("read", pats, eff.ruleset, eff.hardRuleset);
+      })();
+      cache.set(p, job);
+      return job;
+    };
   };
   return {
     config: async (config) => {
       try {
-        capturedPermission = normalizePermissionConfig(config?.permission);
+        applyCapturedConfig(config ?? {});
+        if (!config || !("permission" in config)) {
+          capturedRawPermission = null;
+          capturedPermission = null;
+        }
       } catch {
         capturedPermission = null;
+        capturedRawPermission = null;
       }
     },
     "experimental.chat.system.transform": async (input, output) => {
@@ -1759,34 +2350,39 @@ const PermissionGuardImpl = async (ctx) => {
         }
       }
       const bashLike = tool === "bash" || tool === "shell";
-      const fileLike = tool === "read" || tool === "edit" || tool === "write" || tool === "list";
+      const fileLike = tool === "read" || tool === "edit" || tool === "write" || tool === "list" || tool === "grep";
       if (!bashLike && !fileLike) return;
 
       // 命令行/路径只解析一次（r5 性能：原实现在 bash 分支对同一命令行重复解析两遍）
       const cmd = bashLike ? bashString(args) : "";
-      const cands = bashLike ? pathsInCommand(cmd) : pathsFrom(args);
+      const cands = bashLike
+        ? pathsInCommand(cmd)
+        : [...pathsFrom(args), ...(tool === "grep" ? grepIncludeCandidates(args) : [])];
+
+      const canDeferBash = makeBashDeferChecker(tool, cmd, input);
+      const canDeferRead = makeReadDeferChecker(tool, input);
 
       if (bashLike) {
         const wtWhy = gitWorktreeConstantBlockReason(cmd);
-        if (wtWhy && !canDeferToPrompt("bash", cmd)) {
+        if (wtWhy && !(await canDeferBash())) {
           throw new Error(
             `blocked by permission-guard: ${wtWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
           );
         }
         const pubWhy = packagePublishBlockReason(cmd);
-        if (pubWhy && !canDeferToPrompt("bash", cmd)) {
+        if (pubWhy && !(await canDeferBash())) {
           throw new Error(
             `blocked by permission-guard: ${pubWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
           );
         }
         const rmPsWhy = forEachShellTokens(cmd, (tokens) => rmRecursiveForceInTokens(tokens) || psRemoveItemRecurseForceInTokens(tokens));
-        if (rmPsWhy && !canDeferToPrompt("bash", cmd)) {
+        if (rmPsWhy && !(await canDeferBash())) {
           throw new Error(
             `blocked by permission-guard: ${rmPsWhy} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
           );
         }
         for (const rule of DENY_BASH) {
-          if (rule.re.test(cmd) && !canDeferToPrompt("bash", cmd)) {
+          if (rule.re.test(cmd) && !(await canDeferBash())) {
             throw new Error(
               `blocked by permission-guard: ${rule.why} 属于不可逆高危命令（动态守护，非静态规则）。如确需执行，请人工在终端执行。`
             );
@@ -1814,15 +2410,19 @@ const PermissionGuardImpl = async (ctx) => {
         }
       }
 
-      // 敏感凭证目录：交互模式下若静态权限预判为 ask，则放行到原生弹窗由用户授权；
-      // 静态 allow 的命令载体（如 node --env-file=.env）与 --auto 无人值守仍硬拦。
+      // 敏感凭证目录：交互模式下若宿主原生权限层必弹窗确认（canDefer*，含 shellMode/pattern 保真与
+      // read 相对路径镜像）或用户已显式点过「始终允许」（sessionAllowedByUser，仅 source=session 的 allow），
+      // 则放行到原生弹窗或尊重用户授权；宿主因静态 allow 会静默放行（非用户 session 授权）与 --auto 仍硬拦。
+      // grep 的宿主 session 权限只绑定搜索表达式 pattern，不绑定 path/include；仅凭 pattern 的
+      // session allow 不足以授权凭证路径读取（防一次普通搜索授权被复用为读取 .env/.npmrc），
+      // 故 grep/edit/write/list 命中凭证路径一律硬拦，无 defer。
       // 路径匹配同时覆盖工具参数与 bash 命令行（cp ~/.ssh/id_rsa 这类）
       for (const p of cands) {
         if (ENV_TEMPLATE.test(p)) continue; // 模板型 .env 变体放行（只含占位符，非机密）
         for (const re of SECRET_PATH) {
           if (!re.test(p)) continue;
-          const deferKind = tool === "read" ? "read" : bashLike ? "bash" : "";
-          if (deferKind && canDeferToPrompt(deferKind, deferKind === "bash" ? cmd : p)) break;
+          const deferOk = tool === "read" ? await canDeferRead(p) : bashLike ? await canDeferBash() : false;
+          if (deferOk) break;
           throw new Error(
             `blocked by permission-guard: 拒绝访问凭证/密钥路径 ${p}（动态守护）。`
           );
@@ -1860,6 +2460,16 @@ export const _export = {
   permissionGlobMatch,
   evaluatePermissionRules,
   normalizePermissionConfig,
+  pureBashHostPattern,
+  permissionToRuleset,
+  evaluateHostRule,
+  hardenHostRule,
+  hostNeverSilentAllows,
+  canHostPromptDefer,
+  sessionAllowedByUser,
+  buildEffectiveRules,
+  shellModeForExecutable,
+  pureReadHostPatterns,
   isExploreAgentName,
   isExploreSessionRow,
   appendExploreSystemNote,

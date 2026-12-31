@@ -3620,6 +3620,15 @@ function asksUser(text) {
   );
 }
 
+// 出口门禁「正在向用户提问」判据（2026-12-31 查漏补缺）：仅精确 question 工具且处于 pending/running
+// 未完成态时才算正在等待用户回答——已完成（结果已回，模型可能接着停笔）/报错/带 error 字段的不算；
+// 工具名精确匹配，防 questionnaire / my_question 等无关工具误豁免出口门禁。
+function isPendingQuestionToolPart(part) {
+  if (!part || part.type !== "tool" || String(part.tool ?? "") !== "question") return false;
+  const st = part.state?.status;
+  return (st === "pending" || st === "running") && !part.state?.error;
+}
+
 // error 落定复检判据（纯函数，经 _export 离线回归）：busy/retry = failover/重试想循环尚未
 // 落定 → 放弃本次复检（真 idle 时另有即时路径接管）；状态未知（""）偏向检查。
 function errorSettleDue(lastStatus) {
@@ -3954,7 +3963,7 @@ const QualityGateImpl = async ({ directory, client } = {}) => {
         errored = !!lastAssistant?.info?.error && !aborted;
         const parts = Array.isArray(lastAssistant.parts) ? lastAssistant.parts : [];
         askingUser =
-          parts.some((p) => p?.type === "tool" && /question/i.test(String(p.tool ?? ""))) ||
+          parts.some((p) => isPendingQuestionToolPart(p)) ||
           asksUser(parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n"));
         // 层0（P1b）：同一次消息读取顺带提取用户原话——注入文本附摘录，续跑方不依赖
         // 已压缩的上下文即可对照原始请求查缺项。零额外 HTTP。
@@ -4962,7 +4971,7 @@ export const _export = {
   eslintConfigIn, reviewRetryAllowed, reviewEntryDue, reviewPendingBlocks, reviewBudgetActive, todoAnchorLines, unreviewedMarkerLine, driftCheckDue,
   diagRunFailureOf, isDelegateCall, reviewFailPrefix,
   tsbuildInfoFor, tsDiagnoseBatch, runTscOnce, localTscScript, runDiags, flushDiags, tsConfigDirOf,
-  todosIncomplete, todosSettledDone, asksUser, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
+  todosIncomplete, todosSettledDone, asksUser, isPendingQuestionToolPart, errorSettleDue, exitNudgeFingerprint, exitGateVerdict, exitNudgeText, extractUserAsks,
   promptPinOf, isAuxAssistantInfo, // 续跑/无回复钉扎与辅助消息过滤回归面
 
   singleModelOf, strictSinglePin, singleSessionInfoOf, manualReviewOutcome, hasRealFixPending, requireUnreviewedAcceptance, withSessionTimeout, invalidateReviewWork, mergeFixEntries, isPlaceholderFix,

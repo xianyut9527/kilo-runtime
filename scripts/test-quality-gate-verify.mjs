@@ -811,6 +811,28 @@ await t("预计算读取辅助对纯函数一致（无回归偏移）",
   });
 }
 
+// ── 查漏补缺（2026-12-31）：出口门禁 question 工具段精确状态判定（防误吞其它工具名/已完成或报错态）──
+// 放在本拆出测试文件而非 test-quality-gate.mjs，遵循该套件「行数护栏优先拆测试文件」约定。
+{
+  const fn = mod._export?.isPendingQuestionToolPart;
+  await t("isPendingQuestionToolPart 识别 pending/running 的 question 工具段", () =>
+    typeof fn === "function" &&
+    fn({ type: "tool", tool: "question", state: { status: "pending" } }) === true &&
+    fn({ type: "tool", tool: "question", state: { status: "running" } }) === true);
+  await t("isPendingQuestionToolPart 排除 completed/error/带 error 字段", () =>
+    typeof fn === "function" &&
+    fn({ type: "tool", tool: "question", state: { status: "completed" } }) === false &&
+    fn({ type: "tool", tool: "question", state: { status: "error" } }) === false &&
+    fn({ type: "tool", tool: "question", state: { status: "pending", error: "aborted" } }) === false);
+  await t("isPendingQuestionToolPart 精确匹配 question 工具名且忽略非 tool 段/空值", () =>
+    typeof fn === "function" &&
+    fn({ type: "tool", tool: "questionnaire", state: { status: "pending" } }) === false &&
+    fn({ type: "tool", tool: "my_question_tool", state: { status: "running" } }) === false &&
+    fn({ type: "text", text: "question" }) === false &&
+    fn(null) === false &&
+    fn({}) === false);
+}
+
 fs.rmSync(dataHome, { recursive: true, force: true });
 console.log(`\n${fail === 0 ? "✅" : "❌"} quality-gate-verify 回归：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) console.log(`失败用例：\n  - ${failed.join("\n  - ")}`);

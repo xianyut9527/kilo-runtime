@@ -203,6 +203,257 @@ t("无网关/无评委时仍自动回退默认选项", eNull && eNull.__autoDeci
 const eNullDis = await hookErr(nullPlugin["tool.execute.before"], "bash", { command: "ls" }, "ses-null");
 t("null 工厂非 question 透传", eNullDis === null);
 
+// ── 查漏补缺（2026-12-31）：精确工具名 / 仅有效裁决入缓存 / single 解析 fail-closed / 路由计划与长度上限 ──
+{
+  const {
+    normalizeQuestions: nq, formatDecisionError: fde, parseJudgeDecision: pjd,
+    resolveAutoDecideSingle, resolveAutoDecideModelPlan,
+  } = mod._export;
+
+  const ta = async (name, fn) => {
+    let ok = false;
+    try { ok = !!(await fn()); } catch (e) { console.error("  断言异常:", e?.message ?? e); }
+    t(name, ok);
+  };
+
+  await ta("normalizeQuestions 数量与字段长度有界截断", () => {
+    const many = Array.from({ length: 25 }, (_, i) => ({ question: `问题${i}`, options: Array.from({ length: 35 }, (_, j) => ({ label: `l${j}`, description: "d".repeat(3000) })), header: "h".repeat(500), default: "x".repeat(500) }));
+    const out = nq({ questions: many });
+    return out.length === 20 &&
+      out[0].options.length === 30 &&
+      out[0].options[0].label.length <= 201 &&
+      out[0].options[0].description.length <= 1001 &&
+      out[0].header.length <= 201 &&
+      out[0].default.length <= 201 &&
+      nq({ questions: [{ question: "q".repeat(5000) }] })[0].question.length <= 2001;
+  });
+
+  await ta("parseJudgeDecision answer 与 formatDecisionError 输出长度有界", () => {
+    const longAns = pjd(JSON.stringify({ decisions: [{ answer: "a".repeat(5000), reason: "r".repeat(2000) }] }), [{ question: "q", options: [], multiple: false }]);
+    const text = fde([{ question: "q", header: "h", options: [] }], [{ selected: [], answer: "a".repeat(5000), reason: "r".repeat(5000) }], { model: "M".repeat(500), note: "N".repeat(5000) });
+    return longAns[0].answer.length <= 501 &&
+      text.includes("M".repeat(120) + "…") && !text.includes("M".repeat(130)) &&
+      text.includes("N".repeat(300) + "…") && !text.includes("N".repeat(350)) &&
+      text.length < 3000;
+  });
+
+  const routeCfg = {
+    singleModel: "global-pin-model",
+    options: {
+      dual_review: { aggregator: "agg-main", aggregator_fallbacks: ["agg-fb1"] },
+      auto_decide: { model: "ad-main", fallbacks: ["ad-fb1"] },
+    },
+  };
+  await ta("resolveAutoDecideModelPlan 非 single 绝不回落 cfg.singleModel，按 auto_decide/dual_review 路由",
+    () => {
+      const p1 = resolveAutoDecideModelPlan({ isSingle: false }, routeCfg);
+      const p2 = resolveAutoDecideModelPlan({ isSingle: false }, { options: { dual_review: { aggregator: "agg-main", aggregator_fallbacks: ["agg-fb1"] } } });
+      const p3 = resolveAutoDecideModelPlan({ isSingle: false }, { ...routeCfg, options: { ...routeCfg.options, auto_decide: { model: "ad-main", fallbacks: [] } } });
+      return p1.pin === "" && p1.singleModel === "" && p1.models.join(",") === "ad-main,ad-fb1" &&
+        p2.models.join(",") === "agg-main,agg-fb1" &&
+        p3.models.join(",") === "ad-main";
+    });
+  await ta("resolveAutoDecideModelPlan single 可路由只钉 single 模型，不可路由拒绝网关模型列表",
+    () => {
+      const ok = resolveAutoDecideModelPlan({ isSingle: true, pin: "openllamas/single-m", routable: true }, routeCfg);
+      const blocked = resolveAutoDecideModelPlan({ isSingle: true, pin: "", blocked: true, routable: false, note: "single 会话模型不可经网关裁决，按默认/首选项继续" }, routeCfg);
+      const noPin = resolveAutoDecideModelPlan({ isSingle: true, pin: "", routable: false }, routeCfg);
+      return ok.pin === "single-m" && ok.singleModel === ok.pin && ok.models.join(",") === "single-m" &&
+        blocked.models.length === 0 && blocked.pin === "" && blocked.blockedNote.includes("single") &&
+        noPin.models.length === 0;
+    });
+
+  if (typeof resolveAutoDecideSingle === "function") {
+    let sgCalls = 0;
+    const ctxSpy = { client: { session: { get: async () => { sgCalls++; return { data: { agent: "code" } }; } } } };
+    const normalInfo = await resolveAutoDecideSingle(ctxSpy, { agent: "code" }, "s-normal", rows, false);
+    t("resolveAutoDecideSingle 非 single 消息已确认且无需 HTTP session.get", normalInfo.isSingle === false && normalInfo.pin === "" && sgCalls === 0);
+
+    const sPinRows = [{ info: { role: "user", agent: "single", model: { providerID: "openllamas", modelID: "pin-m" } } }];
+    const pinInfo = await resolveAutoDecideSingle(ctxSpy, {}, "s-pin", sPinRows, false);
+    t("resolveAutoDecideSingle messages 已确认 single+openllamas 直接钉扎", pinInfo.isSingle === true && pinInfo.pin === "pin-m" && !pinInfo.blocked && sgCalls === 0);
+
+    const blockedRows = [{ info: { role: "user", agent: "single", model: { providerID: "openai", modelID: "gpt-4" } } }];
+    const bInfo = await resolveAutoDecideSingle(ctxSpy, {}, "s-block", blockedRows, false);
+    t("resolveAutoDecideSingle messages 已确认非网关 single 直接阻断", bInfo.isSingle === true && bInfo.pin === "" && bInfo.blocked === true);
+
+    const sgSingle = await resolveAutoDecideSingle({ client: { session: { get: async () => ({ data: { agent: "single", model: { providerID: "openllamas", id: "pin-z" } } }) } } }, { agent: "single" }, "s-1", [], true);
+    t("resolveAutoDecideSingle messages 失败时经 session.get 解析 single 可路由模型",
+      sgSingle.isSingle === true && sgSingle.pin === "pin-z" && !sgSingle.blocked);
+
+    const sgNonGw = await resolveAutoDecideSingle({ client: { session: { get: async () => ({ data: { agent: "single", model: { providerID: "openai", id: "gpt-4" } } }) } } }, { agent: "single" }, "s-2", [], true);
+    t("resolveAutoDecideSingle session.get 非网关 single 阻断", sgNonGw.isSingle === true && sgNonGw.blocked === true && sgNonGw.pin === "");
+
+    const sgCode = await resolveAutoDecideSingle({ client: { session: { get: async () => ({ data: { agent: "code" } }) } } }, {}, "s-3", [], true);
+    t("resolveAutoDecideSingle session.get 确认为普通会话则非 single", sgCode.isSingle === false);
+
+    let emptySgCalls = 0;
+    const emptyListSingle = await resolveAutoDecideSingle({
+      client: { session: { get: async () => { emptySgCalls++; return { data: { agent: "single", model: { providerID: "openllamas", id: "pin-empty" } } }; } } },
+    }, {}, "s-empty", [], false);
+    t("resolveAutoDecideSingle messages 成功但为空列表时仍经 session.get 复核检出 single",
+      emptySgCalls === 1 && emptyListSingle.isSingle === true && emptyListSingle.pin === "pin-empty" && !emptyListSingle.blocked);
+
+    let flaglessSgCalls = 0;
+    const flaglessListInfo = await resolveAutoDecideSingle({
+      client: { session: { get: async () => { flaglessSgCalls++; return { data: { agent: "code" } }; } } },
+    }, {}, "s-flagless", [{ info: { role: "user" }, parts: [{ type: "text", text: "hi" }] }], false);
+    t("resolveAutoDecideSingle 消息全部缺 agent/mode 标记时回退 session.get 确认非 single",
+      flaglessSgCalls === 1 && flaglessListInfo.isSingle === false);
+
+    const flaglessFail = await resolveAutoDecideSingle({
+      client: { session: { get: async () => { throw new Error("down"); } } },
+    }, {}, "s-flagless-fail", [{ info: { role: "user" } }], false);
+    t("resolveAutoDecideSingle 无标记消息且 session.get 失败时 fail-closed 阻断网关", flaglessFail.isSingle === true && flaglessFail.blocked === true);
+
+    const sgThrow = await resolveAutoDecideSingle({ client: { session: { get: async () => { throw new Error("down"); } } } }, {}, "s-4", [], true);
+    const sgUnknownRow = await resolveAutoDecideSingle({ client: { session: { get: async () => ({ data: {} }) } } }, {}, "s-5", [], true);
+    const sgNoClient = await resolveAutoDecideSingle({}, {}, "s-6", [], true);
+    t("resolveAutoDecideSingle 会话类型未知一律 fail-closed 拒绝多模型网关",
+      sgThrow.isSingle === true && sgThrow.blocked === true && sgThrow.pin === "" &&
+      sgUnknownRow.isSingle === true && sgUnknownRow.blocked === true &&
+      sgNoClient.isSingle === true && sgNoClient.blocked === true);
+  } else {
+    t("resolveAutoDecideSingle 已导出", false);
+  }
+
+  t("resolveAutoDecideSingle 已导出为函数", typeof resolveAutoDecideSingle === "function");
+  {
+    let judgeCalls = 0;
+    const pl = await mod.AutoDecide({}, { judge: async () => { judgeCalls++; return '{"decisions":[{"selected":["A"]}]}'; } });
+    for (const name of ["not_question", "questionnaire", "my_question", "Question"]) {
+      const err = await hookErr(pl["tool.execute.before"], name, args1, "ses-exact");
+      t(`工具名 ${name} 不被 auto-decide 误拦截`, err === null && judgeCalls === 0);
+    }
+  }
+  {
+    let judgeCalls = 0;
+    const pl = await mod.AutoDecide({}, {
+      judge: async () => {
+        judgeCalls++;
+        return judgeCalls === 1 ? "garbage" : '{"decisions":[{"selected":["A"],"reason":"第二次成功"}]}';
+      },
+    });
+    const r1 = await hookErr(pl["tool.execute.before"], "question", args1, "ses-cache-retry");
+    const r2 = await hookErr(pl["tool.execute.before"], "question", args1, "ses-cache-retry");
+    const r3 = await hookErr(pl["tool.execute.before"], "question", args1, "ses-cache-retry");
+    t("仅 usedJudge===true 写入缓存：失败回退不缓存、成功结果缓存复用",
+      r1 && r1.message.includes("选择「B」") &&
+      r2 && r2.message.includes("选择「A」") && judgeCalls === 2 &&
+      r3 && r3.message.includes("选择「A」") && judgeCalls === 2);
+  }
+  {
+    const pl = await mod.AutoDecide({
+      client: {
+        session: {
+          messages: async () => { throw new Error("messages down"); },
+          get: async () => ({ data: { agent: "single", model: { providerID: "openai", id: "gpt-4" } } }),
+        },
+      },
+    }, { cfg: null });
+    const eS = await hookErr(pl["tool.execute.before"], "question", args1, "ses-hook-sg-single");
+    t("hook：messages 失败时 session.get 检出非网关 single 不调多模型并给 single 说明",
+      eS && eS.__autoDecide === true && eS.message.includes("选择「B」") && eS.message.includes("single 会话模型不可经网关裁决"));
+  }
+}
+
+// ── 查漏补缺（2026-12-31 复审）：主执行模型避让「另一个大模型」、同源降级显式标注、网关循环参数转发 ──
+{
+  const { avoidMainModelModels, resolveAutoDecideModelPlan } = mod._export;
+  const ta = async (name, fn) => {
+    let ok = false;
+    try { ok = !!(await fn()); } catch (e) { console.error("  断言异常:", e?.message ?? e); }
+    t(name, ok);
+  };
+
+  t("avoidMainModelModels 将主模型候选稳定移尾不删，支持 openllamas/ 前缀归一且全同源/空主模型不乱排", () => {
+    const a = avoidMainModelModels(["a", "b", "c"], "b");
+    const b = avoidMainModelModels(["openllamas/a", "b"], "a");
+    const c = avoidMainModelModels(["a", "a"], "a");
+    const d = avoidMainModelModels(["a", "b"], "");
+    return a.avoided === true && a.models.join(",") === "a,c,b" &&
+      b.avoided === true && b.models.join(",") === "b,a" &&
+      c.avoided === false && c.models.length === 2 &&
+      d.avoided === false && d.models.join(",") === "a,b";
+  });
+
+  t("resolveAutoDecideModelPlan 非 single 传入 mainModel 时避让主模型", () => {
+    const cfg = { options: { auto_decide: { model: "ad-main", fallbacks: ["ad-fb1", "ad-main"] } } };
+    const p1 = resolveAutoDecideModelPlan({ isSingle: false }, cfg, "ad-main");
+    const p2 = resolveAutoDecideModelPlan({ isSingle: false }, cfg, "other-main");
+    return p1.models.join(",") === "ad-fb1,ad-main" && p2.models.join(",") === "ad-main,ad-fb1";
+  });
+
+  const kimiRows = [
+    { info: { role: "user", agent: "code", model: { providerID: "openllamas", modelID: "kimi-k3.1-pro" } }, parts: [{ type: "text", text: "主模型 kimi" }] },
+  ];
+  const gwCfg = {
+    baseURL: "https://offline.invalid/v1",
+    key: "test-key",
+    options: {
+      dual_review: { aggregator: "unused-agg" },
+      auto_decide: { model: "openllamas/kimi-k3.1-pro", fallbacks: ["minimax-m3.1-flash"], effort: "high" },
+    },
+  };
+  const goodText = '{"decisions":[{"selected":["A"],"reason":"异源更安全"}]}';
+
+  await ta("网关循环（options.ask 离线缝）：主模型候选移尾后优先调用异源 minimax 且不标同源", async () => {
+    const seen = [];
+    const pl = await mod.AutoDecide(makeCtx(async () => ({ data: kimiRows })), {
+      cfg: gwCfg,
+      ask: async (p) => { seen.push(p); return goodText; },
+    });
+    const e = await hookErr(pl["tool.execute.before"], "question", args1, "ses-gw-1");
+    return e && e.__autoDecide === true && seen.length === 1 &&
+      seen[0].model === "minimax-m3.1-flash" &&
+      seen[0].baseURL === "https://offline.invalid/v1" && seen[0].key === "test-key" &&
+      seen[0].reasoningEffort === "high" && seen[0].singleModel === undefined &&
+      e.message.includes("裁决模型：minimax-m3.1-flash") && e.message.includes("选择「A」") &&
+      !e.message.includes("与主执行模型同源");
+  });
+
+  await ta("网关循环：异源首选抛错回退到主模型同模候选，成功裁决但显式标注「同源」降级", async () => {
+    const seen = [];
+    const pl = await mod.AutoDecide(makeCtx(async () => ({ data: kimiRows })), {
+      cfg: gwCfg,
+      ask: async (p) => {
+        seen.push(p.model);
+        if (p.model === "minimax-m3.1-flash") throw new Error("minimax down");
+        return goodText;
+      },
+    });
+    const e = await hookErr(pl["tool.execute.before"], "question", args1, "ses-gw-2");
+    return e && e.__autoDecide === true &&
+      seen.join(",") === "minimax-m3.1-flash,kimi-k3.1-pro" &&
+      e.message.includes("裁决模型：kimi-k3.1-pro") &&
+      e.message.includes("与主执行模型同源");
+  });
+
+  await ta("网关循环：全部候选与主模型同模时不挂死，裁决完成并标注同源", async () => {
+    const seen = [];
+    const pl = await mod.AutoDecide(makeCtx(async () => ({ data: kimiRows })), {
+      cfg: { baseURL: "https://offline.invalid/v1", key: "k", options: { auto_decide: { model: "kimi-k3.1-pro", fallbacks: ["openllamas/kimi-k3.1-pro"] } } },
+      ask: async (p) => { seen.push(p); return goodText; },
+    });
+    const e = await hookErr(pl["tool.execute.before"], "question", args1, "ses-gw-3");
+    return e && e.__autoDecide === true && seen.length === 1 && seen[0].model === "kimi-k3.1-pro" &&
+      e.message.includes("与主执行模型同源");
+  });
+
+  await ta("网关循环：single 会话钉 single 模型本身（传 singleModel）且与主模型同模时显式标注同源降级", async () => {
+    const sRows = [{ info: { role: "user", agent: "single", model: { providerID: "openllamas", modelID: "single-pin-m" } }, parts: [{ type: "text", text: "单模型" }] }];
+    const seen = [];
+    const pl = await mod.AutoDecide(makeCtx(async () => ({ data: sRows })), {
+      cfg: gwCfg,
+      ask: async (p) => { seen.push(p); return goodText; },
+    });
+    const e = await hookErr(pl["tool.execute.before"], "question", args1, "ses-gw-single");
+    return e && e.__autoDecide === true && seen.length === 1 &&
+      seen[0].model === "single-pin-m" && seen[0].singleModel === "single-pin-m" &&
+      e.message.includes("与主执行模型同源");
+  });
+}
+
 console.log(`\n${fail === 0 ? "✅" : "❌"} auto-decide 回归：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) console.log(`失败用例：\n  - ${failed.join("\n  - ")}`);
 process.exit(fail === 0 ? 0 : 1);
