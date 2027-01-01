@@ -633,6 +633,34 @@ console.log(JSON.stringify({ rejected, errMsg, elapsed }));
       && idleFail.kind === "hx-client");
   }
 
+  // 响应头等待也受 idleMs 看门狗约束（服务端 2s 后才发头；idleMs=150ms 应提前中止并记 timeout_idle，而非等满 1500ms 总超时）。
+  const preHeaderStallScript = `
+import { ask } from ${JSON.stringify(MOD_URL)};
+let rejected = false, errMsg = "", elapsed = 0;
+const t0 = Date.now();
+try {
+  await ask(
+    { baseURL: "http://127.0.0.1:${servers[0].address().port}/preheader/v1", key: "test", model: "m-preheader-idle", prompt: "hi", timeoutMs: 1500, idleMs: 150, attempts: 1 },
+  );
+} catch (e) { rejected = true; errMsg = String(e?.message ?? e); elapsed = Date.now() - t0; }
+console.log(JSON.stringify({ rejected, errMsg, elapsed }));
+`;
+  {
+    const data = path.join(tmpRoot, "data-preheader-idle");
+    const res = runChild(preHeaderStallScript, isolatedEnv({
+      kiloConfigDir: path.join(tmpRoot, "cfg-unused"),
+      xdgConfigHome: path.join(tmpRoot, "xdg-unused"),
+      xdgDataHome: data,
+      home,
+    }));
+    const failEvents = readEvents(data).filter((e) => e.action === "ask_fail" && e.model === "m-preheader-idle");
+    t("响应头迟迟不发时按 idleMs 空闲超时中止并写 timeout_idle（不等总超时）", () =>
+      res.status === 0 && res.parsed?.rejected === true
+      && /流式响应空闲超过 150ms/.test(res.parsed?.errMsg ?? "")
+      && res.parsed?.elapsed < 1200
+      && failEvents.some((e) => e.error === "timeout_idle"));
+  }
+
   // ── 第7轮查漏补缺：JSON / !res.ok 预读 res.text() 不得吞掉内部总超时或外部 abort（防误报「非 SSE 响应」并白烧重试预算）──
   const jsonHangScript = `
 import http from "node:http";

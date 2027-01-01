@@ -708,17 +708,19 @@ export function modelRoutes(primary, fallbacks, singleModel) {
   return [...new Set(list)];
 }
 
-// 超时归一单点（timeoutsOf / attemptOnce / ask 共用口径）：仅接受 number 或数字字符串（"1000"），
-// 须为有限正数且 ≤ 2^31-1（setTimeout 超过该值会溢出立即触发），否则回退
-// 共享兜底常量（回退不抛错——病态配置最多损失长超时，绝不让调用路径崩溃）。
-// 收敛原因：该习语曾在 dual-review 漂移成 60_000 字面量；`Number(x) > 0` 放行 Infinity/超界值
-// 会让 setTimeout 溢出成 1ms 立即超时（请求必然失败）；boolean/数组/对象经 Number() 强转
-// （true→1、[1000]→1000）同样会把配置笔误变成 1ms 立即超时，必须先按类型拒绝。
+// 超时归一单点（timeoutsOf / attemptOnce / ask 共用口径）：仅接受整数毫秒 number 或十进制整数字符串（"1000"，允许首尾空格），
+// 拒绝 0x/0b/0o/科学计数/小数/正负号/boolean/数组/null/对象，须 >0 且 ≤ 2^31-1（setTimeout 超过该值会溢出立即触发），
+// 否则回退共享兜底常量（回退不抛错——病态配置最多损失长超时，绝不让调用路径崩溃）。与 audit-config R12c 同口径。
 const MAX_TIMEOUT_MS = 2_147_483_647;
 export function positiveTimeoutMs(value, fallback) {
-  if (typeof value !== "number" && typeof value !== "string") return fallback;
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 && n <= MAX_TIMEOUT_MS ? n : fallback;
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value > 0 && value <= MAX_TIMEOUT_MS ? value : fallback;
+  }
+  if (typeof value !== "string") return fallback;
+  const s = value.trim();
+  if (!/^\d+$/.test(s)) return fallback;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n > 0 && n <= MAX_TIMEOUT_MS ? n : fallback;
 }
 export function timeoutsOf(options) {
   return {
@@ -968,7 +970,7 @@ function createSseParser(model) {
 }
 
 // 单次尝试：SSE 流式拉取，直到 done。返回完整文本。
-// 超时三层：首字节（headers 后到第一个 data:）、chunk 间空闲、总时长。
+// 超时三层：响应头等待与首字节/chunk 间空闲（idle）、总时长（total）。
 // signal：可选外部取消信号（预留通道，当前调用方暂无来源）；触发即中止底层连接。
 // images/reasoningEffort：可选多模态与推理档位；缺省时请求体形状与旧版完全一致。
 async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, signal, images, reasoningEffort }) {
@@ -985,6 +987,7 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
   const cleanup = () => {
     clearTimeout(total);
     if (idle) clearTimeout(idle);
+    idle = null;
     if (signal) signal.removeEventListener("abort", onExternalAbort);
   };
   const t0 = Date.now();
@@ -997,6 +1000,10 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
     }, idleTimeoutMs);
     idle.unref?.();
   };
+  const disarmIdle = () => {
+    if (idle) clearTimeout(idle);
+    idle = null;
+  };
 
   let res;
   try {
@@ -1008,12 +1015,16 @@ async function attemptOnce({ baseURL, key, model, prompt, timeoutMs, idleMs, sig
       stream: true,
       ...(effort ? { reasoning_effort: effort } : {}),
     };
+    // 响应头等待也纳入空闲看门狗：上游接受连接但迟迟不发响应头时按 idleMs 中止，不再死等总超时。
+    armIdle();
     res = await fetch(`${baseURL}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    // 已收到响应头：先解除响应头空闲计时；错误体/JSON 预读仍仅受总时长约束（与既有合同一致），SSE 流读取段下方重新 armIdle。
+    disarmIdle();
   } catch (e) {
     cleanup();
     throw e;

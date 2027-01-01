@@ -2042,7 +2042,7 @@ export function createHxFailover(options) {
 
   // Kilo/自研扩展键不可透传给 @ai-sdk/openai-compatible（SDK 只读已知键，未知键静默丢弃——
   // 但留在 settings 里易被误当 SDK 能力排查，统一剥除；timeout/dual_review 由 plugin 侧直读 kilo.json）
-  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "sseIdleTimeoutMs", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "singleModel", "sseGuard"];
+  const EXTENSION_KEYS = ["failover", "moa", "chunkTimeout", "sseIdleTimeoutMs", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "auto_decide", "singleModel", "sseGuard"];
   // thinking 模式 reasoning_content 回传兜底（kilo.json options.reasoningEcho；缺省 = 关闭）
   const reasoningEcho = options?.reasoningEcho === true;
   // 压缩请求 effort clamp（kilo.json options.compactionEffort；缺省 = 关闭）。
@@ -2100,15 +2100,19 @@ export function createHxFailover(options) {
     && failoverOpts.overloadBackoffMs.every((n) => Number.isFinite(n) && n >= 0)
     ? failoverOpts.overloadBackoffMs
     : OVERLOAD_BACKOFF_MS;
-  // 流式空闲看门狗（kilo.json options.sseIdleTimeoutMs 优先，兼容旧键 chunkTimeout；仅接受 number/数字字符串，
-  // 非法或非正值回退旧键；两者都无有效值时不启用本包看门狗，hx-client 另有 60s 兜底）。
+  // 流式空闲看门狗（kilo.json options.sseIdleTimeoutMs 优先，兼容旧键 chunkTimeout；仅接受整数 number 或十进制整数
+  // 字符串，拒绝 0x/指数/小数/boolean/数组；非法或非正值回退旧键；两者都无有效值时不启用本包看门狗——模板恒配
+  // sseIdleTimeoutMs=180000 且 audit-config R12c 强制校验，故生产主链始终开启；hx-client 的 60s 兜底只用于插件侧 ask）。
   // 模板禁用 options.chunkTimeout：Kilo 宿主 WLe.timeout 会把它映射成 AI SDK streamText 的
   // timeout.chunkMs，该定时器在工具执行期不解除，会把超时的 bash 等工具强行 abort 成「User aborted」。
   // 本包看门狗只包 doStream 返回的模型分片流，流正常 flush/取消即解除，绝不延伸到工具执行期。
   const validWatchdogMs = (v) => {
-    if (typeof v !== "number" && typeof v !== "string") return 0;
-    const n = Number(v);
-    return Number.isFinite(n) && n > 0 && n <= 2147483647 ? n : 0;
+    if (typeof v === "number") return Number.isInteger(v) && v > 0 && v <= 2147483647 ? v : 0;
+    if (typeof v !== "string") return 0;
+    const s = v.trim();
+    if (!/^\d+$/.test(s)) return 0;
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n > 0 && n <= 2147483647 ? n : 0;
   };
   const chunkTimeoutMs = validWatchdogMs(options?.sseIdleTimeoutMs) || validWatchdogMs(options?.chunkTimeout);
 

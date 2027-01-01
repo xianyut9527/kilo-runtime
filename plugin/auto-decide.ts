@@ -4,9 +4,10 @@
 // 可用 provider.openllamas.options.auto_decide.{model,fallbacks,effort} 覆盖（缺省即 dual_review 口径）。
 // single 会话按 session-model 规则钉扎当前模型；非 openllamas 单模型会话不回退多模型，直接按默认/首选项继续。
 // 开关：KILO_AUTO_DECIDE_DISABLE=1 一键禁用（精确值 1）；KILO_AUTO_DECIDE_TIMEOUT_MS 调裁决预算（默认 45s）。
+import { createHash } from "node:crypto";
 import { askWithDeadline, clipTextTail, loadCfg, modelRoutes } from "../lib/hx-client";
 import { latestModelIdOf, modelIdOf, normalizeModelPin, singleSessionInfoOf } from "../lib/session-model";
-import { redactSecrets } from "../lib/memory-store";
+import { isNaturalLanguageProseValue, redactQueryParamSegments, redactSecrets } from "../lib/memory-store";
 
 const TAG = "[auto-decide]";
 const DEFAULT_TIMEOUT_MS = 45_000;
@@ -42,17 +43,27 @@ function clipToChars(text, limit, tail = false) {
 // 与 URL 编码 query 密钥）。只用于送模型的文本与回显的错误摘要，不改本地 label 匹配用的原始结构。
 // 引号敏感键的值终点扫描：支持含转义的引号串、跨行且字符串内可含 ]/} 的多层配平容器 [...]/{...}、裸标量。
 // 只消费值自身区间：顶部未闭合引号止于行尾；容器内引号须在本行闭合才进入引号态（撇号 don't 或未闭合
-// 引号不再吞到 EOF）；未闭合容器止于起始行尾；裸标量遇逗号/分号/括号/CJK/换行、URL、下一个 key= 或
+// 引号不再吞到 EOF）；未闭合普通容器止于起始行尾、普通容器括号失配止于当前文本尾；裸标量遇逗号/分号/括号/CJK/换行、URL、下一个 key= 或
 // 查询参数 &name= 即止。既不因字符串内闭合符提前截断泄露余下元素，也不越过边界吞后续字段。
-const SENSITIVE_KEY_SRC = String.raw`(?:set[-_])?cookies?|authorization|credentials?|signatures?|[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?keys?|[A-Za-z0-9_-]+[_-]keys?|keys?|密码|口令`;
-const QUOTED_FIELD_RE = new RegExp(String.raw`(["'])(${SENSITIVE_KEY_SRC})\1\s*[:=：]\s*`, "gi");
-const ESCAPED_QUOTED_FIELD_RE = new RegExp(String.raw`\\"(${SENSITIVE_KEY_SRC})\\"\s*[:=：]\s*\\"((?:[^"\\]|\\[\s\S])*)\\"`, "gi");
+// 【转义】容器 escapedContainerEnd 的 fail-closed 边界（区别于上方普通容器未闭合首行尾契约；仅作用于 context 文本，【待决问题】在外层拼接）：
+// 内串本行未闭合（转义 \" 串或裸 " 串跨真实换行未闭合）、容器到 EOF 未闭合或括号失配，均 fail-closed 掩至当前 context 文本尾（正常闭合配平精确止于闭括号后）。
+const SENSITIVE_KEY_SRC = String.raw`(?:set[-_])?cookies?|(?:proxy[-_])?authorization|credentials?|signatures?|[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[ _-]?keys?|[A-Za-z0-9_-]+[ _-]keys?|keys?|密码|口令`;
+const SENSITIVE_KEY_FULL_RE = new RegExp(`^(?:${SENSITIVE_KEY_SRC})$`, "i");
+const QUOTED_FIELD_RE = new RegExp(String.raw`(["'])(${SENSITIVE_KEY_SRC})\1\s*[:=＝：]\s*`, "gi");
+// 转义 JSON 键支持 `\uXXXX` 片段（分支首字符 `\` 与 `[^\\"]` 互斥、确定性 O(n)）；键长不设硬上限（`[A-Za-z0-9_-]*token` 前缀可超 80），
+// 统一交 JS `SENSITIVE_KEY_FULL_RE` 精确校验。`(?<!\\)` 保证 `((?:\\)+)` 只从反斜杠串首起点匹配，杜绝长反斜杠串每个偏移各扫一遍的 O(n²)。
+// 间隔允许真实空白与 `\n`/`\r`/`\t`/`\u00xx` 转义空白（各分支首字符互斥；不含 `\` 时语言与基线 `\s*[:=＝：]\s*` 一致，JS 再验含分隔符）。
+const ESCAPED_GAP_SRC = String.raw`(?:\s|\\[nrt]|\\u[0-9a-fA-F]{4}|[:=＝：])+`;
+const ESCAPED_FIELD_KEY_RE = new RegExp(String.raw`(?<!\\)((?:\\)+)"((?:\\u[0-9a-fA-F]{4}|[^\\"])+)\1"(${ESCAPED_GAP_SRC})`, "gi");
 const UNQUOTED_FIELD_RE = new RegExp(
-  String.raw`(?<![A-Za-z0-9_])((?:[A-Za-z0-9_-]*(?:(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[_-]?keys?)|credentials?|signatures?|[A-Za-z0-9_-]+[_-]keys?|keys?))(?![A-Za-z0-9])\s*[:=：]\s*`,
+  String.raw`(?<![A-Za-z0-9_])((?:proxy[-_])?authorization|[A-Za-z0-9_-]*(?:(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[ _-]?keys?)|credentials?|signatures?|[A-Za-z0-9_-]+[ _-]keys?|keys?)(?![A-Za-z0-9])[^\S\n]*[:=＝：][^\S\n]*`,
   "gi",
 );
-const QUOTED_SCALAR_RE = /^(?:[^\s,;，。；}\]\n&]|&(?![A-Za-z0-9_.-]+\s*[=：]))+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=：])(?:[^\s,;，。；、\u4e00-\u9fff\n&]|&(?![A-Za-z0-9_.-]+\s*[=：]))+)*/;
-const CHINESE_FIELD_RE = /(密码|口令)(?:\s*(?:[:：=]|是|为)\s*|\s+)/g;
+// 键长不设硬上限（与 SENSITIVE_KEY_FULL_RE 任意长前缀及 ESCAPED_FIELD_KEY_RE 同口径；旧 {1,80} 会漏掩长前缀 \u 敏感键）：
+// 两分支首字符 `\` 与 `[^"\\]` 互斥无歧义分解，非全局正则贪婪匹配严格 O(n) 无回溯平方。
+const JSON_UNICODE_KEY_RE = /"((?:\\u[0-9a-fA-F]{4}|[^"\\\n])+)"\s*[:=]\s*/g;
+const QUOTED_SCALAR_RE = /^(?:[^\s,;，。；}\]\n&]|&(?![A-Za-z0-9_.-]+\s*[=：]))+(?:\s+(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)(?![A-Za-z0-9_.-]+\s*[:=＝：])(?:[^\s,;，。；、\u4e00-\u9fff\n&]|&(?![A-Za-z0-9_.-]+\s*[=：]))+)*/;
+const CHINESE_FIELD_RE = /(密码|口令)(?:\s*(?:[:：=＝]|是|为)\s*|\s+)/g;
 const COOKIE_ATTR_RE = /^(?:expires|max-age|domain|path|samesite|secure|httponly|priority|partitioned|version|comment)$/i;
 
 function quoteCloseOnLine(s, from, quote) {
@@ -80,7 +91,8 @@ function containerValueEnd(s, from) {
     if (ch === "[") stack.push("]");
     else if (ch === "{") stack.push("}");
     else if (ch === "]" || ch === "}") {
-      if (stack[stack.length - 1] !== ch) return j + 1;
+      // 括号失配说明结构已破损、后续无可靠边界：fail-closed 掩至当前文本尾（防 `[}\nSECRET` / `[} 残片` 泄密）
+      if (stack[stack.length - 1] !== ch) return s.length;
       stack.pop();
     }
     j++;
@@ -88,9 +100,15 @@ function containerValueEnd(s, from) {
   return stack.length ? firstLineEnd : j;
 }
 
-function quotedSensitiveValueEnd(s, from) {
+function quotedSensitiveValueEnd(s, from, crossLineLead = true) {
   let i = from;
-  while (i < s.length && /\s/.test(s[i])) i++;
+  if (crossLineLead) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+  } else {
+    // 裸键（未加引号字段）的值须在同行开始：不跨过换行吞掉下一行题干/正文
+    while (i < s.length && s[i] !== "\n" && /\s/.test(s[i])) i++;
+    if (s[i] === "\n") return i;
+  }
   if (i >= s.length) return -1;
   const c = s[i];
   if (c === '"' || c === "'") {
@@ -104,9 +122,106 @@ function quotedSensitiveValueEnd(s, from) {
   return i + (m ? m[0].length : 0);
 }
 
+// 任意转义深度的 JSON 字符串内敏感键（深度 k 的引号前缀反斜杠串长为 2^k-1，同层开闭引号反斜杠数一致）：
+// 键头用 \1 反向引用限定同深度，值尾用线性扫描找「紧邻反斜杠数恰为 runLen 的引号」作闭合，
+// 避免正则回溯或把值内嵌套的更深引号误当闭合点，单层替换即可清除全部嵌套深度。
+// 行内闭合扫描（与 quoteCloseOnLine 同口径）：转义 JSON 字符串内的真实换行只能以 `\n` 两字符转义存在，
+// 若闭合引号落在起始行之后的真实换行后（`lineEnd` 由调用方单调缓存传入，不在此重复 indexOf 扫行尾），说明本行字符串未闭合，
+// 返回 -1 交调用方 fail-closed（未闭合顶层串止于行尾、破损容器内串 fail-closed 至当前文本尾）。反斜杠计数封顶 runLen+1，各段互不相交严格 O(n)。
+function escapedQuoteClose(s, from, runLen, lineEnd) {
+  let j = from;
+  while (j < lineEnd) {
+    const q = s.indexOf('"', j);
+    if (q < 0 || q >= lineEnd) return -1;
+    let k = 0;
+    for (let b = q - 1; b >= from && s[b] === "\\" && k <= runLen; b--) k++;
+    if (k === runLen) return q + 1;
+    j = q + 1;
+  }
+  return -1;
+}
+
+// 同深度转义 JSON 容器值 […]/{…} 的闭合终点：逐字符推进、遇同深度 `\"` 串与原文裸 `"` 串整体跳到闭合引号之后，
+// 仅统计字符串外的 [/{/]/}（字符串内的 ]/} 不干扰配平）。`lineEnd` 仅在遇到内串（`\"` 或裸 `"`）时按需惰性计算并缓存本行尾，
+// 反斜杠段与内串段互不相交跳过，整体严格 O(n)。fail-closed 边界（`redactOutbound` 只作用于 context 文本，`【待决问题】` 在外层拼接不受影响）：
+// 内串本行未闭合（跨真实换行破损的 `\"` 串或未闭合裸 `"` 串）、括号失配（`[` 遇 `}` 等结构已破损无可靠边界）、容器到 EOF 未闭合（stack 未清空）
+// 均 `return s.length` fail-closed 掩至当前文本尾（不漏同行残片与跨行秘密）；仅正常配平闭合精确返回闭括号后 `i + 1`。
+function escapedContainerEnd(s, from, runLen) {
+  const stack = [s[from] === "[" ? "]" : "}"];
+  let lineEnd = -1; // 惰性缓存：仅在遇到内串时计算；无内串容器零 indexOf("\n")，防无换行长行海量闭合容器 O(n²)
+  let i = from + 1;
+  while (i < s.length && stack.length > 0) {
+    const ch = s[i];
+    if (ch === "\\") {
+      let b = i;
+      while (b < s.length && s[b] === "\\") b++;
+      if (b - i === runLen && s[b] === '"') {
+        // `i` 每次仅跨当前行后缀到下一个 `\n`（`i = close` 不越 lineEnd、反斜杠段不含 `\n`），行内后续串命中缓存，整体严格 O(n)
+        if (lineEnd < b + 1) { const nl = s.indexOf("\n", b + 1); lineEnd = nl < 0 ? s.length : nl; }
+        const close = escapedQuoteClose(s, b + 1, runLen, lineEnd);
+        if (close < 0) return s.length;
+        i = close;
+      } else {
+        // 奇数个反斜杠（非本层 runLen）后的 `"` 在原文仍是转义引号，跳过硬串符本身；偶数反斜杠后的 `"` 为裸引号，交下一轮处理
+        i = (b - i) % 2 === 1 && s[b] === '"' ? b + 1 : b;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      // 原文裸 `"`（前导连续反斜杠为偶数个）：按原始行界扫描跳过整串（串内 `]`/`}` 不提前闭栈）；本行未闭合 fail-closed 至文本尾
+      if (lineEnd < i + 1) { const nl = s.indexOf("\n", i + 1); lineEnd = nl < 0 ? s.length : nl; }
+      let j = i + 1;
+      for (; j < lineEnd; j++) {
+        if (s[j] === "\\") { j++; continue; }
+        if (s[j] === '"') break;
+      }
+      if (j >= lineEnd) return s.length;
+      i = j + 1;
+      continue;
+    }
+    if (ch === "[") stack.push("]");
+    else if (ch === "{") stack.push("}");
+    else if (ch === "]" || ch === "}") {
+      if (stack[stack.length - 1] !== ch) return s.length;
+      stack.pop();
+      if (stack.length === 0) return i + 1;
+    }
+    i++;
+  }
+  return s.length;
+}
+
 function redactEscapedQuotedFields(text) {
-  ESCAPED_QUOTED_FIELD_RE.lastIndex = 0;
-  return String(text ?? "").replace(ESCAPED_QUOTED_FIELD_RE, '\\"$1\\":\\"***\\"');
+  const s = String(text ?? "");
+  const re = ESCAPED_FIELD_KEY_RE;
+  re.lastIndex = 0;
+  let out = "";
+  let last = 0;
+  let lineEnd = -1; // 跨匹配单调缓存行尾（start 非递减），避免单行海量敏感短串每次 indexOf("\n") 重扫行尾造成 O(n²)
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    const start = m.index + m[0].length;
+    const bs = m[1];
+    if (!/[:=＝：]/.test(m[3])) continue;
+    const rawKey = m[2];
+    const key = rawKey.includes("\\u")
+      ? rawKey.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      : rawKey;
+    if (!SENSITIVE_KEY_FULL_RE.test(key)) continue;
+    let end = -1;
+    if (s.startsWith(bs + '"', start)) {
+      if (lineEnd < start) { const nl = s.indexOf("\n", start); lineEnd = nl < 0 ? s.length : nl; }
+      end = escapedQuoteClose(s, start + bs.length + 1, bs.length, lineEnd);
+      // 本行字符串未闭合：fail-closed 止于起始行尾（与 quotedSensitiveValueEnd 未闭合分支一致），不越行吞下一行 keep
+      if (end < 0) end = lineEnd;
+    } else if (s[start] === "[" || s[start] === "{") {
+      end = escapedContainerEnd(s, start, bs.length);
+    }
+    if (end < 0) continue;
+    out += s.slice(last, m.index) + `${bs}"${rawKey}${bs}"` + ":" + `${bs}"***${bs}"`;
+    last = end;
+    re.lastIndex = end;
+  }
+  return out + s.slice(last);
 }
 
 function redactQuotedFields(text) {
@@ -125,6 +240,27 @@ function redactQuotedFields(text) {
   return out + s.slice(last);
 }
 
+// JSON 键内 \uXXXX 转义拼出敏感键名（如 "pass\u0077ord"）：仅解码键名匹配，值按完整区间掩码，原文其余部分不动。
+function redactUnicodeEscapedKeys(text) {
+  const s = String(text ?? "");
+  const re = JSON_UNICODE_KEY_RE;
+  re.lastIndex = 0;
+  let out = "";
+  let last = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    if (!m[1].includes("\\u")) continue;
+    const decoded = m[1].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    if (!SENSITIVE_KEY_FULL_RE.test(decoded)) continue;
+    const start = m.index + m[0].length;
+    const end = quotedSensitiveValueEnd(s, start, false);
+    if (end <= start) continue;
+    out += s.slice(last, m.index) + `"${m[1]}": *** `;
+    last = end;
+    re.lastIndex = end;
+  }
+  return out + s.slice(last);
+}
+
 // 未加引号的敏感键（含复数和 credential/signature/keys 形态）同样按完整值区间脱敏：支持容器值
 // （console.log 的 token: [ 'a', 'b' ] 不再只掩首元素）与查询参数边界（?token=x&keep=1 保留 keep）。
 function redactUnquotedFields(text) {
@@ -135,7 +271,16 @@ function redactUnquotedFields(text) {
   let last = 0;
   for (let m = re.exec(s); m; m = re.exec(s)) {
     const start = m.index + m[0].length;
-    const end = quotedSensitiveValueEnd(s, start);
+    const nl = s.indexOf("\n", start);
+    const lineVal = s.slice(start, nl < 0 ? s.length : nl);
+    const trimmedVal = lineVal.trimStart();
+    // 冒号后接中文自然语言问句题干（如 password：是否允许…？）不按凭据跳过脱敏；
+    // 等号赋值、无问句或含密钥片段的值一律掩码；cookie 键题干与下方 Cookie 规则同口径允许 cookie/http/https 短英文名词。
+    const sepText = m[0].slice(m[1].length);
+    const isCookieKey = /^(?:set[-_])?cookies?$/i.test(m[1]);
+    if (trimmedVal && !/^["'[{]/.test(trimmedVal) && !sepText.includes("=") && /[?？]/.test(lineVal)
+      && !lineVal.includes("=") && isNaturalLanguageProseValue(trimmedVal, isCookieKey)) continue;
+    const end = quotedSensitiveValueEnd(s, start, false);
     if (end <= start) continue;
     out += s.slice(last, m.index) + `${m[1]}: *** `;
     last = end;
@@ -187,25 +332,37 @@ function redactOutbound(text) {
   // redactSecrets 的通用键值/Authorization 规则走 maskValue（保留首 4 尾 2）且先于本层 Bearer 规则执行，
   // 会把 Bearer *** 与长口令截成首 4 尾 2 片段；外发给网关评委前先把口令类键值与 Bearer 整值全掩。
   // 引号包裹的 JSON/JS 键先按完整值区间替换为 `键: *** `（尾部空格作分隔，防随后 redactSecrets 的 \S+ 越过逗号吞后续字段）。
+  // 先做一次 NFKC 归一（长度在键匹配前已统一）：全角键名/全角＝/全角：归一为半角后走同一套敏感键规则，
+  // 中文正文与既有半角文本不受影响；label 展示与回映射共用 displayLabel 变换保持对称。
+  const src = String(text ?? "").normalize("NFKC");
   const pre = redactChinesePasswords(
     redactUnquotedFields(
-      redactQuotedFields(redactEscapedQuotedFields(text))
-        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer ***")
-        // Authorization 值可带任意 scheme（Basic/Digest/Negotiate/AWS4-HMAC-SHA256/ApiKey 等），
+      redactUnicodeEscapedKeys(redactQuotedFields(redactEscapedQuotedFields(src)))
+        .replace(/\bBearer\s+[^\s,;，。；"'<>]{6,}/gi, "Bearer ***")
+        // Digest 参数区的 response="..." 摘要凭据须在通用 Authorization 规则掩掉 scheme 词之前先掩（通用规则遇逗号即停，尾参 response 会漏掩）；
+        // 只改 response= 值本身，保留行内非凭据参数与后续 keep= 字段。
+        // 冒号前分隔符用 `(?:\s*["']\s*|\s*)` 替代 `\s*["']?\s*`（分支间互不产生歧义分割且与后者语言等价，
+        // 消除 `"Authorization" + 8万空格`（无冒号/无 Digest）时双 `\s*` 任意分配导致的 O(n²) ReDoS，实测 2174ms -> <5ms）。
+        .replace(/\b((?:proxy[-_])?authorization(?:\s*["']\s*|\s*)[:=＝：]\s*Digest\b[^\r\n]*)/gi, (seg) =>
+          seg.replace(/\b(response\s*=\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***"))
+        // Authorization / Proxy-Authorization 值可带任意 scheme（Basic/Digest/Negotiate/AWS4-HMAC-SHA256/ApiKey 等），
         // scheme 后的凭据 token 与值须一并整段掩码，不能因未知 scheme 名漏掩后面凭据。
-        .replace(/(authorization\s*[:=：]\s*)(?:(?:[A-Za-z][A-Za-z0-9_-]*)\s+)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；]+)/gi, "$1***")
+        .replace(/((?:proxy[-_])?authorization(?:\s*["']\s*|\s*)[:=＝：]\s*)(?:(?:[A-Za-z][A-Za-z0-9_-]*)\s+)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；]+)/gi, "$1***")
         // AWS SigV4 的 Credential/Signature 参数与 Cookie/Set-Cookie 值整段掩码（不允许保留首4尾2指纹）。
         .replace(/\b(Signature\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
         .replace(/\b(Credential\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***")
-        .replace(/\b((?:set[-_])?cookies?\s*[:=：]\s*)([^\r\n]*)/gi, (m, p, v) =>
-          p + maskCookieHeaderValue(v, /^set[-_]?cookies?/i.test(p))),
+        // Cookie 头值为 ASCII（% 编码）凭据；仅带问号的自然语言问句（无 =，英文词仅限 cookie/http/https）豁免掩码。
+        .replace(/\b((?:set[-_])?cookies?\s*[:=＝：]\s*)([^\r\n]*)/gi, (m, p, v) =>
+          (!v.includes("=") && /[?？]/.test(v) && isNaturalLanguageProseValue(v, true)) ? m : p + maskCookieHeaderValue(v, /^set[-_]?cookies?/i.test(p))),
     ),
   );
   return redactSecrets(pre)
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "***")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "***")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s]+)@/gi, "$1***:***@")
-    .replace(/([?&](?:(?:[A-Za-z0-9_.-]*[-_.])?(?:token|key|secret|signature|credential|password))(?:=|%3d))([^&\s"']+)/gi, "$1***");
+    // 负向后顾跳过 scheme 字符前缀内部位置：避免长无 :// 字母串在每个起点贪心匹配后逐字符回溯造成 O(n²)。
+    .replace(/(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s]+)@/gi, "$1***:***@")
+    // 末端 query/fragment 精掩与 memory-store 同源判定（支持嵌套下标、`;`/`%3B` 子段、`#` fragment 参数、不动点解码编码键与 `=`/`%3d`/`%253d` 等多层编码等号），敏感子段统一全 `***` 并保留前缀与非敏感子段。
+    .replace(/[?&#]([^\s"'&#]+)/g, (m, param) => `${m[0]}${redactQueryParamSegments(param, () => "***")}`);
 }
 
 // 压平换行/控制字符：防止评委 reason/answer 或上游错误文本伪造 tool error 中的新行/伪系统指令。
@@ -316,7 +473,8 @@ function buildDecisionContext(list, limit = MAX_CONTEXT_CHARS) {
       out = clipTextTail(out, limit);
     }
   }
-  return redactOutbound(out);
+  // add() 已逐行先脱敏再截断；此处不再重复全量脱敏（外发前 buildDecisionPrompt 对 context 仍有一次整段脱敏兜底）。
+  return out;
 }
 
 // prompt 展示用脱敏 label（questionBlock 展示与 parseJudgeDecision 回映射共用同一变换，保证逐字一致）。
@@ -742,8 +900,9 @@ async function AutoDecideImpl(ctx: any = {}, options: any = {}) {
         // 命中前已重读消息并完成 single 与模型计划解析——杜绝会话切到非网关 single、换钉扎模型或改裁决配置后
         // 仍抛旧多模型裁决，也杜绝空 sessionID 跨会话共用缓存。
         const canCache = Boolean(sessionID && judgeCall && routeKey);
+        // 缓存键用 SHA-256 摘要而非内联原始 questions JSON：Map 键不滞留未脱敏题干/label 凭据，且保持精确无碰撞语义。
         const cacheKey = canCache
-          ? JSON.stringify([sessionID, routeKey, context, questions.map((q) => [q.question, q.header, q.options.map((o) => [o.label, o.description]), q.multiple, q.default])])
+          ? createHash("sha256").update(JSON.stringify([sessionID, routeKey, context, questions])).digest("hex")
           : "";
         if (canCache) {
           const hit = cache.get(cacheKey);

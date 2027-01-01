@@ -582,6 +582,235 @@ function section(md, name) {
   const p9 = X.redactSecrets("digest d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 in log");
   t("≥32 连续 hex 掩码（前 4 后 2）", p9.includes("d7a8***") && !p9.includes("37c9e592"));
 
+  // 2026-12-31 B 路复审（memory-store 侧）回归：五段 JWE / 未闭合与小写 PEM / 数组 query 键 / 邮箱规则 ReDoS / 中文问句保护
+  const jwe1 = X.redactSecrets("jwe eyJhbGciOiJFQUNIIn0.CIPHERPARTSECRET123456.TAGPARTSECRET654321 end");
+  t("五段 JWE 整串掩码（密文与 tag 段不漏）", jwe1.includes("eyJ***") && !jwe1.includes("CIPHERPART") && !jwe1.includes("TAGPART"));
+  const pemTrunc = X.redactSecrets("trunc\n-----BEGIN EC PRIVATE KEY-----\nMIIECPemBase64Body123456\nkeep tail line");
+  t("未闭合（截断）PEM 掩码且保后续非 base64 行", pemTrunc.includes("***private-key***") && !pemTrunc.includes("MIIECPem") && pemTrunc.includes("keep tail line"));
+  const pemLower = X.redactSecrets("-----begin rsa private key-----\nmiielowercasebase64body123\n-----end rsa private key-----");
+  t("小写 PEM 头尾同样整段掩码", pemLower.includes("***private-key***") && !pemLower.includes("miielowercase"));
+  const arrQ = X.redactSecrets("GET /x?token[0]=QUERYARRVAL123456&keep=KEEPQUERY");
+  t("URL query 数组键名 token[0] 值掩码", !arrQ.includes("QUERYARRVAL123456") && arrQ.includes("KEEPQUERY"));
+  const tR0 = performance.now();
+  // 分隔符用 ';' 保证 key 前有 \b（否则长串本身被 hex 规则折叠后与 key 粘连失去词界），长 'a' 前缀专测邮箱正则回溯
+  const emailPerf = X.redactSecrets("a".repeat(80000) + ";token=REDOS_MAIL_SECRET_123");
+  const emailMs = performance.now() - tR0;
+  t("邮箱掩码规则线性复杂度：8 万无 @ 长字母串 + token 赋值 <1500ms 且口令掩码", emailMs < 1500 && !emailPerf.includes("REDOS_MAIL_SECRET_123"));
+  const prosePw = X.redactSecrets("password：是否允许临时放宽权限？");
+  t("中文问句口令行不被通用键值规则吞掉题干", prosePw.includes("是否允许临时放宽权限") &&
+    X.redactSecrets("password: 是否允许临时放宽权限?").includes("是否允许临时放宽权限"));
+  // 层3 dual_review 必修③回归：问句/标点/汉字豁免不得被真实凭据借用绕过
+  const pwBypassSamples = [
+    ["password: sk-abc123？", "sk-abc123"],
+    ["token: sk-abc123！速记", "sk-abc123"],
+    ["token: hunter2secure！速记", "hunter2secure"],
+    ["token: hunter2secure?", "hunter2secure"],
+    ["password=是否允许临时放宽权限？", "是否允许临时放宽权限"],
+    ["password: 中文密码", "中文密码"],
+    ["password:\n中文密码999", "中文密码999"],
+    ["password: 这是一个中文长口令123456？", "这是一个中文长口令123456"],
+    ["password:\n这是中文密码correcthorse？", "correcthorse"],
+    ["token: 请速记我的密码huntersecret好吗？", "huntersecret"],
+    ["password: 请速记我的密码my-secret-pass？", "my-secret-pass"],
+    ["password：中文密码很长但没有数字", "中文密码很长但没有数字"],
+    ["password：hunter2secure", "hunter2secure"],
+    ["token＝correcthorsebattery", "correcthorsebattery"],
+    ["password：这是中文密码correcthorse？", "correcthorse"],
+  ];
+  const pwBypassOk = pwBypassSamples.every(([s, sec]) => {
+    const r = X.redactSecrets(s);
+    return !r.includes(sec) && r.includes("***");
+  });
+  t("键值题干豁免不被 sk-/字母数字口令/汉字口令/等号赋值/感叹号伪装绕过", pwBypassOk);
+
+  // 2026-12-31 第十二轮审查回归：复合前缀键、query 复合键、Basic/Digest 凭据参数不泄漏且不误伤近似名/英文散文；
+  // 键后 8 万空格分隔符不触发 \s* 与可重叠字符类量词嵌套 O(n²) ReDoS（修复前实测约 2.9s）。
+  const compoundCases12 = [
+    ["client_secret=csmemorysecret123456", "csmemorysecret123456"],
+    ["refresh_token=rtmemorysecret123456", "rtmemorysecret123456"],
+    ["db_password: dbpwmemorysecret123", "dbpwmemorysecret123"],
+    ["api_token=apitokensecret777", "apitokensecret777"],
+    ["set Authorization: Basic dXNlcjpwYXNzd29yZA== here", "dXNlcjpwYXNzd29yZA"],
+    ['Authorization: Digest username="admin", response="deadbeefcafe1234"', "deadbeefcafe1234"],
+    ['AUTHORIZATION: DIGEST response="UPPERDIGESTSECRET999"', "UPPERDIGESTSECRET999"],
+    ["GET /cb?client_secret=querycssecret123&x=1", "querycssecret123"],
+    ["GET /cb?client_secret%3dencclientsec999", "encclientsec999"],
+    ["GET /cb?apikey=nounderapikeysecret777&x=1", "nounderapikeysecret777"],
+  ];
+  t("复合前缀键/query 复合键/Basic 凭据体/Digest response 外发与入库脱敏全掩",
+    compoundCases12.every(([s, sec]) => { const r = X.redactSecrets(s); return !r.includes(sec) && r.includes("***"); }));
+  t("复合键收窄不误伤 monkey/tokenizer/英文 tokens 散文且保留中文口令题干",
+    X.redactSecrets("monkey=businessvalue") === "monkey=businessvalue" &&
+    X.redactSecrets("tokenizer=foo") === "tokenizer=foo" &&
+    X.redactSecrets("exact hash with unique tokens omega zeta") === "exact hash with unique tokens omega zeta" &&
+    X.redactSecrets("password：是否允许临时放宽权限？").includes("是否允许临时放宽权限"));
+  const spacedEqCases = [
+    ["password = spacedeqsecret111", "spacedeqsecret111"],
+    ["password   =   spacedeqsecret222", "spacedeqsecret222"],
+    ["api_key = spacedeqsecret333", "spacedeqsecret333"],
+    ["token\t=\tspacedeqsecret444", "spacedeqsecret444"],
+    ["?token[" + "z".repeat(200) + "]=zzIDXVAL987654", "zzIDXVAL987654"],
+    ["?token%5B" + "z".repeat(200) + "%5D=zzIDXVAL987655", "zzIDXVAL987655"],
+  ];
+  t("等号两侧带空格分隔与超 64 字符 query 数组下标不漏掩（防纯空格分支先吞空格把 = 当值/下标限长截断）",
+    spacedEqCases.every(([s, sec]) => { const r = X.redactSecrets(s); return !r.includes(sec) && r.includes("***"); }));
+  {
+    const tC0 = performance.now();
+    const sp = X.redactSecrets("password" + " ".repeat(80000));
+    const authSp = X.redactSecrets("Authorization:" + " ".repeat(200000));
+    const dash = X.redactSecrets("-".repeat(80000) + "x");
+    const comp = X.redactSecrets("a".repeat(80000) + ";client_secret=REDOSCS999888");
+    const arrBomb = X.redactSecrets("?token[".repeat(12000));
+    const arrBombPct = X.redactSecrets("?token%5B".repeat(12000));
+    const eqSp = X.redactSecrets("password=" + " ".repeat(80000));
+    const eqSp2 = X.redactSecrets("password" + " =".repeat(20000));
+    const elMs = performance.now() - tC0;
+    t("脱敏键后长空格/Authorization 空白/query 无闭合数组下标风暴线性复杂度 <1500ms 且复合键口令仍掩码",
+      elMs < 1500 && !comp.includes("REDOSCS999888") && sp.length === 80008 && dash.length === 80001 &&
+      authSp.length >= 200000 - 2 && arrBomb.length === "?token[".length * 12000 &&
+      arrBombPct.length === "?token%5B".length * 12000 && eqSp.length >= 80000 - 2 && eqSp2.length > 0);
+  }
+
+  // 2026-12-31 第六轮双向审查回归：query 嵌套下标/百分号编码键名与 %3D 旁路、引号口令值半掩与未闭合止行尾、逐段扫描严格线性
+  const r6QueryCases = [
+    ["?token[a[b]]=zzQVAL111&keep=QR1", "zzQVAL111"],
+    ["?token%5Ba%5Bb%5D=zzQVAL222&keep=QR2", "zzQVAL222"],
+    ["?%74oken=zzQVAL333&keep=QR3", "zzQVAL333"],
+    ["?%61pi_key[a]=zzAPIK555&keep=QR4", "zzAPIK555"],
+    ["?token[a]%3DzzUPPERD666&keep=QR5", "zzUPPERD666"],
+    ["GET /x?token[a[b]]%3dzzLOWERD777&keep=QR6", "zzLOWERD777"],
+  ];
+  t("query 嵌套下标/编码键名/大小写 %3d 全掩且保留后续 &keep 非敏感参数",
+    r6QueryCases.every(([s, sec]) => { const r = X.redactSecrets(s); return !r.includes(sec) && r.includes("***"); }) &&
+    r6QueryCases.every(([s], i) => X.redactSecrets(s).includes("keep=QR" + (i + 1))) &&
+    X.redactSecrets("GET /x?monkey[a[b]]=keepbiz1&tokenizer=keepbiz2").includes("keepbiz1") &&
+    X.redactSecrets("GET /x?monkey[a[b]]=keepbiz1&tokenizer=keepbiz2").includes("keepbiz2"));
+  const r6QuotedCases = [
+    ['password = "pwordpartA pwordpartB"', ["pwordpartA", "pwordpartB"]],
+    ["password: 'sec part oneC'", ["sec part", "oneC"]],
+    ['client_secret="partDpartE partFpartG"', ["partDpartE", "partFpartG"]],
+    ['password = "unclosedA unclosedB\nkeep="KEEPNEXTQ"', ["unclosedA", "unclosedB"]],
+    ['password="ab\\"cd ef"', ["cd", "ef"]],
+    ["password: secret123?", ["secret123"]],
+  ];
+  t("引号口令值整串掩码（含未闭合止行尾与内层转义引号）且不误吞下一行非敏感字段",
+    r6QuotedCases.every(([s, parts]) => { const r = X.redactSecrets(s); return parts.every((x) => !r.includes(x)) && r.includes("***"); }) &&
+    X.redactSecrets('password = "unclosedA unclosedB\nkeep="KEEPNEXTQ"').includes('keep="KEEPNEXTQ"'));
+  {
+    const tQ0 = performance.now();
+    const nestS = X.redactSecrets("?token[a".repeat(30000));
+    const pct3S = X.redactSecrets("?token%3".repeat(30000));
+    const ampS = X.redactSecrets("&".repeat(200000));
+    const qLine = X.redactSecrets('password=' + " ".repeat(80000) + '"unclosedX unclosedY\nnextkeep');
+    const qMs = performance.now() - tQ0;
+    t("query 嵌套/编码定界符风暴与未闭合引号长空白严格线性 <1500ms 且原串长度不变/无明文残留",
+      qMs < 1500 && nestS.length === "?token[a".length * 30000 && pct3S.length === "?token%3".length * 30000 &&
+      ampS.length === 200000 && !qLine.includes("unclosedX") && !qLine.includes("unclosedY") && qLine.includes("nextkeep"));
+  }
+
+  // 第 6 轮裁决必修②③（memory-store 侧）：`;` 参数分隔子段与多重百分号编码键名/下标；非敏感子段不动且线性
+  {
+    const onceK = "token".replace(/^t/, "%74");
+    const twiceK = encodeURIComponent(onceK);
+    const thriceK = encodeURIComponent(twiceK);
+    const semiCases = [
+      // 裸 `token=` 键值规则（先行于 query 规则）会以 `\S+` 吞掉 `&keep=...`（冻结顺序，见上方 p3 注释），仅要求口令明文消失
+      ["?x=1;token=zzSEMIVAL111&keep=SM1", "zzSEMIVAL111", null],
+      ["?x=1;signature=zzSEMIVAL222;z=3&keep=SM2", "zzSEMIVAL222", "keep=SM2"],
+      ["?x=1;client_secret%3dzzSEMIVAL333;other=1", "zzSEMIVAL333", "other=1"],
+      ["?x=1;token%5Ba%5D=zzSEMIVAL444&keep=SM4", "zzSEMIVAL444", "keep=SM4"],
+      [`?${twiceK}=zzDBLVAL555&keep=DK5`, "zzDBLVAL555", "keep=DK5"],
+      [`?${thriceK}=zzTRLVAL666&keep=TK6`, "zzTRLVAL666", "keep=TK6"],
+      ["?token%255Bx%255D=zzDBLBRA777&keep=BK7", "zzDBLBRA777", "keep=BK7"],
+      ["?api.key=zzAPIKEY888&keep=AK8", "zzAPIKEY888", "keep=AK8"],
+    ];
+    t("query 分号子段（含 signature 等裸规则未覆盖键）与二/三重编码键名/下标全掩且保留非敏感段",
+      semiCases.every(([s, sec, keep]) => { const r = X.redactSecrets(s); return !r.includes(sec) && r.includes("***") && (!keep || r.includes(keep)); }) &&
+      X.redactSecrets("?x=1;signature=zzSEMIVAL222;z=3&keep=SM2").includes("z=3") &&
+      X.redactSecrets("https://example.com/cb?a=1;b=2;monkey=3").includes("?a=1;b=2;monkey=3"));
+    const tS0 = performance.now();
+    const sSemi = X.redactSecrets("https://example.com/cb?x=1;" + "a=b;".repeat(30000) + "signature=zzSTORMSEMI888");
+    const sEnc = X.redactSecrets("https://example.com/cb?" + "%25".repeat(30000) + "token=zzSTORMENC888");
+    const sPlain = X.redactSecrets("?" + "a=1;".repeat(50000));
+    const sMs = performance.now() - tS0;
+    t("query 分号子段与超多层 %25 前缀风暴严格线性 <1500ms（非敏感段长度不变、秘密明文消失）",
+      sMs < 1500 && !sSemi.includes("zzSTORMSEMI888") && !sEnc.includes("zzSTORMENC888") &&
+      sPlain.length === 1 + 4 * 50000);
+
+    // 第 7 轮裁决必修②③（memory-store 侧）：编码分号 %3B/%3b、`#` fragment 参数、四重及更深编码键
+    let deepK = "%74oken";
+    for (let i = 0; i < 7; i++) deepK = encodeURIComponent(deepK);
+    const r7q = [
+      ["?x=1%3Btoken=zzENCSEMI001&keep=ES1", "zzENCSEMI001", null], // 裸复合键规则（3Btoken）先行且 \S+ 吞 &keep（冻结顺序），此处验秘密不泄漏
+      ["?x=1%3bclient_secret=zzENCSEMI002&keep=ES2", "zzENCSEMI002", null], // 裸 client_secret 规则先行吞 &keep（冻结顺序）
+      ["?x=1#signature=zzFRAGMS003&x=2", "zzFRAGMS003", "x=2"], // `signature` 无裸键规则，专验 `#` 外层分段
+      ["?x=1#access_token=zzFRAGAT004&keep=AT4", "zzFRAGAT004", null], // 裸 access_token 规则先行吞 &keep（冻结顺序）
+      ["?x=1%3Btoken[a]=zzENCSEMI005&keep=ES5", "zzENCSEMI005", "keep=ES5"], // 下标键不经裸规则，专验 %3B 分段保留非敏感子段
+      ["?x=1#token[a]=zzFRAGAT006&keep=AT6", "zzFRAGAT006", "keep=AT6"], // 下标键不经裸规则，专验 # 分段保留非敏感子段
+      ["?x=1%3Bsignature=zzENCSEMI010&keep=ES10", "zzENCSEMI010", "keep=ES10"], // signature 无裸规则，显式验证 %3B 分段后保留 &keep
+      ["?%25252574oken=zzENCODE4X777&keep=KE4", "zzENCODE4X777", "keep=KE4"],
+      [`?${deepK}=zzENCODE10X888&keep=KE8`, "zzENCODE10X888", "keep=KE8"],
+    ];
+    t("query 编码分号 %3B、`#` fragment 参数与 4/10 重编码键全掩（非裸规则键保留非敏感段与 # 非敏感 fragment）",
+      r7q.every(([s, sec, keep]) => { const r = X.redactSecrets(s); return !r.includes(sec) && r.includes("***") && (!keep || r.includes(keep)); }) &&
+      (await import(pathToFileURL(path.join(ROOT, "lib", "memory-store.ts")).href)).redactQueryParamSegments("x=1%3Btoken=zzSUBSEG111%3bsignature=zzSUBSEG222", X.maskValue) === "x=1%3Btoken=zzSU***11%3bsignature=zzSU***22" &&
+      X.redactSecrets("https://example.com/a?x=1#section-1").includes("#section-1") &&
+      X.redactSecrets("?x=1%3By=2").includes("?x=1%3By=2"));
+    const tR7 = performance.now();
+    const sPctSemi = X.redactSecrets("?" + "a=1%3B".repeat(30000));
+    const sPctEnc = X.redactSecrets("?x=1" + "%3B".repeat(30000) + "signature=zzSTORMSEMI999");
+    const sMs7 = performance.now() - tR7;
+    t("query %3B 分隔风暴严格线性 <1500ms 且非敏感原串长度不变",
+      sMs7 < 1500 && sPctSemi.length === 1 + 6 * 30000 && !sPctEnc.includes("zzSTORMSEMI999"));
+
+    // 第 8 轮复审必修②（memory-store 侧）：`=` 本身的多层百分号编码（%3D / %253D / %25253D，含 %253d 小写）与多层编码键组合
+    const eqCases = [
+      ["?token%253DzzENCODEQ0201&keep=EQ1", "zzENCODEQ0201", "keep=EQ1"],
+      ["?token%253dzzENCODEQ0202&keep=EQ2", "zzENCODEQ0202", "keep=EQ2"],
+      ["?signature%253DzzENCODEQ0203&keep=EQ3", "zzENCODEQ0203", "keep=EQ3"],
+      ["?token%25253DzzENCODEQ0204&keep=EQ4", "zzENCODEQ0204", "keep=EQ4"],
+      ["?%2574oken%253DzzENCODEQ0205&keep=EQ5", "zzENCODEQ0205", "keep=EQ5"],
+      ["?x=1%3Btoken%253DzzENCODEQ0206&keep=EQ6", "zzENCODEQ0206", "keep=EQ6"],
+      ["?x=1#signature%253DzzENCODEQ0207&keep=EQ7", "zzENCODEQ0207", "keep=EQ7"],
+    ];
+    t("query 多层编码等号（%253D/%253d/%25253D）与编码键组合全掩且非敏感子段保留",
+      eqCases.every(([s, sec, keep]) => { const r = X.redactSecrets(s); return !r.includes(sec) && r.includes("***") && r.includes(keep); }) &&
+      (await import(pathToFileURL(path.join(ROOT, "lib", "memory-store.ts")).href)).redactQueryParamSegments("token%253DzzSUBEQ111%3Bsignature%25253DzzSUBEQ222", X.maskValue) === "token%253DzzSU***11%3Bsignature%25253DzzSU***22" &&
+      X.redactSecrets("?keep%253DVAL777").includes("?keep%253DVAL777") &&
+      X.redactSecrets("?token%253D") === "?token%253D");
+    // 第 9 轮复审必修①：键名残缺/非法 % 编码（decodeURIComponent 抛错）fail-closed 掩值，杜绝 `token%=` 形态漏掩
+    const malformedCases = [
+      ["?token%=zzMALFORMEDP901&keep=MK1", "zzMALFORMEDP901", "keep=MK1"],
+      ["?token%25=zzMALFORMEDP902&keep=MK2", "zzMALFORMEDP902", "keep=MK2"],
+      ["?token%2525=zzMALFORMEDP903&keep=MK3", "zzMALFORMEDP903", "keep=MK3"],
+      ["?x=1%3Btoken%=zzMALFORMEDP904", "zzMALFORMEDP904", null],
+      ["?x=1#signature%=zzMALFORMEDP905&keep=MK5", "zzMALFORMEDP905", "keep=MK5"],
+      ["?token%G1=zzMALFORMEDP906&keep=MK6", "zzMALFORMEDP906", "keep=MK6"],
+      ["?password%E0%A4%A=zzMALFORMEDP907&keep=MK7", "zzMALFORMEDP907", "keep=MK7"],
+    ];
+    const segDirect = (await import(pathToFileURL(path.join(ROOT, "lib", "memory-store.ts")).href)).redactQueryParamSegments;
+    const tMal0 = performance.now();
+    const malStorm = X.redactSecrets("?" + "a%=1;".repeat(30000) + "token%=zzMALSTORM999");
+    const malMs = performance.now() - tMal0;
+    t("query 键名残缺/非法 % 编码 fail-closed 掩值且保留 &keep 与非敏感值，风暴 <1500ms",
+      malformedCases.every(([s, sec, keep]) => {
+        const r = X.redactSecrets(s);
+        return !r.includes(sec) && r.includes("***") && (!keep || r.includes(keep));
+      }) &&
+      segDirect("token%=zzDIRECTMAL901", () => "***") === "token%=***" &&
+      segDirect("token%25=zzDIRECTMAL902", () => "***") === "token%25=***" &&
+      X.redactSecrets("?discount=50%25&keep=OKVAL").includes("?discount=50%25&keep=OKVAL") &&
+      malMs < 1500 && !malStorm.includes("zzMALSTORM999"));
+    const stormEqParam = "token%" + "25".repeat(20000) + "3DzzSTORMEQSEP999"; // 2 万层编码 `=`
+    const stormEqNoSep = ("a%" + "25".repeat(15) + "g").repeat(5000); // 大量 `25` 游程但无 `3D` 收尾（非分隔符；单段 hex 30 位避开冻结 ≥32 hex 摘要规则）
+    const tEq = performance.now();
+    const sStormEq = X.redactSecrets("?" + stormEqParam);
+    const sStormEqNo = X.redactSecrets("?" + stormEqNoSep);
+    const msEq = performance.now() - tEq;
+    t("query 2 万层编码等号与海量 25 游程非分隔符扫描严格线性 <1500ms",
+      msEq < 1500 && !sStormEq.includes("zzSTORMEQSEP999") && sStormEqNo === "?" + stormEqNoSep);
+  }
+
   // ④-c 顺序：lint reject 不落库；强化优先于新增
   const rj = X.addWithPipeline([], { text: "短", tags: [], date: null, source: "agent" }, NOW);
   t("lint reject 不写库", rj.action === "rejected" && rj.violations.some((v) => v.sev === "reject"));

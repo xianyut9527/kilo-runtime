@@ -177,6 +177,16 @@ try {
       positiveTimeoutMs(NaN, 7) === 7 && positiveTimeoutMs(-1, 7) === 7 && positiveTimeoutMs(0, 7) === 7 &&
       Number.isFinite(bad.timeoutMs) && bad.timeoutMs > 0 && Number.isFinite(bad.idleMs) && bad.idleMs > 0;
   });
+  t("positiveTimeoutMs / timeoutsOf: 拒绝 0x/0b/0o/指数/小数字符串与小数 number，接受十进制整数字符串", () => {
+    const { positiveTimeoutMs, timeoutsOf } = hxMod;
+    const strictOk = positiveTimeoutMs(" 180000 ", 7) === 180000 && positiveTimeoutMs(180000, 7) === 180000;
+    const strictReject = ["0x10", "0b10", "0o10", "1e3", "180.5", "", "   ", 180.5, "1_000"]
+      .every((v) => positiveTimeoutMs(v, 7) === 7);
+    const idleFallback = timeoutsOf({ sseIdleTimeoutMs: "0x10", chunkTimeout: 5000 }).idleMs === 5000 &&
+      timeoutsOf({ sseIdleTimeoutMs: "1e5", chunkTimeout: 5000 }).idleMs === 5000 &&
+      timeoutsOf({ sseIdleTimeoutMs: 180.5, chunkTimeout: 5000 }).idleMs === 5000;
+    return strictOk && strictReject && idleFallback;
+  });
   t("timeoutsOf: sseIdleTimeoutMs 优先于旧键 chunkTimeout，非法值（含 boolean/数组）回退旧键再回兜底", () => {
     const { timeoutsOf, FALLBACK_CHUNK_TIMEOUT_MS } = hxMod;
     return timeoutsOf({ sseIdleTimeoutMs: 180000, chunkTimeout: 5000 }).idleMs === 180000 &&

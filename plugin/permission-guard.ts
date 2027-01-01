@@ -11,7 +11,7 @@ const DANGER_WORDS = String.raw`format|mkfs|diskpart|Invoke-Expression|iex|Forma
 // 可重复 wrapper 链（r5 补 Start-Process 载体）：无副作用启动器 + shell 解释器
 // （cmd/sh/pwsh 等的 `-c`/`/c`/`-Command` payload 落回命令位受检）+ 控制流关键字
 // （then/do/else/elif，`if x; then format`）。Start-Process 的目标可执行名同样落回命令位。
-const WRAPPERS = String.raw`sudo|command|exec|nohup|env|nice|doas|timeout|xargs|stdbuf|runas|setsid|time|eval|cmd|sh|bash|dash|zsh|ksh|csh|pwsh|powershell|then|do|else|elif|Start-Process`;
+const WRAPPERS = String.raw`sudo|command|exec|nohup|env|nice|doas|timeout|xargs|stdbuf|runas|setsid|time|eval|cmd|sh|bash|dash|zsh|ksh|csh|pwsh|powershell|then|do|else|elif|Start-Process|saps|start`;
 // 命令位锚点：行首或 shell 分隔符（;/&/|/反引号/换行/括号/花括号）之后才算「一条命令的起头」，
 // 再可选跳过 wrapper 链 / 旗标 / K=V 赋值 / 纯数字位置参数（`timeout 5`）。
 // 2026-09-29 r5 ReDoS 修复：旗标「值」与赋值/数字/wrapper 三类 token 存在双重分解
@@ -43,9 +43,10 @@ const PATH_PREFIX = String.raw`(?:[A-Za-z]:)?(?:[^\s;&|()<>\x60{}"']*[\\/])?`;
 // （`format>nul`、`format|more`、`format;rm`、`iex(...)` 等无空白直连同构形态），
 // 用于把 format 与只读 Format-Table（后接 `-`）区分开。
 const CMD_END = "(?=[\\s|<>&/;()`]|$)";
-// 统一构造：命令位锚定 + 可选引号 + 可选路径前缀 + 命令名（+ 可选结束前瞻）。
-// 引号前缀让 `sh -c "format C:"` 这类引号包裹的 payload（未被 flag 值吞掉的）落回命令位受检。
-const winCmd = (name, end = "") => new RegExp(CMD_START + String.raw`["']?` + PATH_PREFIX + name + end, "i");
+// 统一构造：命令位锚定 + 可选开引号 + 可选路径前缀 + 命令名 + 可选闭引号（+ 可选结束前瞻）。
+// 引号前缀让 `sh -c "format C:"` 这类引号包裹的 payload（未被 flag 值吞掉的）落回命令位受检；
+// 可选闭引号覆盖 `& 'C:\Windows\System32\format.com' C:` / `& "shutdown.exe" /s` / `Start-Process -FilePath '...\format.com'`。
+const winCmd = (name, end = "") => new RegExp(CMD_START + String.raw`["']?` + PATH_PREFIX + name + String.raw`["']?` + end, "i");
 
 const DENY_BASH = [
   // git 家族（r5 补旗标链）：`git -C repo push --force`/`git --git-dir=x reset --hard` 这类
@@ -222,18 +223,21 @@ const WRITE_CMD = [
   // gawk 带内置 inplace 扩展支持 `gawk -i inplace`；mawk 无 -i 原地选项故不收。
   /\bg?awk(?:\.exe)?\b[^\n]*\s-i\s*inplace\b/i,
   /(?<!\.)\b(tee|truncate|dd)\b/i,
-  /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|write_text|write_bytes|createWriteStream|copyFile(?:Sync)?|cpSync|(?<![\w.])unlink(?:Sync)?\s*\(|(?:fs(?:\.promises)?|fsPromises?|fsp|require\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\))\s*(?:\.\s*promises)?\s*\.\s*unlink(?:Sync)?\s*\(|\.rm\s*\(|rmSync\s*\(|rmdir(?:Sync)?\s*\(|(?:(?<![.\w$])f?truncate(?:Sync)?\s*\(|(?:require\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\)\s*(?:\.\s*promises)?|(?:node:)?fs(?:\.promises)?|fsPromises?|fsp|promises|f)\s*\.\s*(?:truncate|ftruncate)(?:Sync)?\s*\()|rename(?:Sync)?\s*\(|(?<![A-Za-z])remove\s*\(|os\.(?:unlink|rename|replace|rmdir|remove|truncate)\s*\(|shutil\.(?:rmtree|copy\w*|move)\s*\(|open(?:Sync)?\s*\([^)\n]*,\s*(?:\w+\s*=\s*)?['"](?:[wax]|r\+)|os\.open\s*\([^)\n]*O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)|Set-Content|Out-File|Add-Content|>)/i,
+  /\b(node|deno|bun|python3?|pwsh|powershell)\b[^\n]*(writeFileSyn?c?|writeFile|appendFile|write_text|write_bytes|createWriteStream|copyFile(?:Sync)?|cpSync|(?<![\w.])unlink(?:Sync)?\s*\(|(?:fs(?:\.promises)?|fsPromises?|fsp|require\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\))\s*(?:\.\s*promises)?\s*\.\s*unlink(?:Sync)?\s*\(|\.rm\s*\(|rmSync\s*\(|rmdir(?:Sync)?\s*\(|(?:(?<![.\w$])f?truncate(?:Sync)?\s*\(|(?:require\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\)\s*(?:\.\s*promises)?|(?:node:)?fs(?:\.promises)?|fsPromises?|fsp|promises|f)\s*\.\s*(?:truncate|ftruncate)(?:Sync)?\s*\()|rename(?:Sync)?\s*\(|(?<![A-Za-z])remove\s*\(|os\.(?:unlink|rename|replace|rmdir|remove|truncate)\s*\(|shutil\.(?:rmtree|copy\w*|move)\s*\(|(?<!::\s*)open(?:Sync)?\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,\s*(?:\w+\s*=\s*)?(?:['"](?:[wax]|r\+|rs\+)|\+?(?:[1-9](?:_?\d)*|0[xX](?![0_]*\b)_?[0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB](?![0_]*\b)_?[01](?:_?[01])*|0[oO](?![0_]*\b)_?[0-7](?:_?[0-7])*)\b|(?:[\w$]+\.)?constants\.O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b)|os\.open\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,[^)\n]*O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)|Set-Content|Out-File|Add-Content|>)/i,
   // Python pathlib.Path 直接内联调用改写；变量/导入别名与赋值链统一由 pythonPathAliasWrite 按语句级绑定精确判定
   // （避免旧 [^\n]*? 跨语句跳过 p='ab' 重赋值或 Path(...).read_text() 造成字符串 replace 误判）。
   /\bpython3?\b[^\n]*\bPath\s*\([^)\n]*\)\s*\.\s*(?:replace|rename|unlink|rmdir|touch)\s*\(/i,
   // Python pathlib.Path.open 写模式（'w'/'a'/'x'/'r+'；只读 'r' 放行）。
   /\bpython3?\b[^\n]*\bPath\s*\([^)\n]*\)\s*\.\s*open\s*\(\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)/i,
   // Ruby File/IO/FileUtils 写入（限定 ruby 命令行，避免普通文本中的 File./IO.write 误判）。
-  /\bruby(?:\.exe)?\b[^\n]*(?:File\.(?:write|binwrite|delete|unlink|truncate|rename)|IO\.write|FileUtils\.(?:rm\w*|cp\w*|mv|move|install|remove\w*|ln_s?|touch|mkdir\w*)|File\.open\s*\([^)\n]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wa+]|File\.new\s*\([^)\n]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wa+])/i,
+  /\bruby(?:\.exe)?\b[^\n]*(?:File\.(?:write|binwrite|delete|unlink|truncate|rename)|IO\.write|FileUtils\.(?:rm\w*|cp\w*|mv|move|install|remove\w*|ln_s?|touch|mkdir\w*)|File\.open\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,\s*(?:mode\s*[:=]\s*)?['"][^'"]*[wa+]|File\.new\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,\s*(?:mode\s*[:=]\s*)?['"][^'"]*[wa+])/i,
   /\b(rm|mv|cp|copy|move|ren|touch|del|erase|chmod|attrib|icacls|remove-item|move-item|copy-item|rename-item|new-item|set-content|out-file|add-content|clear-content|sc|ri|xcopy|robocopy|rsync|scp)\b/i,
   // PowerShell 写别名（ni/ac/clc/cpi/mi/rni）在下方按命令位 token 判定，散文中的 ni/ac 等单词不触发。
   />>?(?!\s*&)\s*\S/,
   /\b(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines|Bytes))\s*\(|::\s*(?:Delete|Move|Copy|Replace|OpenWrite)\s*\(|\bExport-(?:Clixml|Csv)\b|\bfind\b[^\n]*\s-delete\b/i,
+  // .NET 其余落盘/改写 API：File.Create/CreateText/AppendText 必写；File.Open 二参仅收写模式（保留 'Open'/'Read' 只读组合放行），
+  // 三参重载第三参为 Write/ReadWrite 即判写（第三参显式 Read 仍放行）；类型前缀支持 `[IO.FileMode]::Create` 与普通 `FileMode::Create`。
+  /::\s*(?:Create|AppendText|CreateText)\s*\(|::\s*Open\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,\s*(?:\[[\w.]+\]::|[\w.]+::)?['"]?(?:Create|CreateNew|OpenOrCreate|Truncate|Append)\b|::\s*Open\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,\s*(?:\[[\w.]+\]::|[\w.]+::)?(?:\[(?:int|long|int32|int64|System\.Int32|System\.Int64)\]\s*)?['"]?(?:0[xX]0*[12456]|[12456])\b|::\s*Open\s*\((?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,(?:[^(),'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\((?:[^()'"\n]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")*\))*\))*\))+,\s*(?:\[[\w.]+\]::|[\w.]+::)?(?:\[(?:int|long|int32|int64|System\.Int32|System\.Int64)\]\s*)?['"]?(?:Write|ReadWrite|0[xX]0*[23]|[23])\b|\bStreamWriter\s*(?:\]\s*::\s*new\s*\(|\()|\bNew-Object\s+(?:-TypeName\s+)?[\w.\\]*StreamWriter\b/i,
   // 解包提取同样可覆盖受保护锁文件：tar/bsdtar/gtar -xf / --extract 与 BSD 无横线 tar xf 形态。
   /\b(?:bsdtar|gtar|tar)\b[^\n]*(?:\s-[A-Za-z]*x|\s--extract\b)|\b(?:bsdtar|gtar|tar)\s+[A-Za-z]*x[A-Za-z]*(?=\s|$|["'])/i,
   // unzip -o 免确认覆盖、7z -y/-ao* 自动确认覆盖、jar xf/-xf 直接解包覆盖（均需成员名显式落在命令行，与 tar 同口径）。
@@ -354,7 +358,9 @@ function curlOutputWrite(text) {
 const PY_CTOR_WRITE_TAIL_RE = /^\.\s*(?:replace|rename|unlink|rmdir|touch|write_text|write_bytes)\s*\(/i;
 const PY_CTOR_OPEN_TAIL_RE = /^\.\s*open\s*\(\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)/i;
 const PY_ALIAS_IDENT_RE = /^[A-Za-z_]\w*$/;
-const PY_NUM_LITERAL_RE = /^(?:\d+|0[oO][0-7]+|0[xX][0-9a-fA-F]+)$/;
+// Python 整数字面量：十进制/0b/0o/0x，支持 PEP 515 下划线分隔（含 0b_1 基符后单下划线；_ 与数字字符集互斥严格线性；
+// 经 replace('_','') 归一后用 Number 求值；0b0_0=0 由下方 OS_OPEN_WRITE_BITS 判非写不误伤）
+const PY_NUM_LITERAL_RE = /^[+-]?(?:\d(?:_?\d)*|0[bB](?:_?[01])+|0[Oo](?:_?[0-7])+|0[xX](?:_?[0-9a-fA-F])+)$/;
 // POSIX：O_WRONLY=1/O_RDWR=2（低 2 位非零）、O_CREAT=0o100、O_TRUNC=0o1000、O_APPEND=0o2000；
 // Windows：O_APPEND=8、O_CREAT=0x100、O_TRUNC=0x200。O_RDONLY=0 不命中。
 const OS_OPEN_WRITE_BITS = 3 | 0o100 | 0o1000 | 0o2000 | 8 | 0x100;
@@ -401,14 +407,14 @@ function isPythonCodeMatch(codeView, index) {
   return ch !== "" && !/\s/.test(ch) && ch !== "'" && ch !== '"';
 }
 
-function splitPythonStatements(s) {
+function splitPythonStatements(s, maxStatements = 400) {
   const out: string[] = [];
   let cur = "";
   let quote = "";
   let depth = 0;
   const raw = String(s ?? "");
   const push = () => { if (cur.trim()) out.push(cur); cur = ""; };
-  for (let i = 0; i < raw.length && out.length < 400; i++) {
+  for (let i = 0; i < raw.length && out.length < maxStatements; i++) {
     const ch = raw[i];
     if (quote) {
       cur += ch;
@@ -454,10 +460,13 @@ function stripPythonOuterParens(rhs) {
 }
 
 // 解析 Path 链尾部：返回 path（纯路径构造，可绑定变量）/ write（写方法）/ unknown（非简单路径表达式，如 read_text() 结果）。
-function pythonPathTailKind(tail) {
-  let s = String(tail ?? "").trim();
+function pythonPathTailKind(tail, maxLen = 0) {
+  let s = String(tail ?? "");
+  const cut = maxLen > 0 && s.length > maxLen;
+  if (cut) s = s.slice(0, maxLen);
+  s = s.trim();
   for (let guard = 0; guard < 32; guard++) {
-    if (!s) return "path";
+    if (!s) return cut ? "unknown" : "path";
     if (PY_CTOR_WRITE_TAIL_RE.test(s) || PY_CTOR_OPEN_TAIL_RE.test(s)) return "write";
     const benign = /^(?:\.\s*(?:resolve|absolute|expanduser)\s*\(\s*\)|\.\s*parent\b)/.exec(s);
     if (benign) { s = s.slice(benign[0].length).trim(); continue; }
@@ -485,6 +494,8 @@ function pythonPathTailKind(tail) {
     if (join) { s = s.slice(join[0].length).trim(); continue; }
     return "unknown";
   }
+  const rest = maskPythonStrings(s).split("#")[0];
+  if (/\.\s*(?:replace|rename|unlink|rmdir|touch)\s*\(/i.test(rest) || /\.\s*open\s*\(\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)/i.test(rest)) return "write";
   return "unknown";
 }
 
@@ -512,17 +523,6 @@ function pythonInlinePathWrite(rawSt, codeView, ctorStartRe, ctorCallRe) {
   return false;
 }
 
-function pythonRegexCodeHit(raw, codeView, re) {
-  re.lastIndex = 0;
-  let m;
-  let guard = 0;
-  while ((m = re.exec(raw)) && guard++ < 256) {
-    if (m[0].length === 0) { re.lastIndex++; continue; }
-    if (isPythonCodeMatch(codeView, m.index)) return true;
-  }
-  return false;
-}
-
 // 提取 `python -c "..."` 的脚本区（去掉外层 shell 引号），避免外层引号让分号/字符串掩码误判；
 // 无 -c（heredoc/stdin）时回退整串分析。
 function extractPythonCodeRegions(s) {
@@ -530,18 +530,79 @@ function extractPythonCodeRegions(s) {
   const raw = String(s ?? "");
   const re = /\bpython3?\b[^\n]*?\s-c\s+/g;
   let m;
-  while ((m = re.exec(raw)) && regions.length < 32) {
+  while ((m = re.exec(raw)) && regions.length < 33) {
     const endOfPrefix = m.index + m[0].length;
     let i = endOfPrefix;
     while (i < raw.length && /\s/.test(raw[i])) i++;
     const q = raw[i];
-    if (q === "'" || q === '"') {
-      let j = i + 1;
+    if (q === "$" && raw[i + 1] === "'") {
+      // bash ANSI-C 引号 $'...'：内部转义序列须按 bash 语义完整解码为真实 Python 源码再分析
+      //（否则字符串折叠会吞掉整段，或把 \x32/\062 错读成 x32/062 造成 flags 漏判、把只读 \060 误读成非法 060 误拦）。
+      let j = i + 2;
       let code = "";
       while (j < raw.length) {
         const ch = raw[j];
-        if (q === '"' && ch === "\\" && j + 1 < raw.length) { code += ch + raw[j + 1]; j += 2; continue; }
-        if (ch === q) break;
+        if (ch === "\\" && j + 1 < raw.length) {
+          const nx = raw[j + 1];
+          if (nx === "n") { code += "\n"; j += 2; continue; }
+          if (nx === "t") { code += "\t"; j += 2; continue; }
+          if (nx === "r") { code += "\r"; j += 2; continue; }
+          if (nx === "a") { code += String.fromCharCode(0x07); j += 2; continue; }
+          if (nx === "b") { code += String.fromCharCode(0x08); j += 2; continue; }
+          if (nx === "f") { code += String.fromCharCode(0x0c); j += 2; continue; }
+          if (nx === "v") { code += String.fromCharCode(0x0b); j += 2; continue; }
+          if (nx === "e" || nx === "E") { code += String.fromCharCode(0x1b); j += 2; continue; }
+          if (nx === "x") {
+            const hm = /^[0-9A-Fa-f]{1,2}/.exec(raw.slice(j + 2, j + 4));
+            if (hm) { code += String.fromCharCode(parseInt(hm[0], 16)); j += 2 + hm[0].length; continue; }
+          }
+          if (nx === "u" || nx === "U") {
+            const maxH = nx === "u" ? 4 : 8;
+            const um = new RegExp("^[0-9A-Fa-f]{1," + maxH + "}").exec(raw.slice(j + 2, j + 2 + maxH));
+            if (um) {
+              const cp = parseInt(um[0], 16);
+              code += cp <= 0x10ffff ? String.fromCodePoint(cp) : String.fromCharCode(0xfffd);
+              j += 2 + um[0].length;
+              continue;
+            }
+          }
+          if (nx >= "0" && nx <= "7") {
+            const om = /^[0-7]{1,3}/.exec(raw.slice(j + 1, j + 4));
+            code += String.fromCharCode(parseInt(om[0], 8) & 0xff);
+            j += 1 + om[0].length;
+            continue;
+          }
+          if (nx === "c" && j + 2 < raw.length && raw[j + 2] !== "'") {
+            const cc = raw.charCodeAt(j + 2);
+            // bash ANSI-C \cX：'?' 映射 DEL(0x7f)，其余取低 5 位；若 \c 紧邻闭合单引号则按字面 \c 处理不吞闭合引号。
+            code += String.fromCharCode(cc === 0x3f ? 0x7f : cc & 0x1f);
+            j += 3;
+            continue;
+          }
+          // \\ \' \" \? 还原为字面字符；未识别转义按 bash ANSI-C 语义保留反斜杠本体（如 \q -> \q）。
+          code += (nx === "\\" || nx === "'" || nx === '"' || nx === "?") ? nx : "\\" + nx;
+          j += 2;
+          continue;
+        }
+        if (ch === "'") break;
+        code += ch;
+        j++;
+      }
+      // bash 内部词元为 NUL 终止的 C 字符串：$'...' 内 \x00/\0/\c@ 产生的首个 NUL 会截断整段 argv 字符串，按同语义截断保持一致。
+      const ansiNul = code.indexOf("\0");
+      if (ansiNul >= 0) code = code.slice(0, ansiNul);
+      if (code.trim()) regions.push(code);
+      re.lastIndex = Math.max(j + 1, endOfPrefix);
+      continue;
+    }
+    if (q === "'" || q === '"' || (q === "$" && raw[i + 1] === '"')) {
+      const openQ = q === "$" ? '"' : q;
+      let j = q === "$" ? i + 2 : i + 1;
+      let code = "";
+      while (j < raw.length) {
+        const ch = raw[j];
+        if (openQ === '"' && ch === "\\" && j + 1 < raw.length) { code += ch + raw[j + 1]; j += 2; continue; }
+        if (ch === openQ) break;
         code += ch;
         j++;
       }
@@ -565,7 +626,7 @@ function analyzePythonPathInput(input, ctors, mods) {
   const ctorCallRe = new RegExp(`^${ctorHead}`);
   const ctorStartRe = new RegExp(`\\b${ctorHead}`, "g");
   const pathVars = new Set<string>();
-  const varReCache = { key: "", w: null as RegExp | null, o: null as RegExp | null };
+  const varReCache = { key: "", use: null as RegExp | null };
   for (const rawSt of splitPythonStatements(input)) {
     const st = rawSt.trim();
     if (!st) continue;
@@ -580,8 +641,18 @@ function analyzePythonPathInput(input, ctors, mods) {
       if (kind === "write") return true;
       if (kind === "path") {
         for (const lhs of parsed.targets) if (pathVars.size < 64) pathVars.add(lhs);
-      } else if (kind === null && PY_ALIAS_IDENT_RE.test(rhs) && pathVars.has(rhs)) {
-        for (const lhs of parsed.targets) if (pathVars.size < 64) pathVars.add(lhs);
+      } else if (kind === null) {
+        // 路径变量的分组/解析链别名（q=p、q=(p)、q=p.resolve()、q=p.parent）同样返回 path；
+        // q=p.resolve().unlink() / q=p.open('w') 等链尾直接写入则判 write。
+        const rhsTrim = parsed.rhs.trim();
+        const vm = /^(?:\(\s*)*([A-Za-z_]\w*)(?:\s*\))*/.exec(rhsTrim);
+        if (vm && pathVars.has(vm[1])) {
+          const vKind = pythonPathTailKind(rhsTrim.slice(vm[0].length).trim());
+          if (vKind === "write") return true;
+          if (vKind === "path") {
+            for (const lhs of parsed.targets) if (pathVars.size < 64) pathVars.add(lhs);
+          }
+        }
       }
     }
     if (pathVars.size > 0) {
@@ -589,10 +660,48 @@ function analyzePythonPathInput(input, ctors, mods) {
       if (varReCache.key !== key) {
         const varAlt = [...pathVars].join("|");
         varReCache.key = key;
-        varReCache.w = new RegExp(`\\b(?:${varAlt})\\s*\\.\\s*(?:replace|rename|unlink|rmdir|touch|write_text|write_bytes)\\s*\\(`, "ig");
-        varReCache.o = new RegExp(`\\b(?:${varAlt})\\s*\\.\\s*open\\s*\\(\\s*(?:mode\\s*=\\s*)?['"](?:[wax]|r\\+)`, "ig");
+        varReCache.use = new RegExp(`(?<![\\w.])(?:${varAlt})\\b`, "g");
       }
-      if (pythonRegexCodeHit(st, codeView, varReCache.w!) || pythonRegexCodeHit(st, codeView, varReCache.o!)) return true;
+      const useRe = varReCache.use!;
+      useRe.lastIndex = 0;
+      let um;
+      let stmtEnd = st.length;
+      while (stmtEnd > 0 && /\s/.test(st[stmtEnd - 1])) stmtEnd--;
+      while ((um = useRe.exec(st))) {
+        if (!isPythonCodeMatch(codeView, um.index)) continue;
+        // 仅消费分组括号 `(p)` / `((p))` 的右括号（排除 `foo(p)` 调用括号，防把外层字符串 replace 误算到 p 上），
+        // 余下链复用 pythonPathTailKind：`.resolve().unlink()`、`.open('w')`、`.replace(...)` 判写；`.read_text()` 链判 unknown 放行。
+        let openParens = 0;
+        let b = um.index - 1;
+        for (; b >= 0 && openParens < 8; b--) {
+          const ch = st[b];
+          if (/\s/.test(ch)) continue;
+          if (ch !== "(") break;
+          let j = b - 1;
+          while (j >= 0 && /\s/.test(st[j])) j--;
+          if (j >= 0 && /[\w$)\]]/.test(st[j])) break;
+          openParens++;
+        }
+        const afterIdent = um.index + um[0].length;
+        let k = afterIdent;
+        let closed = 0;
+        while (k < st.length && closed < openParens) {
+          const ch = st[k];
+          if (/\s/.test(ch)) { k++; continue; }
+          if (ch === ")") { closed++; k++; continue; }
+          break;
+        }
+        // 仅真实 `.method` 成员链才可能是写操作（写分支均以 `.` 开头）：非链式散参与字符串内字面量 O(1) 跳过、不 slice。
+        const chainStart = closed === openParens ? k : afterIdent;
+        let dotPos = chainStart;
+        while (dotPos < st.length && /\s/.test(st[dotPos])) dotPos++;
+        if (st[dotPos] !== ".") continue;
+        // 不设跨链计数预算（旧 uGuard 预算可被同语句海量散参或良性链挤占而漏检后续写入，故不能恢复 uGuard 计数上限）；
+        // 每个成员链均做完整尾串直接写判定 + 4096 字符窗口多段解析（内部 guard<32 与窗口双重限长使单调用开销有界，跨链互不争用预算）。
+        const tail = st.slice(dotPos, stmtEnd);
+        if (PY_CTOR_WRITE_TAIL_RE.test(tail) || PY_CTOR_OPEN_TAIL_RE.test(tail)) return true;
+        if (pythonPathTailKind(tail, 4096) === "write") return true;
+      }
     }
   }
   return false;
@@ -609,6 +718,7 @@ function pythonPathAliasWrite(s) {
   }
   for (const m of s.matchAll(/(?:\bimport\s+|,\s*)pathlib\s+as\s+([A-Za-z_]\w*)/gi)) mods.add(m[1]);
   const regions = extractPythonCodeRegions(s);
+  if (regions.length > 32) return true;
   const inputs = regions.length ? regions : [s];
   for (const input of inputs) if (analyzePythonPathInput(input, ctors, mods)) return true;
   return false;
@@ -619,7 +729,7 @@ function pythonOsOpenFlagsWrite(expr) {
   if (!raw) return false;
   const parts = raw.split("|").map((p) => p.trim().replace(/^[()\s]+|[()\s]+$/g, "")).filter(Boolean);
   if (!parts.length) return false;
-  let numericBits = 0;
+  let numericBits = 0n;
   let sawNumeric = false;
   let sawWriteSymbol = false;
   for (const part of parts) {
@@ -627,15 +737,297 @@ function pythonOsOpenFlagsWrite(expr) {
     if (/^O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)$/.test(sym)) { sawWriteSymbol = true; continue; }
     if (/^O_[A-Z0-9_]+$/.test(sym)) continue;
     if (PY_NUM_LITERAL_RE.test(part)) {
-      const n = Number(part);
-      if (Number.isSafeInteger(n) && n >= 0) { numericBits |= n; sawNumeric = true; }
+      // BigInt 负数按无限精度二补码参与位与（Python 负 flags 高位全 1，如 -1/~0 必含写位）；BigInt 不接受 "-0x" 故先剥符号。
+      try {
+        const t = part.replace(/_/g, "");
+        numericBits |= t[0] === "-" ? -BigInt(t.slice(1)) : BigInt(t[0] === "+" ? t.slice(1) : t);
+        sawNumeric = true;
+      } catch {}
     }
   }
   if (sawWriteSymbol) return true;
-  return sawNumeric && (numericBits & OS_OPEN_WRITE_BITS) !== 0;
+  return sawNumeric && (numericBits & BigInt(OS_OPEN_WRITE_BITS)) !== 0n;
 }
 
-function analyzePythonOsOpenInput(s) {
+const PY_FLAG_NUM_CONSTS = new Map<string, bigint>();
+for (const k of Object.keys(fs.constants)) {
+  const v = (fs.constants as Record<string, number>)[k];
+  if (k.startsWith("O_") && typeof v === "number") PY_FLAG_NUM_CONSTS.set(k, BigInt(v));
+}
+// 大数乘/幂/移位位宽上限估算（返回十进制前按二进制位数计），超限返回 null 交保守 POISON，防大位移/大幂分配拖慢 hook。
+const flagBitLen = (x: bigint) => (x < 0n ? -x : x).toString(2).length;
+
+// 仅由整数字面量、True/False、已知 O_* 常量与 ()/int(...)/|/&/^/~/+/-/*///<</>> 组成的 Python 数值表达式精确求值（BigInt）；
+// 任何白名单外字符、未识别常量或递归深度超 200 一律返回 null（含除零/负移位异常兜底），绝不使用 eval/Function，词法用 sticky 正则严格消费 O(n)。
+function evalPythonFlagsNumeric(input, modAliases?: Set<string>) {
+  const s = String(input ?? "");
+  if (!s || s.length > 32768) return null;
+  const re = /(?:0[xX](?:_?[0-9a-fA-F])+|0[bB](?:_?[01])+|0[oO](?:_?[0-7])+|\d(?:_?\d)*|[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)?|>>|<<|\/\/|\*\*|[()|&^~+*-])/y;
+  const toks: string[] = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    re.lastIndex = i;
+    const m = re.exec(s);
+    if (!m || m.index !== i) return null;
+    toks.push(m[0].replace(/\s+/g, ""));
+    i = re.lastIndex;
+  }
+  const st = { p: 0, d: 0 };
+  const bitOr = (): bigint | null => {
+    let v = bitXor();
+    if (v === null) return null;
+    while (toks[st.p] === "|") {
+      st.p++;
+      const r = bitXor();
+      if (r === null) return null;
+      v = v | r;
+    }
+    return v;
+  };
+  const bitXor = (): bigint | null => {
+    let v = bitAnd();
+    if (v === null) return null;
+    while (toks[st.p] === "^") {
+      st.p++;
+      const r = bitAnd();
+      if (r === null) return null;
+      v = v ^ r;
+    }
+    return v;
+  };
+  const bitAnd = (): bigint | null => {
+    let v = shift();
+    if (v === null) return null;
+    while (toks[st.p] === "&") {
+      st.p++;
+      const r = shift();
+      if (r === null) return null;
+      v = v & r;
+    }
+    return v;
+  };
+  const shift = (): bigint | null => {
+    let v = addSub();
+    if (v === null) return null;
+    while (toks[st.p] === "<<" || toks[st.p] === ">>") {
+      const op = toks[st.p++];
+      const r = addSub();
+      if (r === null || r < 0n || r > 4096n) return null;
+      v = op === "<<" ? (v << r) : (v >> r);
+    }
+    return v;
+  };
+  const addSub = (): bigint | null => {
+    let v = mulDiv();
+    if (v === null) return null;
+    while (toks[st.p] === "+" || toks[st.p] === "-") {
+      const op = toks[st.p++];
+      const r = mulDiv();
+      if (r === null) return null;
+      v = op === "+" ? (v + r) : (v - r);
+    }
+    return v;
+  };
+  const mulDiv = (): bigint | null => {
+    let v = unary();
+    if (v === null) return null;
+    while (toks[st.p] === "*" || toks[st.p] === "//") {
+      const op = toks[st.p++];
+      const r = unary();
+      if (r === null) return null;
+      if (op === "*") {
+        if (flagBitLen(v) + flagBitLen(r) > 65536) return null;
+        v = v * r;
+        continue;
+      }
+      // Python // 向下取整（向 -∞），JS BigInt / 向 0 截断：异号且不整除时需再减 1（如 -9//2 = -5 而非 -4）。
+      if (r === 0n) return null;
+      const q = v / r;
+      v = v % r !== 0n && ((v < 0n) !== (r < 0n)) ? q - 1n : q;
+    }
+    return v;
+  };
+  const unary = (): bigint | null => {
+    if (st.p >= toks.length) return null;
+    const t = toks[st.p];
+    if (t === "~" || t === "-" || t === "+") {
+      st.p++;
+      if (++st.d > 200) return null;
+      const v = unary();
+      st.d--;
+      if (v === null) return null;
+      return t === "~" ? ~v : t === "-" ? -v : v;
+    }
+    return power();
+  };
+  const power = (): bigint | null => {
+    let b = atom();
+    if (b === null) return null;
+    // Python ** 右结合且右操作数允许一元正负号；负指数在 Python 产 float 不作整型 flags，返回 null 保守处理。
+    if (toks[st.p] === "**") {
+      st.p++;
+      if (++st.d > 200) return null;
+      const e = unary();
+      st.d--;
+      if (e === null || e < 0n || e > 4096n) return null;
+      const eBits = e === 0n ? 1 : Number(e);
+      if (flagBitLen(b) * eBits > 65536) return null;
+      b = b ** e;
+    }
+    return b;
+  };
+  const atom = (): bigint | null => {
+    if (st.p >= toks.length) return null;
+    const t = toks[st.p];
+    if (t === "(") {
+      st.p++;
+      if (++st.d > 200) return null;
+      const v = bitOr();
+      st.d--;
+      if (v === null || toks[st.p] !== ")") return null;
+      st.p++;
+      return v;
+    }
+    if (t === "int" && toks[st.p + 1] === "(") {
+      st.p += 2;
+      if (++st.d > 200) return null;
+      const v = bitOr();
+      st.d--;
+      if (v === null || toks[st.p] !== ")") return null;
+      st.p++;
+      return v;
+    }
+    if (t === "True") { st.p++; return 1n; }
+    if (t === "False") { st.p++; return 0n; }
+    st.p++;
+    if (/^\d/.test(t)) {
+      try { return BigInt(t.replace(/_/g, "")); } catch { return null; }
+    }
+    if (t.includes(".")) {
+      const dot = t.lastIndexOf(".");
+      // 带点常量仅当模块前缀属于已证 os 别名集合时才按 os.O_* 数值解析（拒绝 X.O_RDONLY 任意对象属性冒充只读常量）。
+      if (!modAliases || !modAliases.has(t.slice(0, dot))) return null;
+      return PY_FLAG_NUM_CONSTS.get(t.slice(dot + 1)) ?? null;
+    }
+    return PY_FLAG_NUM_CONSTS.get(t) ?? null;
+  };
+  try {
+    const out = bitOr();
+    return out !== null && st.p === toks.length ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function findPythonCallBodies(s, headRe) {
+  const out = [];
+  headRe.lastIndex = 0;
+  let hm;
+  while ((hm = headRe.exec(s)) !== null) {
+    let depth = 0;
+    let quote = "";
+    let close = -1;
+    for (let i = hm.index + hm[0].length - 1; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === "\\") { i++; continue; }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === "(") depth++;
+      else if (ch === ")") { depth--; if (depth === 0) { close = i; break; } }
+    }
+    if (close < 0) break;
+    out.push(s.slice(hm.index + hm[0].length, close));
+    headRe.lastIndex = close + 1;
+  }
+  return out;
+}
+
+function splitPythonTopArgs(text) {
+  const out = [];
+  let cur = "";
+  let quote = "";
+  let depth = 0;
+  const raw = String(text ?? "");
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\") { if (i + 1 < raw.length) cur += raw[++i]; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur);
+  return out;
+}
+
+// 供 flags 静态分析清洗源码：剥除引号外 # 注释、合并反斜杠显式续行（\ + 换行），并把字符串字面量
+// （含 ''' / """ 三引号与转义引号）折叠为 "" 占位。flags 由数值/O_* 常量/变量名组成，无需字符串内容；
+// 掩去字符串可防止三引号内撇号、# 或括号干扰后续语句/参数切分。输出仅供内部解析，不回映射原串索引。
+function stripPythonComments(input) {
+  let out = "";
+  const raw = String(input ?? "");
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\") {
+      if (raw[i + 1] === "\n") { out += " "; i++; continue; }
+      if (raw[i + 1] === "\r" && raw[i + 2] === "\n") { out += " "; i += 2; continue; }
+      if (raw[i + 1] === "'" || raw[i + 1] === '"') {
+        // 外层 shell 双引号 -c "..." 内的 \" 是 shell 级字符串定界符（真实 Python argv 中无反斜杠）；
+        // 若在字符串循环里把闭合 \" 当内容转义跳过，会把后续整段代码一并吞成 "" 造成漏检。
+        const q2 = raw[i + 1];
+        let j = i + 2;
+        for (; j < raw.length; j++) {
+          if (raw[j] === "\\" && raw[j + 1] === q2) { j++; break; }
+          if (raw[j] === q2) break;
+        }
+        i = Math.min(j, raw.length - 1);
+        out += '""';
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "#") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      if (i < raw.length) out += "\n";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (raw.startsWith(ch + ch + ch, i)) {
+        i += 3;
+        while (i < raw.length) {
+          if (raw[i] === "\\") { i += 2; continue; }
+          if (raw.startsWith(ch + ch + ch, i)) { i += 2; break; }
+          i++;
+        }
+      } else {
+        i++;
+        while (i < raw.length && raw[i] !== ch) {
+          if (raw[i] === "\\") i++;
+          i++;
+        }
+      }
+      out += '""';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function analyzePythonOsOpenInput(input) {
+  const s = stripPythonComments(input);
   const osAliases = new Set(["os"]);
   const bareOpens = new Set<string>();
   for (const m of s.matchAll(/\bimport\s+([^;\n"']+)/g)) {
@@ -644,37 +1036,833 @@ function analyzePythonOsOpenInput(s) {
       if (im) osAliases.add(im[1] || "os");
     }
   }
-  for (const m of s.matchAll(/\bfrom\s+os\s+import\s+([^;\n"']+)/g)) {
-    for (const part of m[1].split(",")) {
+  for (const m of s.matchAll(/\bfrom\s+os\s+import\s*(?:\(([^)]*)\)|([^\n;"']+))/g)) {
+    const list = m[1] ?? m[2] ?? "";
+    for (const part of list.split(",")) {
       const pm = /^\s*open(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
       if (pm) bareOpens.add(pm[1] || "open");
     }
   }
-  const flagExprs = new Map<string, string>();
-  for (const rawSt of splitPythonStatements(s)) {
-    const st = rawSt.trim();
-    const am = /^([A-Za-z_]\w*)\s*(?:\|\s*)?=\s*(?![=<>!])(.+)$/.exec(st);
-    if (!am || flagExprs.size >= 64) continue;
-    const name = am[1];
-    const rhs = am[2].trim();
-    flagExprs.set(name, /\|\s*=/.test(st) && flagExprs.has(name) ? `${flagExprs.get(name)} | ${rhs}` : rhs);
+  // from os import * 会把 os.open 以裸名 open 导入当前命名空间（os 字符串已折叠为 ""，不会误匹配字符串内文本）。
+  if (/\bfrom\s+os\s+import\s*\*/.test(s)) bareOpens.add("open");
+  // os.open / 已知 open 函数别名赋值（f = os.open、g = f 或 import os as o; f = o.open）：把目标名纳入裸调用集合，供下方 callRe 识别。
+  // 归一单个函数/模块引用候选：剥成对最外层括号、尾逗号与单元素列表括号（供 f=(os.open)、f,=(os.open,)、f,=[os.open] 等形态复用）。
+  const unwrapSingleItem = (raw) => {
+    let t = String(raw ?? "").trim();
+    for (let k = 0; k < 3; k++) {
+      const prev = t;
+      t = stripPythonOuterParens(t).trim().replace(/,\s*$/, "").trim();
+      if (t.startsWith("[") && t.endsWith("]")) {
+        const items = splitPythonTopArgs(t.slice(1, -1)).map((x) => x.trim()).filter(Boolean);
+        t = items.length === 1 ? items[0].trim() : prev;
+      }
+      if (t === prev) break;
+    }
+    return stripPythonOuterParens(t).trim().replace(/,\s*$/, "").trim().replace(/\s+/g, "");
+  };
+  const isOpenFnRef = (raw) => {
+    const t = unwrapSingleItem(raw);
+    if (!/^[A-Za-z_]\w*(?:\.open)?$/.test(t)) return false;
+    return t.endsWith(".open") ? osAliases.has(t.slice(0, -5)) : bareOpens.has(t);
+  };
+  const isOsModRef = (raw) => {
+    const t = unwrapSingleItem(raw);
+    return /^[A-Za-z_]\w*$/.test(t) && osAliases.has(t);
+  };
+  for (let pass = 0; pass < 6; pass++) {
+    let added = false;
+    // A. 精确引用 token 后紧跟 , ) ] : ; 换行或文末：覆盖链式 b= 与函数默认参数 def f(opener=os.open)（不排除前邻 ( 以支持默认参）。
+    for (const m of s.matchAll(/\b([A-Za-z_]\w*)\s*=(?![=])\s*([A-Za-z_]\w*(?:\s*\.\s*open)?)(?=\s*(?:[,)\]:;\n]|$))/g)) {
+      const off = m.index ?? 0;
+      if (off > 0 && "<>!:".includes(s[off - 1])) continue;
+      const lhs = m[1];
+      const rhsRaw = m[2].replace(/\s+/g, "");
+      if (rhsRaw.endsWith(".open")) {
+        if (osAliases.has(rhsRaw.slice(0, -5)) && !bareOpens.has(lhs)) { bareOpens.add(lhs); added = true; }
+      } else if (bareOpens.has(rhsRaw) && !bareOpens.has(lhs)) {
+        bareOpens.add(lhs); added = true;
+      } else if (osAliases.has(rhsRaw) && !osAliases.has(lhs)) {
+        osAliases.add(lhs); added = true;
+      }
+    }
+    // B. 完整 RHS 段匹配（支持尾逗号 LHS f,=、多目标按位对应 f,x=、链式 a=b= 左侧目标取末段 RHS 与模块对象别名 o=os）。
+    for (const m of s.matchAll(/\b([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*,?)\s*=(?![=])/g)) {
+      const off = m.index ?? 0;
+      if (off > 0 && "(<>=!:".includes(s[off - 1])) continue;
+      const names = m[1].split(",").map((x) => x.trim()).filter((x) => /^[A-Za-z_]\w*$/.test(x));
+      if (!names.length) continue;
+      const tail = s.slice(off + m[0].length);
+      const stop = tail.search(/[;\n]/);
+      const rhsSeg = (stop >= 0 ? tail.slice(0, stop) : tail).trim();
+      const singleRhs = rhsSeg.includes("=") ? rhsSeg.slice(rhsSeg.lastIndexOf("=") + 1) : rhsSeg;
+      if (names.length === 1) {
+        if (isOpenFnRef(singleRhs) && !bareOpens.has(names[0])) { bareOpens.add(names[0]); added = true; }
+        if (isOsModRef(singleRhs) && !osAliases.has(names[0])) { osAliases.add(names[0]); added = true; }
+        continue;
+      }
+      const rhsItems = splitPythonTopArgs(rhsSeg);
+      if (rhsItems.length !== names.length) continue;
+      for (let i = 0; i < names.length; i++) {
+        if (isOpenFnRef(rhsItems[i]) && !bareOpens.has(names[i])) { bareOpens.add(names[i]); added = true; }
+        if (isOsModRef(rhsItems[i]) && !osAliases.has(names[i])) { osAliases.add(names[i]); added = true; }
+      }
+    }
+    if (!added) break;
   }
   const callAlts: string[] = [];
-  for (const a of osAliases) callAlts.push(`${a}\\s*\\.\\s*open`);
+  for (const a of osAliases) callAlts.push(a + "\\s*\\.\\s*open");
   for (const b of bareOpens) callAlts.push(b);
-  const callRe = new RegExp(`(?<![\\w.])(?:${callAlts.join("|")})\\s*\\(([^()\\n]*)\\)`, "g");
-  for (const m of s.matchAll(callRe)) {
-    const args = m[1].split(",");
-    if (args.length < 2) continue;
-    let expr = args[1].trim();
-    for (let guard = 0; guard < 4 && PY_ALIAS_IDENT_RE.test(expr) && flagExprs.has(expr); guard++) expr = flagExprs.get(expr)!;
-    if (pythonOsOpenFlagsWrite(expr)) return true;
+  const callRe = new RegExp("(?<![\\w.])(?:" + callAlts.join("|") + ")\\s*\\(", "g");
+  const POISON = "__PG_UNKFLAGS__";
+  // from ... import 绑定完全由下方按语句顺序的路径写入（不在全文预扫），避免把后文/分支内 from os import 提前赋给当前 flags。
+  const flagExprs = new Map<string, string>();
+  const hasUnresolvedIdent = (expr) => {
+    for (const m of expr.matchAll(/\b[A-Za-z_]\w*/g)) {
+      const id = m[0];
+      if (id === POISON) return true;
+      if (/^O_[A-Z0-9_]+$/.test(id)) continue;
+      const off = m.index ?? 0;
+      let p = off - 1;
+      while (p >= 0 && /\s/.test(expr[p])) p--;
+      let k = off + id.length;
+      while (k < expr.length && /\s/.test(expr[k])) k++;
+      if (expr[p] === "." || expr[k] === ".") continue;
+      return true;
+    }
+    return false;
+  };
+  const EXPAND_OVERFLOW = Symbol("pg-flag-expand-overflow");
+  // 单次 replace 内累计输出超 8192 立即中断（抛内部哨兵捕获返回 null），既防标识符左文 slice 的 O(n²)，也防单轮乘积膨胀。
+  const expandOnce = (src) => {
+    let prevEnd = 0;
+    let total = 0;
+    try {
+      return src.replace(/\b[A-Za-z_]\w*/g, (id, off) => {
+        const gap = off - prevEnd;
+        prevEnd = off + id.length;
+        total += gap;
+        let p = off - 1;
+        while (p >= 0 && /\s/.test(src[p])) p--;
+        let k = off + id.length;
+        while (k < src.length && /\s/.test(src[k])) k++;
+        const val = (id !== POISON && flagExprs.has(id) && src[p] !== "." && src[k] !== "." && src[k] !== "(")
+          ? "(" + flagExprs.get(id) + ")"
+          : id;
+        total += val.length;
+        if (total > 8192) throw EXPAND_OVERFLOW;
+        return val;
+      });
+    } catch (e) {
+      if (e === EXPAND_OVERFLOW) return null;
+      throw e;
+    }
+  };
+  // 在赋值时刻即把已知变量展开成快照值（避免快照别名 old=f 在 f 改值后被错解为新值）；溢出/未收敛返回 POISON 保守哨兵。
+  const expandAll = (startExpr) => {
+    let expr = String(startExpr ?? "");
+    if (expr.length > 8192) return POISON;
+    for (let guard = 0; guard < 10; guard++) {
+      const next = expandOnce(expr);
+      if (next === null) return POISON;
+      if (next === expr) return expr;
+      expr = next;
+      if (expr.length > 8192) return POISON;
+    }
+    return POISON;
+  };
+  // 语句顺序维护「当前仍绑定为 os 模块对象」的名字集合：赋值/导入/class/def 重绑定后移除，防 o=os;o=X 或 os=X 后 X.O_RDONLY 仍借旧别名冒充只读。
+  // 不采用全文预扫 osAliases 初始化（会把函数/类体或后文的局部别名提前泄漏成全局只读常量来源）。
+  const validFlagOsAliases = new Set(["os"]);
+  const aliasTargets = new Map<string, Set<string>>();
+  const isPureOSymUnion = (v) => {
+    for (const part of v.split("|")) {
+      const t = part.trim().replace(/^[()\s]+|[()\s]+$/g, "");
+      const m = /^(?:([A-Za-z_]\w*)\s*\.\s*)?O_[A-Z0-9_]+$/.exec(t);
+      if (!m) return false;
+      // 对象前缀必须是当前仍有效的 os 模块名/别名；裸 O_* 名兼容 from os import O_* / import * 与历史基线。
+      if (m[1] && !validFlagOsAliases.has(m[1])) return false;
+    }
+    return true;
+  };
+  const resolveRhs = (rawExpr) => {
+    const v = expandAll(rawExpr);
+    if (v === POISON) return POISON;
+    const num = evalPythonFlagsNumeric(v, validFlagOsAliases);
+    if (num !== null) return num.toString();
+    if (hasUnresolvedIdent(v)) return POISON;
+    // 仅纯 O_* 常量或运算保留符号式供 pythonOsOpenFlagsWrite 按名称判（兼容宿主 fs.constants 未列出的平台 O_NOFOLLOW 等只读常量）；其余不可求值式一律 POISON 判写。
+    return isPureOSymUnion(v) ? v : POISON;
+  };
+  const flagsWrite = (startExpr) => {
+    const expr = expandAll(startExpr);
+    if (expr === POISON || expr.includes(POISON)) return true;
+    // flags 位置含冒号（如海象赋值 (f:=1)）非纯 flags 表达式，保守判写防副作用旁路。
+    if (expr.includes(":")) return true;
+    const num = evalPythonFlagsNumeric(expr, validFlagOsAliases);
+    if (num !== null) return pythonOsOpenFlagsWrite(num.toString());
+    // 数值求值失败时：纯 O_* 常量 | 并集（兼容 fs.constants 未列出的平台只读位）或单个未绑定裸标识符（历史基线只读放行）
+    // 交回符号判读；其余不可求值式（大数/移位超限可抵消式、or/and 逻辑运算、复杂混排）一律保守判写。
+    if (!isPureOSymUnion(expr) && !/^[A-Za-z_]\w*$/.test(expr.trim())) return true;
+    return pythonOsOpenFlagsWrite(expr);
+  };
+  // 取 := 右侧表达式文本（按括号深度截断于配对外 ) / : / ; / 换行），避免把外层 if (...) 的右括号带入求值。
+  const walrusRhs = (src, from) => {
+    let d = 0;
+    for (let i = from; i < src.length; i++) {
+      const c = src[i];
+      if (c === "(" || c === "[" || c === "{") d++;
+      else if (c === ")" || c === "]" || c === "}") { if (d === 0) return src.slice(from, i); d--; }
+      else if ((c === ";" || c === "\n" || c === ":") && d === 0) return src.slice(from, i);
+    }
+    return src.slice(from);
+  };
+  // 按语句源码顺序维护变量环境：先判本语句的 os.open，再应用赋值（不沿用 400 句截断，线性切全部语句）；
+  // 分支体/行内冒号赋值与已有值做保守 | 合流，顶层顺序赋值精确覆盖；不设小变量数上限防无关赋值挤占预算（存储 ≤ O(源串长) 且单值 ≤8192）。
+  const stmts = splitPythonStatements(s, Number.MAX_SAFE_INTEGER);
+  // 缩进只能按「物理行首的前导空白」计：splitPythonStatements 按 ; 切分时会把分号后空格留在 rawSt 开头，
+  // 用单调游标 indexOf 找物理行首前缀，避免 `; x = ...` 的 x 被误判为缩进分支体。
+  const lineIndents: number[] = [];
+  const lineStarts: number[] = [];
+  let stmtCursor = 0;
+  let minLineIndent = Number.MAX_SAFE_INTEGER;
+  for (const rawSt of stmts) {
+    const start = s.indexOf(rawSt, stmtCursor);
+    if (start >= 0) stmtCursor = start + rawSt.length;
+    const tokPos = start >= 0 ? start + (rawSt.length - rawSt.trimStart().length) : -1;
+    const ls = tokPos >= 0 ? s.lastIndexOf("\n", tokPos - 1) + 1 : 0;
+    lineStarts.push(tokPos >= 0 ? ls : -1);
+    const prefix = tokPos >= 0 ? s.slice(ls, tokPos) : "";
+    const atLineStart = /^[ \t]*$/.test(prefix);
+    const indent = atLineStart ? prefix.length : 0;
+    lineIndents.push(indent);
+    if (atLineStart && indent < minLineIndent) minLineIndent = indent;
+  }
+  const baseIndent = minLineIndent === Number.MAX_SAFE_INTEGER ? 0 : minLineIndent;
+  // 单条语句的所有目标先在语句开始前冻结的环境（flagExprs）中算出新值暂存 pending，算完全部目标后统一提交，
+  // 严格符合 Python 链式/元组平行赋值语义（避免先绑 a 后污染 f 的 RHS 展开，或交换 f,x=x,f 顺序覆盖失效）。
+  let pending: Array<[string, string]> = [];
+  let pendingAlias: Array<[string, Set<string> | undefined, boolean]> = [];
+  // 函数/类体作用域与模块环境变更撤销日志：局部赋值（含局部 os 别名、重绑定）不得泄漏到外层，否则既可能误拦局部只读用法，
+  // 也可能把函数内从未在调用时成立的局部别名当成全局只读别名来源；记录每个活动作用域首次触达前的旧值，退出缩进体时恢复。
+  const scopeStack: Array<any> = [];
+  const moduleShadowFns = new Set<string>();
+  const defFnNames = new Set<string>();
+  const callEdges = new Map<string, Set<string>>();
+  const skipScopeUndo = (name) => scopeStack.some((sc) => sc.globalNames.has(name) || sc.nonlocalNames.has(name));
+  const noteFlag = (name) => {
+    if (skipScopeUndo(name)) return;
+    for (const sc of scopeStack) if (!sc.undoFlags.has(name)) sc.undoFlags.set(name, flagExprs.get(name));
+  };
+  const noteAlias = (name) => {
+    if (skipScopeUndo(name)) return;
+    for (const sc of scopeStack) if (!sc.undoAliases.has(name)) sc.undoAliases.set(name, validFlagOsAliases.has(name));
+  };
+  const noteTarget = (name) => {
+    if (skipScopeUndo(name)) return;
+    for (const sc of scopeStack) if (!sc.undoTargets.has(name)) sc.undoTargets.set(name, aliasTargets.get(name));
+  };
+  const setFlag = (name, val) => { noteFlag(name); flagExprs.set(name, val); };
+  const addAlias = (name) => { noteAlias(name); validFlagOsAliases.add(name); };
+  const delAlias = (name) => { noteAlias(name); validFlagOsAliases.delete(name); };
+  const setTarget = (name, val) => { noteTarget(name); aliasTargets.set(name, val); };
+  const delTarget = (name) => { noteTarget(name); aliasTargets.delete(name); };
+  const currentShadowSet = () => scopeStack.length ? scopeStack[scopeStack.length - 1].shadowFns : moduleShadowFns;
+  const addShadowFn = (name) => { currentShadowSet().add(name); };
+  const clearShadowFn = (name) => { currentShadowSet().delete(name); };
+  const isShadowedFn = (name) => moduleShadowFns.has(name) || scopeStack.some((sc) => sc.shadowFns.has(name));
+  const EMPTY_FN_SET: Set<string> = new Set();
+  const resolveFnNames = (name) => {
+    if (isShadowedFn(name)) return EMPTY_FN_SET;
+    if (aliasTargets.has(name)) return aliasTargets.get(name);
+    if (defFnNames.has(name)) return new Set([name]);
+    return EMPTY_FN_SET;
+  };
+  const makeScope = (kind: string, indent: number, lineStart: number, extra?: Record<string, any>) => ({
+    kind, indent, lineStart, bodyBaseIndent: undefined as number | undefined,
+    undoFlags: new Map<string, string | undefined>(), undoAliases: new Map<string, boolean>(),
+    undoTargets: new Map<string, Set<string> | undefined>(), shadowFns: new Set<string>(),
+    globalNames: new Set<string>(), nonlocalNames: new Set<string>(), ...(extra || {}),
+  });
+  const popScope = () => {
+    const sc = scopeStack.pop();
+    if (!sc) return;
+    if (sc.kind === "def" && defScopes[defScopes.length - 1] === sc) defScopes.pop();
+    for (const [k, v] of sc.undoFlags) { if (v === undefined) flagExprs.delete(k); else flagExprs.set(k, v); }
+    for (const [k, had] of sc.undoAliases) { if (had) validFlagOsAliases.add(k); else validFlagOsAliases.delete(k); }
+    for (const [k, v] of sc.undoTargets) { if (v === undefined) aliasTargets.delete(k); else aliasTargets.set(k, v); }
+    envVersion++;
+  };
+  const bindOne = (name, op, rhsExpr, branchAssign) => {
+    // 同步维护有效 os 模块别名：仅顺序赋值右值仍指向当前有效 os 别名时保留/新增；分支内赋值仅在原已是别名时保留，其余重绑定一律移除。
+    const modRefT = op === "=" ? unwrapSingleItem(rhsExpr) : "";
+    const isModRhs = /^[A-Za-z_]\w*$/.test(modRefT) && validFlagOsAliases.has(modRefT);
+    if (isModRhs && (!branchAssign || validFlagOsAliases.has(name))) addAlias(name);
+    else delAlias(name);
+    const prev = flagExprs.get(name);
+    let outVal;
+    if (op === "|=" || op === "+=") {
+      const v = resolveRhs(rhsExpr);
+      let sumVal = null;
+      if (op === "+=" && prev !== undefined && prev !== POISON && v !== POISON) {
+        const np = evalPythonFlagsNumeric(prev, validFlagOsAliases);
+        const nv = evalPythonFlagsNumeric(v, validFlagOsAliases);
+        if (np !== null && nv !== null) sumVal = (np + nv).toString();
+      }
+      outVal = sumVal !== null ? sumVal : (prev === POISON || v === POISON ? POISON : (prev !== undefined ? prev + " | " + v : v));
+    } else if (op === "&=" || op === "^=") {
+      const v = resolveRhs(rhsExpr);
+      const vNum = v === POISON ? null : evalPythonFlagsNumeric(v, validFlagOsAliases);
+      let exact = POISON;
+      if (op === "&=" && vNum === 0n) exact = "0"; // 与 0 按位与恒为 0，与未知 prev 无关
+      else if (prev !== undefined && prev !== POISON && v !== POISON) {
+        const num = evalPythonFlagsNumeric("(" + prev + ") " + (op === "&=" ? "&" : "^") + " (" + v + ")", validFlagOsAliases);
+        if (num !== null) exact = num.toString();
+      }
+      // &= 只能清位不能造位：prev 已证不含写位时结果仍无写位；prev 可写且 mask 未解析出数值时保守 POISON。
+      if (op === "&=" && exact === POISON && prev !== undefined && prev !== POISON && !pythonOsOpenFlagsWrite(prev)) exact = prev;
+      outVal = branchAssign && prev !== undefined
+        ? (prev === POISON || exact === POISON ? POISON : prev + " | " + exact)
+        : exact;
+    } else if (op === "=") {
+      const v = resolveRhs(rhsExpr);
+      outVal = branchAssign && prev !== undefined
+        ? (prev === POISON || v === POISON ? POISON : prev + " | " + v)
+        : v;
+    } else {
+      outVal = POISON;
+    }
+    if (outVal === POISON || outVal.length > 8192 || outVal.includes(POISON)) outVal = POISON;
+    pending.push([name, outVal]);
+    // 同步维护「变量名 → 已定义函数名集合」别名（如分支内 if c: h=f; h=g 后两条调用边都可能成立）：分支赋值并集合入，提交前不入 aliasTargets。
+    let nextAlias: Set<string> | undefined = undefined;
+    if (op === "=") {
+      const rt = unwrapSingleItem(rhsExpr);
+      if (/^[A-Za-z_]\w*$/.test(rt)) {
+        const targets = resolveFnNames(rt);
+        if (targets.size) nextAlias = new Set(targets);
+      }
+    }
+    if (nextAlias) clearShadowFn(name);
+    else if (!branchAssign) addShadowFn(name);
+    pendingAlias.push([name, nextAlias, branchAssign]);
+  };
+  let envVersion = 0;
+  const defScopes: Array<any> = [];
+  const bodyFlagsWrite = (body) => {
+    const args = splitPythonTopArgs(body);
+    // *args / **kwargs 展开传参无法静态确定参数个数与 flags 位置，保守判写（与解包赋值 POISON 同口径）。
+    if (args.some((a) => a.trim().startsWith("*"))) return true;
+    // Python 3.13+ os.open 支持 flags= 关键字传参；剥掉 flags= 前缀再解析变量与位掩码，flags=0 / O_RDONLY 只读放行。
+    const kwFlags = args.map((a) => a.trim()).find((a) => /^flags\s*=/.test(a));
+    if (args.length < 2 && !kwFlags) return false;
+    const expr = (kwFlags ?? args[1] ?? "").trim().replace(/^flags\s*=\s*/, "");
+    return flagsWrite(expr);
+  };
+  // 函数体局部名（形参 + def 内相对入口改动的绑定）固定为快照字面量，避免后续全局 expandAll 再展开同名局部变量；
+  // 非局部名（全局 os/别名/flags 变量）留在原表达式里由 flagsWrite 在调用点当时的模块全局环境求值。
+  const deferredMap = new Map<string, { owner: string, body: string, localFixed: Map<string, string>, lastEnvV: number }>();
+  // 按 owner 分桶索引：调用点只遍历本次可达 owner 名下的延迟项，避免每次调用全表扫描 O(N²)。
+  const deferredByOwner = new Map<string, Array<{ owner: string, body: string, localFixed: Map<string, string>, lastEnvV: number }>>();
+  const OS_ALIAS_SENTINEL = "__PG_OS_ALIAS__";
+  const substLocal = (src, localFixed) => {
+    if (!localFixed.size) return src;
+    return src.replace(/\b[A-Za-z_]\w*/g, (id, off) => {
+      if (!localFixed.has(id)) return id;
+      const val = localFixed.get(id);
+      let p = off - 1; while (p >= 0 && /\s/.test(src[p])) p--;
+      let k = off + id.length; while (k < src.length && /\s/.test(src[k])) k++;
+      if (val === OS_ALIAS_SENTINEL) {
+        if (src[p] === ".") return id;
+        return src[k] === "." ? "os" : "(os)";
+      }
+      if (src[p] === "." || src[k] === "." || src[k] === "(") return id;
+      return "(" + val + ")";
+    });
+  };
+  const deferredFlagsWrite = (body, localFixed) => {
+    const args = splitPythonTopArgs(body);
+    if (args.some((a) => a.trim().startsWith("*"))) return true;
+    const kwFlags = args.map((a) => a.trim()).find((a) => /^flags\s*=/.test(a));
+    if (args.length < 2 && !kwFlags) return false;
+    const expr = (kwFlags ?? args[1] ?? "").trim().replace(/^flags\s*=\s*/, "");
+    return flagsWrite(substLocal(expr, localFixed));
+  };
+  const collectDeferred = (body, owner) => {
+    const localMap = new Map<string, string>();
+    for (const ds of defScopes) {
+      for (const sv of ds.saved) {
+        const cur = flagExprs.get(sv.name);
+        if (cur !== undefined) localMap.set(sv.name, cur);
+      }
+      for (const [k, v] of flagExprs) {
+        if (ds.baseMap.get(k) !== v) localMap.set(k, v);
+      }
+    }
+    for (const [k, v] of localMap) {
+      if (validFlagOsAliases.has(k)) { localMap.set(k, OS_ALIAS_SENTINEL); continue; }
+      const num = evalPythonFlagsNumeric(v, validFlagOsAliases);
+      if (num !== null) localMap.set(k, num.toString());
+    }
+    const key = owner + "\n" + body.length + ":" + body + "|" + Array.from(localMap.entries()).sort().map(([k, v]) => k.length + ":" + k + "=" + v.length + ":" + v).join("");
+    if (!deferredMap.has(key)) {
+      const item = { owner, body, localFixed: localMap, lastEnvV: -1 };
+      deferredMap.set(key, item);
+      let bucket = deferredByOwner.get(owner);
+      if (!bucket) { bucket = []; deferredByOwner.set(owner, bucket); }
+      bucket.push(item);
+    }
+  };
+  // 调用点复核只检查「本次语句实际调用到的函数/函数别名（含函数体内已见调用边可达的被调函数）」名下的延迟项：
+  // 1) 单次正则提取本语句所有 `name(` 标识符查表得直接目标（O(本语句长度) 而非 O(已定义函数数)）；
+  // 2) 按 owner 分桶只检查 reached 名下的项（且同一 envVersion 用 lastEnvV 去重），避免无关未调用函数误拦与 O(N²) 扫描；
+  // 3) scanText 源自已把字符串折叠为 "" 并去 # 注释的 s，不会把字符串内容误当调用。
+  const CALL_NAME_SCAN_RE = /\b([A-Za-z_]\w*)\s*\)*\s*\(|@\s*(?:[A-Za-z_]\w*\s*\.\s*)*([A-Za-z_]\w*)\b/g;
+  const collectCallNames = (text, out: Set<string>) => {
+    for (const cm of text.matchAll(CALL_NAME_SCAN_RE)) {
+      const nm = cm[1] ?? cm[2];
+      if (isShadowedFn(nm)) continue;
+      if (!aliasTargets.has(nm)) out.add(nm);
+      for (const tgt of resolveFnNames(nm)) out.add(tgt);
+    }
+  };
+  const runDeferredAtCallSite = (scanText) => {
+    if (!deferredMap.size || defScopes.length > 0) return false;
+    const reached = new Set<string>();
+    collectCallNames(scanText, reached);
+    if (!reached.size) return false;
+    const queue = Array.from(reached);
+    for (let qi = 0; qi < queue.length && qi < 512; qi++) {
+      const nbrs = callEdges.get(queue[qi]);
+      if (!nbrs) continue;
+      for (const nb of nbrs) {
+        for (const target of resolveFnNames(nb)) {
+          if (reached.has(target)) continue;
+          reached.add(target);
+          queue.push(target);
+        }
+      }
+    }
+    for (const fnName of reached) {
+      const items = deferredByOwner.get(fnName);
+      if (!items) continue;
+      for (const item of items) {
+        if (item.lastEnvV === envVersion) continue;
+        item.lastEnvV = envVersion;
+        if (deferredFlagsWrite(item.body, item.localFixed)) return true;
+      }
+    }
+    return false;
+  };
+  for (const [stmtIdx, rawSt] of stmts.entries()) {
+    const st = rawSt.trim();
+    // 函数/类体作用域恢复：仅在跨入新物理行且缩进 <= 作用域头缩进时弹栈（同行分号 suite `def g(x): a=1; os.open(...)` 的后段仍在函数体内，不提前恢复形参）。
+    const stmtIndent = lineIndents[stmtIdx] ?? 0;
+    const lsCur = lineStarts[stmtIdx] ?? -1;
+    while (scopeStack.length && lsCur >= 0 && stmtIndent <= scopeStack[scopeStack.length - 1].indent
+      && lsCur !== scopeStack[scopeStack.length - 1].lineStart) popScope();
+    const topScope = scopeStack.length ? scopeStack[scopeStack.length - 1] : null;
+    // 作用域体基线缩进：与 def/class 体首行同缩进的直线语句视为无条件执行（effBase），更深缩进才是条件分支体。
+    let effBase = baseIndent;
+    if (topScope) {
+      const sameLineAsScope = lsCur >= 0 && lsCur === topScope.lineStart;
+      if (sameLineAsScope) effBase = topScope.indent;
+      else if (stmtIndent > topScope.indent) {
+        if (topScope.bodyBaseIndent === undefined || stmtIndent < topScope.bodyBaseIndent) topScope.bodyBaseIndent = stmtIndent;
+        effBase = topScope.bodyBaseIndent;
+      } else effBase = topScope.bodyBaseIndent ?? topScope.indent;
+    }
+    // 分支体内（物理行缩进 > 作用域体基线/baseIndent）或行内复合语句头（if/for/while/else/with/try/except/except*/async for/async with 冒号后）：import/from 只移除别名并保守合流。
+    const branchStmt = stmtIndent > effBase || /^(?:(?:if|elif|while|else|for|with|try)\b|except(?=\s|\*|:)|async\s+(?:for|with)\b)/.test(st);
+    // global/nonlocal 声明：作用域内对这些名字的赋值实际作用于外层/模块，退出作用域不得回滚（也用于保留跨函数全局 flags 写入的延迟检查）。
+    if (defScopes.length) {
+      const gm = /^global\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)/.exec(st);
+      if (gm) for (const nmx of gm[1].split(",")) defScopes[defScopes.length - 1].globalNames.add(nmx.trim());
+      const nlm = /^nonlocal\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)/.exec(st);
+      if (nlm) for (const nmx of nlm[1].split(",")) defScopes[defScopes.length - 1].nonlocalNames.add(nmx.trim());
+    }
+    // for 循环目标变量是真实赋值（不属于「从未赋值裸变量」基线）：在检查本语句体内 os.open 前绑定。
+    // 列表/元组字面量取各元素精确值并集（0|2 可由求值器/位与判写），非字面量迭代源保守 POISON。
+    for (const fm of st.matchAll(/\bfor\s+([^:\n;]+?)\s+in\s+([^:\n]+?)\s*:/g)) {
+      const names = splitPythonTopArgs(fm[1])
+        .map((part) => { const tm = /^\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*$/.exec(part); return tm ? tm[1] : ""; })
+        .filter(Boolean);
+      if (!names.length) continue;
+      envVersion++;
+      const it = fm[2].trim();
+      let val = POISON;
+      if ((it.startsWith("[") && it.endsWith("]")) || (it.startsWith("(") && it.endsWith(")"))) {
+        const elems = splitPythonTopArgs(it.slice(1, -1)).map((e) => e.trim()).filter(Boolean);
+        if (!elems.length) continue;
+        const vals = elems.map((e) => resolveRhs(e));
+        val = vals.some((v) => v === POISON || v.includes(":")) ? POISON : vals.join(" | ");
+      }
+      for (const name of names) {
+        delAlias(name);
+        delTarget(name);
+        setFlag(name, val.length > 8192 || val.includes(POISON) ? POISON : val);
+      }
+    }
+    // 推导式里的 for 目标同样是真实绑定（列表/集合/字典推导式立即求值；普通 for 冒号语句已由上方分支处理）：
+    // 字面量迭代源取元素精确值并集；非字面量/未知来源保守 POISON，避免 [os.open(p, q) for q in [2]] 漏拦或只读推导式误拦。
+    {
+      const compForRe = /\bfor\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+in\s+/g;
+      let cfm;
+      while ((cfm = compForRe.exec(st))) {
+        const names = cfm[1].split(",").map((x) => x.trim()).filter((x) => /^[A-Za-z_]\w*$/.test(x));
+        if (!names.length) continue;
+        let i = cfm.index + cfm[0].length;
+        let d = 0, j = i, stopCh = "", stopKind = "";
+        for (; j < st.length; j++) {
+          const c = st[j];
+          if (c === "(" || c === "[" || c === "{") d++;
+          else if (c === ")" || c === "]" || c === "}") { if (d === 0) { stopCh = c; stopKind = "close"; break; } d--; }
+          else if (d === 0) {
+            if (c === ":" || c === ";" || c === "\n") { stopCh = c; stopKind = "stmt"; break; }
+            if (/\s/.test(c)) {
+              const kw = /^\s+(?:if|for)\b/.exec(st.slice(j));
+              if (kw) { stopCh = kw[0]; stopKind = "comp"; break; }
+            }
+          }
+        }
+        if (stopKind === "stmt") {
+          if (j >= st.length || j === i) { compForRe.lastIndex = Math.max(j, cfm.index + cfm[0].length); continue; }
+          compForRe.lastIndex = Math.max(j, cfm.index + cfm[0].length);
+          continue;
+        }
+        const it = st.slice(i, j).trim();
+        let val = POISON;
+        const paired = it.length >= 2 && ((it.startsWith("[") && it.endsWith("]")) || (it.startsWith("(") && it.endsWith(")")) || (it.startsWith("{") && it.endsWith("}")));
+        if (paired) {
+          const elems = splitPythonTopArgs(it.slice(1, -1)).map((e) => e.trim()).filter(Boolean);
+          if (!elems.length) { compForRe.lastIndex = Math.max(j, cfm.index + cfm[0].length); continue; }
+          const items = it.startsWith("{") && elems.some((e) => e.includes(":"))
+            ? elems.map((e) => e.slice(0, e.indexOf(":")).trim())
+            : elems;
+          const vals = items.map((e) => resolveRhs(e));
+          if (!vals.some((v) => v === POISON || v.includes(":"))) val = vals.join(" | ");
+        }
+        envVersion++;
+        for (const name of names) {
+          delAlias(name);
+          delTarget(name);
+          setFlag(name, val.length > 8192 || val.includes(POISON) ? POISON : val);
+        }
+        compForRe.lastIndex = Math.max(j, cfm.index + cfm[0].length);
+      }
+    }
+    // import 语句按真实模块名绑定本地名（import os / import os as X 绑定 os 模块，其余模块名绑定非 os 模块；条件分支内 import 只移除不新增别名）。
+    // 游标逐项解析逗号列表（跳过 from ... import 中的 import 关键字），不贪婪吞掉同行后续代码。
+    const topImport = !branchStmt && /^import\b/.test(st);
+    for (const kw of st.matchAll(/\bimport\b/g)) {
+      const before = st.slice(0, kw.index).trimEnd();
+      if (/\bfrom\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*$/.test(before)) continue;
+      let pos = (kw.index ?? 0) + kw[0].length;
+      for (let guard = 0; guard < 64; guard++) {
+        const item = /^\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?:\s+as\s+([A-Za-z_]\w*))?/.exec(st.slice(pos));
+        if (!item) break;
+        const local = item[2] || item[1].split(".")[0];
+        envVersion++;
+        // Python 绑定规则（3.13 实测）：import os / import os.path（无 as）都把本地名 os 绑定到顶层 os 模块本身（os is orig 为 True）；
+        // 只有 import os.path as x（带 as）才把 x 绑到子模块 os.path（非 os，可 setattr 挂任意 O_RDONLY），此时不动本地名 os。
+        const bindsOsModule = item[1] === "os" || (!item[2] && item[1].startsWith("os."));
+        // 分支内 import os：执行则绑定为 os 模块、未执行则保留旧值 → 仅当原已是有效别名时保留，不新增；非 os 模块分支内一律移除。
+        delTarget(local);
+        if (bindsOsModule && topImport) addAlias(local);
+        else if (!bindsOsModule || !validFlagOsAliases.has(local)) delAlias(local);
+        pos += item[0].length;
+        const commaM = /^\s*,/.exec(st.slice(pos));
+        if (!commaM) break;
+        pos += commaM[0].length;
+      }
+    }
+    // from <模块名> import <名字>：导入名按 Python 语义取自字面模块名（非变量引用），绑定后本地名不再是 os 模块对象；
+    // 仅字面模块 os 的 O_* 常量映射为 os.O_*，其余模块的 O_X [as Y] 来自未知模块（可能是写 flags 数值）按 POISON 绑定；
+    // 分支内 from import（含行内 if c: from ...）与分支前旧值按 prev|new 保守合流（分支未执行时保留旧值语义），支持行内冒号后的 from。
+    const fim = /\bfrom\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+import\s+([^;]+)$/.exec(st);
+    if (fim) {
+      envVersion++;
+      const rawList = fim[2].trim().replace(/^\(|\)$/g, "");
+      for (const part of rawList.split(",")) {
+        const pm = /^\s*([A-Za-z_*][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
+        if (!pm) continue;
+        const local = pm[2] || pm[1];
+        delAlias(local);
+        delTarget(local);
+        if (/^O_[A-Z0-9_]+$/.test(pm[1])) {
+          const constNum = fim[1] === "os" ? (PY_FLAG_NUM_CONSTS.get(pm[1]) ?? null) : null;
+          // from os import O_X 在 Python 中把常量整数值拷入本地名（与之后 os 名字重绑定无关）；本机常量表未列的平台 O_* 回退符号 os.O_X。
+          const nextVal = fim[1] === "os" ? (constNum !== null ? constNum.toString() : "os." + pm[1]) : POISON;
+          const prevVal = flagExprs.get(local);
+          let outVal = branchStmt && prevVal !== undefined
+            ? (prevVal === POISON || nextVal === POISON ? POISON : prevVal + " | " + nextVal)
+            : nextVal;
+          if (outVal.length > 8192 || outVal.includes(POISON)) outVal = POISON;
+          setFlag(local, outVal);
+        }
+      }
+    }
+    // class/def 定义同名类或函数会重绑定本地名，原模块别名立即失效；def 名恢复为函数目标并遮蔽旧绑定，class 名遮蔽同名旧 def 目标。
+    const cdm = /^(?:async\s+def\s+|class\s+|def\s+)([A-Za-z_]\w*)/.exec(st);
+    if (cdm) {
+      delAlias(cdm[1]);
+      delTarget(cdm[1]);
+      if (/^class\b/.test(st)) {
+        addShadowFn(cdm[1]);
+        scopeStack.push(makeScope("class", stmtIndent, lsCur));
+      } else clearShadowFn(cdm[1]);
+      envVersion++;
+    }
+    // def 形参在函数体内遮蔽同名模块别名与 flags 常量/函数别名：进入 def 时记录旧绑定并置 POISON/移除别名，离开函数缩进体时由作用域日志整体恢复。
+    const defm = /\b(?:async\s+def|def)\s+([A-Za-z_]\w*)\s*\(/.exec(st);
+    if (defm) {
+      defFnNames.add(defm[1]);
+      envVersion++;
+      const openIdx = (defm.index ?? 0) + defm[0].length - 1;
+      let dEnd = openIdx;
+      let pd = 0;
+      for (let i = openIdx; i < st.length; i++) {
+        if (st[i] === "(") pd++;
+        else if (st[i] === ")") { pd--; if (pd === 0) { dEnd = i; break; } }
+      }
+      const paramsInner = dEnd > openIdx ? st.slice(openIdx + 1, dEnd) : "";
+      // 默认实参在外层作用域、def 执行当下立即求值（Python 语义）：模块层 def 的默认表达式里的 f() 现在就调用 f，
+      // 须在形参置 POISON 与压入新 defScopes 之前按当前模块全局环境复核（嵌套 def 的默认调用已计入外层 curFn 的 callEdges）。
+      if (defScopes.length === 0 && runDeferredAtCallSite(paramsInner)) return true;
+      const defScope: any = makeScope("def", stmtIndent, lsCur, {
+        fnName: defm[1],
+        saved: [] as Array<{ name: string, expr: string | undefined, isAlias: boolean }>,
+        baseMap: new Map<string, string>(),
+      });
+      scopeStack.push(defScope);
+      defScopes.push(defScope);
+      const saved = defScope.saved;
+      const seenParam = new Set<string>();
+      for (const rp of splitPythonTopArgs(paramsInner)) {
+        const head = rp.split("=")[0].split(":")[0].replace(/^\*+\s*/, "").trim();
+        if (!/^[A-Za-z_]\w*$/.test(head) || seenParam.has(head)) continue;
+        seenParam.add(head);
+        saved.push({ name: head, expr: flagExprs.get(head), isAlias: validFlagOsAliases.has(head) });
+        delAlias(head);
+        setFlag(head, POISON);
+        defScope.shadowFns.add(head);
+      }
+      defScope.baseMap = new Map(flagExprs);
+    }
+    // except E as x / except* E as x 把异常实例/异常组绑定到 x（类/派生组可带任意 O_RDONLY 属性；Python 3 在 except 块结束后亦删除 x），按 POISON 保守绑定。
+    for (const em of st.matchAll(/\bexcept(?:\s*\*\s*|\s+)[^:\n;]*?\s+as\s+([A-Za-z_]\w*)/g)) {
+      const nm = em[1];
+      envVersion++;
+      delAlias(nm);
+      delTarget(nm);
+      setFlag(nm, POISON);
+    }
+    // with ... as 目标由上下文管理器 __enter__ 返回任意对象（可带任意 O_RDONLY 属性），按 POISON 绑定并失效别名，防同名局部/全局别名被伪造成只读。
+    if (/\bwith\b/.test(st)) {
+      for (const wh of st.matchAll(/\bwith\s+([\s\S]*?):/g)) {
+        for (const am of wh[1].matchAll(/\bas\s+(\([^)]*\)|[A-Za-z_]\w*)/g)) {
+          const raw = am[1].replace(/^\(|\)$/g, "");
+          for (const tkn of raw.split(",")) {
+            const nm = tkn.replace(/^\*+\s*/, "").trim();
+            if (!/^[A-Za-z_]\w*$/.test(nm)) continue;
+            envVersion++;
+            delAlias(nm);
+            delTarget(nm);
+            setFlag(nm, POISON);
+          }
+        }
+      }
+    }
+    // match/case 捕获模式把 subject 匹配组分绑定到捕获名（无类名点号/关键字属性/带括号类模式的名字）；捕获值可为任意带 O_RDONLY 属性的对象，按 POISON 绑定并失效 os 别名。
+    if (/^case\b/.test(st)) {
+      const cmc = /^case\s+([\s\S]*?):/.exec(st);
+      if (cmc) {
+        const patCore = cmc[1].split(/\s+if\s+/)[0];
+        for (const im of patCore.matchAll(/\b([A-Za-z_]\w*)\b/g)) {
+          const nm = im[1];
+          if (/^(?:as|or|and|not|if|None|True|False|match|case|_)$/.test(nm)) continue;
+          const off = im.index ?? 0;
+          let p = off - 1; while (p >= 0 && /\s/.test(patCore[p])) p--;
+          let k = off + nm.length; while (k < patCore.length && /\s/.test(patCore[k])) k++;
+          if (patCore[p] === "." || patCore[k] === "." || patCore[k] === "(" || patCore[k] === "=") continue;
+          envVersion++;
+          delAlias(nm);
+          delTarget(nm);
+          setFlag(nm, POISON);
+        }
+      }
+    }
+    // lambda 形参在 lambda 体内遮蔽同名全局变量：立即调用 (lambda q: os.open(..., q))(2) 或回调用法都不得沿用外层只读值；
+    // 能确定直接调用实参时按实参快照绑定（只读常量放行），否则按 POISON 临时绑定并仅作用本语句。
+    const lambdaRestore: Array<{ name: string, had: boolean, val: string | undefined, alias: boolean }> = [];
+    for (const lm of st.matchAll(/\blambda\s+([^:\n]*?)\s*:/g)) {
+      const params: string[] = [];
+      for (const part of splitPythonTopArgs(lm[1])) {
+        const hd = part.split("=")[0].replace(/^\*+\s*/, "").trim();
+        if (/^[A-Za-z_]\w*$/.test(hd) && !params.includes(hd)) params.push(hd);
+        else if (part.trim()) params.push("");
+      }
+      if (!params.length) continue;
+      let callArgsRaw: string | null = null;
+      const colonPos = (lm.index ?? 0) + lm[0].length - 1;
+      let d = 0, closePos = -1;
+      for (let i = colonPos + 1; i < st.length; i++) {
+        const c = st[i];
+        if (c === "(" || c === "[" || c === "{") d++;
+        else if (c === ")" || c === "]" || c === "}") {
+          if (d === 0) { closePos = i; break; }
+          d--;
+        }
+      }
+      if (closePos >= 0) {
+        let j = closePos + 1;
+        while (j < st.length && /\s/.test(st[j])) j++;
+        if (st[j] === "(") {
+          let ad = 0, endA = -1;
+          for (let i = j; i < st.length; i++) {
+            if (st[i] === "(") ad++;
+            else if (st[i] === ")") { ad--; if (ad === 0) { endA = i; break; } }
+          }
+          if (endA > j) callArgsRaw = st.slice(j + 1, endA);
+        }
+      }
+      const callArgs = callArgsRaw !== null ? splitPythonTopArgs(callArgsRaw).map((x) => x.trim()).filter(Boolean) : [];
+      const directBind = callArgsRaw !== null && callArgs.length === params.length && params.every(Boolean)
+        && !callArgs.some((a) => a.startsWith("*") || /^[A-Za-z_]\w*\s*=/.test(a));
+      const preVals = directBind ? callArgs.map((a) => resolveRhs(a)) : [];
+      for (let pi = 0; pi < params.length; pi++) {
+        const hd = params[pi];
+        if (!hd || lambdaRestore.some((x) => x.name === hd)) continue;
+        lambdaRestore.push({ name: hd, had: flagExprs.has(hd), val: flagExprs.get(hd), alias: validFlagOsAliases.has(hd) });
+        delAlias(hd);
+        delTarget(hd);
+        const pv = directBind ? preVals[pi] : POISON;
+        setFlag(hd, pv === POISON || pv.includes(POISON) ? POISON : pv);
+      }
+    }
+    for (const body of findPythonCallBodies(st, callRe)) {
+      if (bodyFlagsWrite(body)) return true;
+      // 函数体内的 os.open 在实际调用时执行，其引用的全局 os/别名/flags 变量可能在本 def 之后、f() 调用前被重绑定：留待模块层调用点按当时全局环境复核。
+      if (defScopes.length > 0) collectDeferred(body, defScopes[defScopes.length - 1].fnName);
+    }
+    // lambda 形参临时绑定只作用本语句的 os.open 检查，检查后立即恢复外层绑定。
+    for (const lr of lambdaRestore) {
+      if (lr.had) flagExprs.set(lr.name, lr.val); else flagExprs.delete(lr.name);
+      if (lr.alias) validFlagOsAliases.add(lr.name); else validFlagOsAliases.delete(lr.name);
+    }
+    // 记录函数体内对被调函数的调用边（剥掉本行 def 头部自身，避免把 def f(): 误当调用 f），供模块层调用包装函数 g() 时 BFS 找到 f 的延迟项；
+    // 支持裸装饰器 @f 与括号包裹调用 (f)()，且不把被形参/局部非函数赋值遮蔽的名字记录为可调用目标。
+    let scanSt = st;
+    if (defm) scanSt = st.slice(0, defm.index ?? 0) + st.slice((defm.index ?? 0) + defm[0].length);
+    const curFn = defScopes.length ? defScopes[defScopes.length - 1].fnName : "";
+    if (curFn) {
+      let es = callEdges.get(curFn);
+      if (!es) { es = new Set<string>(); callEdges.set(curFn, es); }
+      collectCallNames(scanSt, es);
+    }
+    // 顶层扫描所有赋值号（排除 ==/!=/<=/>=/:=），支持 `a = b = rhs` 链式目标与 `f, x = ...` 元组目标。
+    let depth = 0;
+    const eqs: number[] = [];
+    for (let i = 0; i < st.length; i++) {
+      const ch = st[i];
+      if (ch === "(" || ch === "[" || ch === "{") { depth++; continue; }
+      if (ch === ")" || ch === "]" || ch === "}") { if (depth > 0) depth--; continue; }
+      if (ch !== "=" || depth !== 0) continue;
+      let p = i - 1;
+      while (p >= 0 && /\s/.test(st[p])) p--;
+      const pc = p >= 0 ? st[p] : "";
+      if (pc === "=" || pc === "<" || pc === ">" || pc === "!" || pc === ":") continue;
+      if (st[i + 1] === "=") continue;
+      eqs.push(i);
+    }
+    pending = [];
+    pendingAlias = [];
+    if (eqs.length) {
+      let prevEnd = 0;
+      const perHead: string[][] = [];
+      let firstOp = "=";
+      let anyHeader = false;
+      let anyStar = false;
+      let badHead = false;
+      for (let hi = 0; hi < eqs.length; hi++) {
+        const eIdx = eqs[hi];
+        let k = eIdx - 1;
+        while (k >= 0 && "|&^+*%/<>".includes(st[k])) k--;
+        const op = st.slice(k + 1, eIdx + 1);
+        if (hi === 0) firstOp = op;
+        else if (op !== "=") { badHead = true; break; }
+        const seg = st.slice(prevEnd, k + 1).trim();
+        const hm = /^(?:(?:if|elif|while)\b[^\n:]*|else)\s*:\s*/.exec(seg);
+        if (hi === 0 && hm) anyHeader = true;
+        if (hi > 0 && hm) { badHead = true; break; }
+        const targetPart = hm ? seg.slice(hm[0].length) : seg;
+        const headParts = splitPythonTopArgs(targetPart);
+        if (headParts.some((part) => /^\s*(?:\(\s*)*\*/.test(part))) anyStar = true;
+        const ts = headParts
+          .map((part) => { const tm = /^[()\s*]*([A-Za-z_]\w*)/.exec(part); return tm ? tm[1] : ""; })
+          .filter(Boolean);
+        if (!ts.length) { badHead = true; break; }
+        perHead.push(ts);
+        prevEnd = eIdx + 1;
+      }
+      if (!badHead) {
+        const branchAssign = anyHeader || stmtIndent > effBase;
+        const rhsRaw = st.slice(prevEnd).trim();
+        if (anyStar) {
+          for (const name of perHead.flat()) { delAlias(name); pending.push([name, POISON]); }
+        } else if (perHead.length === 1) {
+          const ts = perHead[0];
+          if (ts.length === 1) {
+            bindOne(ts[0], firstOp, rhsRaw, branchAssign);
+          } else {
+            const rhsParts = splitPythonTopArgs(rhsRaw);
+            for (let ti = 0; ti < ts.length; ti++) {
+              bindOne(ts[ti], firstOp, rhsParts.length === ts.length ? rhsParts[ti] : POISON, branchAssign);
+            }
+          }
+        } else {
+          const allSingle = perHead.every((ts) => ts.length === 1);
+          for (const ts of perHead) for (const name of ts) bindOne(name, firstOp, allSingle ? rhsRaw : POISON, branchAssign);
+        }
+      }
+    }
+    // 语句中的海象赋值（如 if (f:=1): 条件内）不产顶层 =，按 branchAssign 保守合流绑定目标变量供后续 os.open 使用。
+    for (const wm of st.matchAll(/\b([A-Za-z_]\w*)\s*:=/g)) {
+      bindOne(wm[1], "=", walrusRhs(st, (wm.index ?? 0) + wm[0].length), true);
+    }
+    // del 目标在语句执行后解除绑定：别名失效且 flags 绑定置 POISON 保守（Python 中 del 后再读会 NameError 而非保留旧只读常量）。
+    for (const dm of st.matchAll(/\bdel\s+([^;\n]+)/g)) {
+      for (const part of dm[1].split(",")) {
+        const t = /^\s*\(*\s*([A-Za-z_]\w*)\s*\)*\s*$/.exec(part);
+        if (!t) continue;
+        delAlias(t[1]);
+        delTarget(t[1]);
+        pending.push([t[1], POISON]);
+      }
+    }
+    // 在提交本语句 LHS pending 赋值前做调用点复核（Python 先求值 RHS 调用 f() 再绑定左侧目标）：以当前模块全局环境复核所有函数体调用（局部绑定已固定），
+    // 既抓住「F=2; f(); F=0」调用窗口内的真写，也不会把 f() 执行完之后才发生的 os/F 重绑误算到这次已完成的 f() 调用上。
+    if (runDeferredAtCallSite(scanSt)) return true;
+    for (const [name, val] of pending) setFlag(name, val);
+    for (const [name, tgt, br] of pendingAlias) {
+      if (tgt) {
+        if (br) {
+          const old = aliasTargets.get(name);
+          if (old && old.size) {
+            const merged = new Set(old);
+            for (const t of tgt) merged.add(t);
+            setTarget(name, merged);
+          } else setTarget(name, tgt);
+        } else setTarget(name, tgt);
+      } else if (!br) delTarget(name);
+    }
+    if (pending.length) envVersion++;
   }
   return false;
 }
 
 function pythonOsOpenWrite(s) {
   const regions = extractPythonCodeRegions(s);
+  if (regions.length > 32) return true;
   const inputs = regions.length ? regions : [s];
   for (const input of inputs) if (analyzePythonOsOpenInput(input)) return true;
   return false;
@@ -696,7 +1884,9 @@ function isWriteCommand(cmd) {
   const unquoted = flat.replace(/["']/g, "");
   const plain = unquoted.split("`").join("");
   if (curlOutputWrite(s) || (flat !== s && curlOutputWrite(flat)) || (unquoted !== flat && curlOutputWrite(unquoted)) || (plain !== unquoted && curlOutputWrite(plain)) ||
-    pythonExtraWriteCmd(s) || (flat !== s && pythonExtraWriteCmd(flat)) ||
+    // 语句级 Python 分析（pythonExtraWriteCmd）只跑原串 s：折叠换行/去引号会把多行 Python 语句拼成非法单行并破坏 import 绑定识别；
+    // 跨行 heredoc 等真实多行源码在原串 s 中保留换行即可完整分析，shell 混淆正则仍走下方 WRITE_CMD 的 s/flat/unquoted/plain 四路。
+    pythonExtraWriteCmd(s) ||
     WRITE_CMD.some((re) => re.test(s) || (flat !== s && re.test(flat)) || (unquoted !== flat && re.test(unquoted)) || (plain !== unquoted && re.test(plain)))) {
     return true;
   }
@@ -796,6 +1986,78 @@ function normalizeFsPathForMatch(p) {
 // `node -e "require('fs').readFileSync('proj/.env')"` 实测漏过：整个 JS 表达式
 // 被当成一个 token，以 `.env')` 结尾，SECRET_PATH 的 $ 锚点对不上。修法：
 // 双引号 token 之外，再扫一遍其中的单引号片段与含分隔符的子串作候选（去重）。
+// 检索 pattern 与 commit/tag message / --grep 值是正则或说明文本，不是文件路径（如 rg "\.env"、git commit -m "…\.env…"）；
+// 只按参数位置排除 pattern/message 自身，真实路径参数（rg foo .env、rg -e foo .env、rg "\.env" .env、git commit -F .env）仍照常检查。
+const SEARCH_VALUE_FLAGS = new Set([
+  "-g", "--glob", "-t", "--type", "-T", "--type-not", "-C", "--context", "-A", "--after-context", "-B", "--before-context",
+  "-m", "--max-count", "-M", "--max-columns", "-j", "--threads", "--color", "--colors", "--encoding", "--max-depth",
+  "--ignore-file", "--ignore-file-case-insensitive", "-f", "--file", "-r", "--replace", "--engine", "-E",
+]);
+function patternMessageArgIndexes(tokens, cmdIndex, gitInv, flagValuesOnly = false) {
+  const out = new Set<number>();
+  const base = String(tokens[cmdIndex] ?? "").replace(/^.*[\\/]/, "").toLowerCase().replace(/\.exe$/, "");
+  const isGit = base === "git";
+  const sub = isGit && gitInv ? String(gitInv.sub ?? "").toLowerCase() : "";
+  const gitMsg = isGit && (sub === "commit" || sub === "tag");
+  const gitGrep = isGit && sub === "grep";
+  const gitLogGrep = isGit && (sub === "log" || sub === "show");
+  const gitPickaxe = isGit && (sub === "log" || sub === "show" || sub === "diff");
+  const searchCmd = base === "rg" || base === "grep" || gitGrep;
+  if (!gitMsg && !gitLogGrep && !gitPickaxe && !searchCmd) return out;
+  let start = cmdIndex + 1;
+  if (isGit) {
+    while (start < tokens.length && String(tokens[start]).toLowerCase() !== sub) start++;
+    start++;
+  }
+  let patternGiven = false;
+  let pendingKind = ""; // pattern | message | value（value 仅消费下一 token 位置，不排除其路径检查）
+  let dashdash = false;
+  for (let i = start; i < tokens.length; i++) {
+    const t = String(tokens[i] ?? "");
+    const tl = t.toLowerCase();
+    if (pendingKind) {
+      if (pendingKind !== "value") out.add(i);
+      if (pendingKind === "pattern") patternGiven = true;
+      pendingKind = "";
+      continue;
+    }
+    if (!dashdash && t === "--") { dashdash = true; continue; }
+    if (!dashdash && t.startsWith("-") && t !== "-") {
+      if (gitMsg) {
+        if (tl === "-m" || tl === "--message") { pendingKind = "message"; continue; }
+        if (tl.startsWith("--message=")) { out.add(i); continue; }
+        if (!tl.startsWith("--")) {
+          const mPos = tl.indexOf("m");
+          if (mPos > 0) {
+            if (mPos === tl.length - 1) pendingKind = "message"; else out.add(i);
+            continue;
+          }
+        }
+      }
+      if (gitLogGrep) {
+        if (tl === "--grep") { pendingKind = "pattern"; continue; }
+        if (tl.startsWith("--grep=")) { out.add(i); continue; }
+      }
+      if (gitPickaxe) {
+        // -S/-G 取差分检索串（如 git log -S .env），不是文件路径；大小写精确（-g 是 walk-reflogs 无参开关，不能当 -G 吞下一 token）。
+        if (t === "-S" || t === "-G") { pendingKind = "pattern"; continue; }
+        if ((t.startsWith("-S") || t.startsWith("-G")) && t.length > 2) { out.add(i); continue; }
+      }
+      if (searchCmd) {
+        if (t === "-e" || tl === "--regexp") { pendingKind = "pattern"; continue; }
+        if (t.startsWith("-e") && !t.startsWith("--") && t.length > 2) { out.add(i); patternGiven = true; continue; }
+        if (tl.startsWith("--regexp=")) { out.add(i); patternGiven = true; continue; }
+        if (SEARCH_VALUE_FLAGS.has(t) || SEARCH_VALUE_FLAGS.has(tl)) { pendingKind = "value"; continue; }
+      }
+      continue;
+    }
+    // flagValuesOnly=true 供外层 re 补充循环调用：不额外跳过 rg 裸位置首参（如 `rg ".env"` 在既有七轮冻结测试中是 --auto 硬拦对象），
+    // 只补齐旗标值（-m/--message/--grep/-e/--regexp/-S/-G 值）在外层 re 中被重复 push 的误拦；路径位置始终不排除。
+    if (searchCmd && !patternGiven) { if (!flagValuesOnly) out.add(i); patternGiven = true; }
+  }
+  return out;
+}
+
 function pathsInCommand(cmd) {
   if (!cmd) return [];
   const out = [];
@@ -813,7 +2075,8 @@ function pathsInCommand(cmd) {
     if (innerProse) {
       // 内层散词仅在形如绝对/相对前缀路径时才可能是真实读取目标（ssh 远程串等非 shell wrapper 场景）；
       // 普通散文里的 `docs/.env` 不接收，避免提交信息被误拦。真实 shell -c 内嵌脚本由下方遍历兜底。
-      if (/(?:^[\\/]|^[A-Za-z]:[\\/]|^\.{1,2}[\\/]|^~[\\/])/.test(form) && !seen.has(form)) { seen.add(form); out.push(form); }
+      // `\.env` / `\.npmrc` 等反斜杠紧跟点号是正则转义而非散文路径；内嵌 shell 脚本的真实 `\.env` 由下方 forEachShellTokens 以 inner=false 兜底。
+      if (/(?:^[\\/]|^[A-Za-z]:[\\/]|^\.{1,2}[\\/]|^~[\\/])/.test(form) && !/^\\\./.test(form) && !seen.has(form)) { seen.add(form); out.push(form); }
       return;
     }
     // 裸密钥文件名（无分隔符也能读取内容）：.env 系/auth.json/id_*/凭证明文文件。
@@ -830,6 +2093,7 @@ function pathsInCommand(cmd) {
   };
   const copyCmd = /\b(?:scp|rsync)(?:\.exe)?\b/i.test(cmd);
   const atFileRefCmd = /\b(?:curl|wget)(?:\.exe)?\b/i.test(cmd);
+  const curlRefCmd = /\bcurl(?:\.exe)?\b/i.test(cmd);
   // 外层正则拆 token 不切花括号，可捕获 forEachShellTokens（按 {} 切段）会拆开的 `stash@{0}:.env` 等引用；
   // rev 右半要求非空白首字符，提交信息散文 `docs: git show ...` 不会剥出有效路径。
   // revCmdGlobal 按分隔符切段后在段内跑原正则（段内无分隔符，语义与原整串正则严格等价；各段长度和 ≤ cmd 长度，O(n) 无跨段扫尾）。
@@ -849,6 +2113,14 @@ function pathsInCommand(cmd) {
       // rsync --exclude / robocopy /XF / rg --exclude 等排除模式值只是匹配模式而非读写目标：
       // 连凭证名也一律不注入（`rg --exclude .env`、`tar --exclude=.env`、`robocopy /XF .env` 实测被误拦）。
       return;
+    }
+    // curl 短选项紧贴参数值：-d@file / -sd@file 的 @file 是读取上传文件，-T<file> 直接把路径作为上传文件参数；
+    // 字符类 [sSkLviI] 与 d/T 互斥，纯线性无回溯。curl -d.env（无 @）只是发送字面字符串 ".env"，不读文件，保持放行。
+    if (curlRefCmd && !inner && val.length > 2 && val[0] === "-" && val[1] !== "-") {
+      const dm = /^-[sSkLviI]*d(@\S+)$/.exec(val);
+      if (dm) inspectValue(dm[1], inner, false, innerProse, false, false, revSplit, depth + 1);
+      const tm = /^-[sSkLviI]*T(\S+)$/.exec(val);
+      if (tm && tm[1]) accept(tm[1], inner, false);
     }
     // curl/wget 的 @file / <file 引用语法（--data-binary @.env、-F f=@auth.json、-d @.npmrc、-F "f=<.env"）：
     // 整 token 以 @/< 开头不命中任何路径锚点，剥去引用前缀（表单 ;type= 等后缀截断）后按真实文件路径复核。
@@ -915,9 +2187,46 @@ function pathsInCommand(cmd) {
     if (dm[1]) push(dm[1]);
   }
   const re = /"([^"]+)"|'([^']+)'|([^\s"'|;&<>()]+)/g;
+  // 2026-12-31 查漏补缺：外层 re 循环此前把 `-m .env`、`--grep .env`、`-S .env`、`rg -e ".env" src` 等
+  // 已被 forEachShellTokens 按 patternArgIdx 排除的 pattern/message 参数再次 push 回候选（单 token 无空格散文豁免）。
+  // 这里在外层 re 的同一 token 序列上按 shell 分隔符切段，复用 patternMessageArgIndexes 精确标出 pattern/message 序号跳过；
+  // 路径位置（`--` 后、`-S foo -- .env` 的 `.env` 等）不在排除序号内，仍由下方两路照常检查。
+  const outerMatches = [];
+  {
+    let om;
+    re.lastIndex = 0;
+    while ((om = re.exec(cmd)) !== null) {
+      const t = om[1] ?? om[2] ?? om[3];
+      if (t) outerMatches.push({ ord: outerMatches.length, mIndex: om.index, len: om[0].length, t });
+    }
+  }
+  const outerPatternSkip = new Set<number>();
+  {
+    let segStart = 0;
+    const flushOuterSeg = (end) => {
+      if (end <= segStart) return;
+      const group = outerMatches.slice(segStart, end);
+      const segToks = group.map((g) => g.t);
+      const { cmdIndex } = findGitCommandIndex(segToks);
+      const exIdx = patternMessageArgIndexes(segToks, cmdIndex, parseGitInvocation(segToks), true);
+      for (const idx of exIdx) if (idx >= 0 && idx < group.length) outerPatternSkip.add(group[idx].ord);
+    };
+    for (let k = 1; k < outerMatches.length; k++) {
+      const prev = outerMatches[k - 1];
+      const cur = outerMatches[k];
+      if (/[\n;&|<>()`]/.test(cmd.slice(prev.mIndex + prev.len, cur.mIndex))) {
+        flushOuterSeg(k);
+        segStart = k;
+      }
+    }
+    flushOuterSeg(outerMatches.length);
+  }
+  re.lastIndex = 0;
   let m;
+  let mOrd = 0;
   let prevToken = "";
   let roboEx = false; // robocopy /XF 与 /XD 接受空格分隔的多个排除项，直到下一个 / 开关（与单值 rsync --exclude 不同）
+  const jsTemplateCmd = /\b(?:node|deno|bun)(?:\.exe)?\b[^\n;&|]*?(?:\s-[ep]\b|\s--eval\b|\seval\b)/i.test(cmd);
   const isExcludeFlag = (s) => s === "--exclude" || s === "/xf" || s === "/xd";
   const stepRoboEx = (t) => {
     const prevIn = roboEx;
@@ -928,7 +2237,11 @@ function pathsInCommand(cmd) {
   };
   while ((m = re.exec(cmd)) !== null) {
     const t = m[1] ?? m[2] ?? m[3];
+    const ord = mOrd++;
     if (!t) continue;
+    // 外层正则重复抽取的裸正则转义片段（\.env）、pattern/message 参数（outerPatternSkip）与检索旗标内联值跳过；
+    // 真实路径位置仍由下方 forEachShellTokens 按参数位置复核（pattern/message 索引排除，路径位置不排除），不会漏放。
+    if (outerPatternSkip.has(ord) || t.startsWith("\\.") || /^--(?:grep|regexp|message)=/i.test(t)) { prevToken = t; continue; }
     const exEq = /^--exclude=/i.test(t);
     const exArg = stepRoboEx(t) || isExcludeFlag(prevToken.toLowerCase());
     if (exEq) inspectValue(t.slice(t.indexOf("=") + 1), false, false, false, true);
@@ -937,12 +2250,48 @@ function pathsInCommand(cmd) {
     // 未加内层引号的散词（im[2]）按 innerProse=true 只收带路径分隔符的形态，避免提交信息散文误伤。
     // 外层双引号对应内层单引号（node -e "... '.env' ..."），外层单引号对称对应内层双引号。
     if (!exEq && (m[1] || m[2])) {
-      const inner = m[1] ? /'([^']+)'|([^\s'"]+)/g : /"([^"]+)"|([^\s'"]+)/g;
       const body = m[1] ?? m[2];
-      let im;
-      while ((im = inner.exec(body)) !== null) {
-        const it = im[1] ?? im[2];
-        if (it && it !== body) push(it, true, im[1] === undefined);
+      const q = m[1] ? "'" : '"';
+      if (jsTemplateCmd) {
+        for (const tm of body.matchAll(/`([^`]+)`/g)) if (tm[1]) push(tm[1], true, false);
+      }
+      // 引号感知的内层字面量扫描（识别 ''' / """ 三引号与 \ 转义），替代易被三引号/撇号错配的 /'([^']+)'/ 正则：
+      // 旧正则在 '''it's...''' 后会把配对位置推偏，把真实引号路径吞进散文段（innerProse=true）过滤掉而漏候选。
+      let bi = 0;
+      const bl = body.length;
+      while (bi < bl) {
+        const bc = body[bi];
+        if (bc === "'" || bc === '"') {
+          if (bc !== q) { bi++; continue; }
+          let end = -1;
+          let cs = bi + 1;
+          if (body.startsWith(q + q + q, bi)) {
+            cs = bi + 3;
+            for (let k = cs; k < bl; k++) {
+              if (body[k] === "\\") { k++; continue; }
+              if (body.startsWith(q + q + q, k)) { end = k; break; }
+            }
+            if (end >= 0) bi = end + 3;
+          } else {
+            for (let k = cs; k < bl; k++) {
+              if (body[k] === "\\") { k++; continue; }
+              if (body[k] === q) { end = k; break; }
+            }
+            if (end >= 0) bi = end + 1;
+          }
+          if (end >= 0) {
+            const it = body.slice(cs, end);
+            if (it && it !== body) push(it, true, false);
+            continue;
+          }
+          bi++;
+          continue;
+        }
+        if (/\s/.test(bc)) { bi++; continue; }
+        const start = bi;
+        while (bi < bl && !/[\s'"]/.test(body[bi])) bi++;
+        const it = body.slice(start, bi);
+        if (it && it !== body) push(it, true, true);
       }
     }
     prevToken = t;
@@ -953,6 +2302,10 @@ function pathsInCommand(cmd) {
   // 包管理器显式锁文件维护参数的目标文件名不在命令行字面出现，按命令位 token 判定注入对应锁文件候选
   // （与 isWriteCommand 共用 pkgLockWriteTargets，散文引号内提及不注入；npm 存在 shrinkwrap 时改 shrinkwrap 故两者均注入）。
   for (const target of pkgLockWriteTargets(cmd)) push(target);
+  // 外层双引号内反斜杠转义的内层引号字面量（如 python -c "... \"package-lock.json\" ..."）会被外层 re 的 [^"] 截断，
+  // 使路径只剩带尾反斜杠残片而漏候选；单独按成对 \"...\" / \'...\' 抽取补 inner 候选（无嵌套量词、限长 4096 覆盖 PATH_MAX 线性扫描）。
+  for (const em of cmd.matchAll(/\\"([^"\n]{1,4096})\\"/g)) if (em[1]) push(em[1], true, false);
+  for (const em of cmd.matchAll(/\\'([^'\n]{1,4096})\\'/g)) if (em[1]) push(em[1], true, false);
   forEachShellTokens(cmd, (tokens) => {
     roboEx = false;
     const psTokens = stripPsAssignmentTokens(tokens);
@@ -982,12 +2335,13 @@ function pathsInCommand(cmd) {
       }
     }
     const gitInv = parseGitInvocation(tokens);
+    const patternArgIdx = patternMessageArgIndexes(psTokens, psCmdIndex, gitInv);
     const revPathGit = Boolean(gitInv && (gitInv.sub === "show" || gitInv.sub === "cat-file" || gitInv.sub === "archive" || gitInv.sub === "ls-tree"));
     for (let i = 0; i < psTokens.length; i++) {
       const tk = psTokens[i];
       if (typeof tk !== "string" || !tk) continue;
       const prev = i > 0 ? String(psTokens[i - 1] ?? "").toLowerCase() : "";
-      const exArg = stepRoboEx(tk) || isExcludeFlag(prev);
+      const exArg = stepRoboEx(tk) || isExcludeFlag(prev) || patternArgIdx.has(i);
       const psArr = i > 0 && !tk.startsWith("-") && (
         (psReadHead && prev !== "-pattern" && prev !== "-encoding" && prev !== "-filter") ||
         (psWriteHead && (psPathArgIdx.has(i) || isPsPathFlagToken(prev)))
@@ -1049,7 +2403,8 @@ function grepGlobToRegExp(glob) {
       out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
   }
-  try { return new RegExp("^" + out + "$", "i"); } catch { return null; }
+  // V8 懒编译：new RegExp 构造不抛不代表能编译，须在 try 内先 test("") 触发编译，避免后续 .test 抛「Regular expression too large」逃逸。
+  try { const re = new RegExp("^" + out + "$", "i"); re.test(""); return re; } catch { return null; }
 }
 // 花括号展开上限 16：超限（备选 >16 或多组组合 >16）返回 null 而不是原文/前 16 截断——
 // 原文含字面 {} 无法匹配 SECRET_PATH，截断则会漏掉后半组合里的 .env，调用方须对 null fail-closed。
@@ -1305,6 +2660,14 @@ function tokenizeSegment(seg, posix = process.platform !== "win32") {
     if (/\s/.test(ch)) {
       if (hasCur) { out.push(cur); cur = ""; hasCur = false; }
       i++;
+      continue;
+    }
+    // 引号外重定向符 `<`/`>` 是控制分隔符而非路径字符：紧贴文件名的 `echo x>package-lock.json`、`cat<.env`
+    // 原先合成 `x>package-lock.json` 单 token 使路径/命令位判定漏检；拆开后文件参数独立成 token（引号内字面 <> 不受影响）。
+    if (ch === "<" || ch === ">") {
+      if (hasCur) { out.push(cur); cur = ""; hasCur = false; }
+      i++;
+      while (i < raw.length && (raw[i] === "<" || raw[i] === ">")) i++;
       continue;
     }
     hasCur = true;
@@ -2790,6 +4153,14 @@ function blockAutoWalk(raw, depth, startDir, posix = process.platform !== "win32
       }
     }
     for (const e of shellInnerScriptEntries(tokens)) {
+      const r = blockAutoWalk(e.script, depth + 1, curDir, e.posix);
+      if (r) return r;
+    }
+  }
+  // Start-Process/saps/start 的 -ArgumentList（含 @(...) 数组、逗号串、-Command 粘合串）载荷走独立分组解析：
+  // scanShell 在括号处切段会拆散 @(...) 数组，仅靠 shellInnerScriptEntries 会漏掉 --auto 下内层 git push/branch -D 等。
+  for (const tokens of startProcessTokenGroups(input, posix)) {
+    for (const e of startProcessInnerScriptEntries(tokens)) {
       const r = blockAutoWalk(e.script, depth + 1, curDir, e.posix);
       if (r) return r;
     }

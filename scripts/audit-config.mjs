@@ -19,10 +19,23 @@ const HOME = os.homedir();
 // 部署副本候选同 loadCfg：KILO_CONFIG_DIR → 默认 CLI 配置目录，各试 kilo.json/.jsonc；
 // Desktop 运行态 KILO_CONFIG_DIR 指向仅含桩 .jsonc 的 runtime 目录，跳过桩审计真实部署副本。
 // 候选存在但 JSON/JSONC 损坏时立即交回它（由 R1 报解析失败），不静默改审另一份。
+// 与 lib/hx-client.ts baseUrlRejectReason 白名单一致：https 任意主机，或 loopback（127.0.0.1/localhost/[::1]）http；
+// 运行时拒绝非 loopback http 候选并继续回退，审计选路也须跳过，避免审计目标与运行时实际加载配置不一致。
+function allowedBaseUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  let u;
+  try { u = new URL(raw.trim()); } catch { return false; }
+  if (u.protocol === "https:") return true;
+  if (u.protocol !== "http:") return false;
+  const host = String(u.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
 function pickDeployedPath() {
   const defaultDir = path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "kilo");
   const primaryDir = process.env.KILO_CONFIG_DIR || defaultDir;
-  const dirs = path.resolve(primaryDir) === path.resolve(defaultDir) ? [primaryDir] : [primaryDir, defaultDir];
+  // KILO_HX_NO_CFG_FALLBACK=1 时运行时禁用跨目录回退，审计同样只审主目录候选（与 loadCfg configCandidates 对齐）。
+  const noFallback = process.env.KILO_HX_NO_CFG_FALLBACK === "1";
+  const dirs = (noFallback || path.resolve(primaryDir) === path.resolve(defaultDir)) ? [primaryDir] : [primaryDir, defaultDir];
   let firstExisting = "";
   for (const d of dirs) {
     for (const f of ["kilo.json", "kilo.jsonc"]) {
@@ -35,7 +48,7 @@ function pickDeployedPath() {
         j = f.endsWith(".jsonc") ? parseJsonTolerant(rawCand) : JSON.parse(rawCand.replace(/^\uFEFF+/, ""));
       } catch { return p; }
       const opts = j?.provider?.openllamas?.options ?? j?.provider?.hx?.options;
-      if (typeof opts?.baseURL === "string" && opts.baseURL.trim()) return p;
+      if (allowedBaseUrl(opts?.baseURL)) return p;
     }
   }
   return firstExisting || path.join(primaryDir, "kilo.json");
@@ -255,6 +268,7 @@ const pick = (c) => {
     failover: p.failover,
     moa: p.moa,
     dual_review: p.dual_review,
+    autoDecide: p.auto_decide,
     models: Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { modalities: v.modalities, attachment: v.attachment, variants: v.variants, limit: v.limit }])),
     small: c?.small_model, subagent: c?.subagent_model, memory: c?.memory_model,
     timeout: p.timeout,
@@ -279,23 +293,31 @@ const drift = routeDiff(JSON.parse(pick(cfg)), JSON.parse(pick(tmpl)));
 t("R12 部署副本与模板路由逐字段一致（零漂移）", !drift, drift);
 // 2026-12-31 查漏：宿主 WLe.timeout 会把 options.chunkTimeout 映射成 streamText timeout.chunkMs，
 // 该定时器在工具执行期不解除，会把超时 bash 掐成假「User aborted」；部署副本必须已迁移到 sseIdleTimeoutMs。
+const openOpts = openProv?.options ?? {};
+const legacyOpts = legacyProv?.options ?? {};
+const chunkHits = [];
+if ("chunkTimeout" in openOpts) chunkHits.push(`provider.options.chunkTimeout=${JSON.stringify(openOpts.chunkTimeout)}`);
+if ("chunkTimeout" in legacyOpts) chunkHits.push(`${openProv ? "provider.hx.options" : "provider.options"}.chunkTimeout=${JSON.stringify(legacyOpts.chunkTimeout)}`);
 t(
-  "R12b 部署副本未残留危险键 provider.options.chunkTimeout（须用 sseIdleTimeoutMs）",
-  !("chunkTimeout" in opts),
-  "chunkTimeout" in opts ? `provider.options.chunkTimeout=${JSON.stringify(opts.chunkTimeout)}（改配 sseIdleTimeoutMs）` : "",
+  "R12b 部署副本未残留危险键 provider.options.chunkTimeout（含并存 hx 旧结构，须用 sseIdleTimeoutMs）",
+  chunkHits.length === 0,
+  chunkHits.join("; "),
 );
-// 2026-12-31 第五轮查漏：不只查危险键缺位，还须校验模板与部署副本的新键均为有限正数且在
-// setTimeout 上限内（boolean/数组/对象/空串/超界都会在看门狗或 hx-client 里失真），并拦截模板本身残留
-// chunkTimeout。口径与 hx-client positiveTimeoutMs、hx-failover validWatchdogMs 对齐：接受 number 或
-// 数字字符串（"180000" 运行时可正常生效，审计不能误报 FAIL）。
+// 2026-12-31 第五轮查漏：不只查危险键缺位，还须校验模板与部署副本的新键均为有限正整数毫秒且在
+// setTimeout 上限内（boolean/数组/对象/空串/0x 进制/指数/小数/超界都会在看门狗或 hx-client 里失真），并拦截模板本身残留
+// chunkTimeout。口径与 hx-client positiveTimeoutMs、hx-failover validWatchdogMs 对齐：接受整数 number 或十进制整数字符串
+// （"180000" 运行时可正常生效，审计不能误报 FAIL）。
 const tmplOpts = tmpl?.provider?.openllamas?.options ?? tmpl?.provider?.hx?.options ?? {};
 const validIdleMs = (v) => {
-  if (typeof v !== "number" && typeof v !== "string") return false;
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 && n <= 2_147_483_647;
+  if (typeof v === "number") return Number.isInteger(v) && v > 0 && v <= 2_147_483_647;
+  if (typeof v !== "string") return false;
+  const s = v.trim();
+  if (!/^\d+$/.test(s)) return false;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647;
 };
 t(
-  "R12c 模板与部署副本 sseIdleTimeoutMs 为有限正数（≤2^31-1，number 或数字字符串）且模板无 chunkTimeout 残留",
+  "R12c 模板与部署副本 sseIdleTimeoutMs 为正整数毫秒（≤2^31-1，number 或十进制整数字符串）且模板无 chunkTimeout 残留",
   validIdleMs(opts.sseIdleTimeoutMs) && validIdleMs(tmplOpts.sseIdleTimeoutMs) && !("chunkTimeout" in tmplOpts),
   `模板.sseIdleTimeoutMs=${JSON.stringify(tmplOpts.sseIdleTimeoutMs)} 部署.sseIdleTimeoutMs=${JSON.stringify(opts.sseIdleTimeoutMs)} 模板.chunkTimeout=${JSON.stringify(tmplOpts.chunkTimeout)}`,
 );

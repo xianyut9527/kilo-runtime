@@ -362,6 +362,77 @@ try {
     assert.ok(readRepo("docs/GUIDE-EN.md").includes(`${th}+ code files`), `GUIDE-EN.md 阈值须与 QG ${th}+ 一致`);
   }
 
+  // 2026-12-31 审查回归：auto_decide 纳入 R12 零漂移、并存 hx 旧结构 chunkTimeout 被 R12b 点名、
+  // R12c 拒绝非十进制/非整数伪装值、pickDeployedPath 与运行时选路（NO_CFG_FALLBACK 与 baseURL 白名单）一致。
+  write();
+  const origAutoDecide = cfg.provider.openllamas.options.auto_decide;
+  const hadAutoDecide = Object.hasOwn(cfg.provider.openllamas.options, "auto_decide");
+  cfg.provider.openllamas.options.auto_decide = { ...(origAutoDecide && typeof origAutoDecide === "object" ? origAutoDecide : {}), model: "audit-drift-probe-model" };
+  write();
+  const adDrift = run();
+  assert.equal(adDrift.status, 1, adDrift.stdout);
+  assert.match(adDrift.stdout, /FAIL R12 .*\$\.autoDecide/);
+  if (hadAutoDecide) cfg.provider.openllamas.options.auto_decide = origAutoDecide; else delete cfg.provider.openllamas.options.auto_decide;
+  write();
+
+  // openllamas 与 hx 并存时 hx.options.chunkTimeout 也必须报 R12b（不能被 openllamas 存在掩盖）。
+  cfg.provider.hx = { options: { baseURL: "https://stub.local/v1", chunkTimeout: 5000 } };
+  write();
+  const bothProvChunk = run();
+  assert.equal(bothProvChunk.status, 1, bothProvChunk.stdout);
+  assert.doesNotMatch(bothProvChunk.stderr, /TypeError/);
+  assert.match(bothProvChunk.stdout, /FAIL R12b .*provider\.hx\.options\.chunkTimeout=5000/);
+  delete cfg.provider.hx;
+  write();
+  const afterHxChunk = run();
+  assert.equal(afterHxChunk.status, 0, `removing legacy hx chunkTimeout must restore clean pass:\n${afterHxChunk.stdout}\n${afterHxChunk.stderr}`);
+
+  // R12c 严格整数口径：十六进制/二进制/八进制/指数/小数/0/负数一律 FAIL（运行时不会按预期毫秒生效）。
+  for (const badVal of ["0x10", "0b10", "0o10", "1e5", "180.5", 180.5, 0, -5, "0"]) {
+    cfg.provider.openllamas.options.sseIdleTimeoutMs = badVal;
+    write();
+    const rBad = run();
+    assert.equal(rBad.status, 1, `sseIdleTimeoutMs=${JSON.stringify(badVal)} must fail:\n${rBad.stdout}`);
+    assert.match(rBad.stdout, /FAIL R12c .*部署\.sseIdleTimeoutMs=/);
+  }
+  cfg.provider.openllamas.options.sseIdleTimeoutMs = originalIdle;
+  write();
+
+  // pickDeployedPath 选路：默认目录 kiloDir 放干净基线，KILO_CONFIG_DIR 指向 priDir 放对抗配置。
+  const priDir = path.join(tmp, "pri-config");
+  fs.mkdirSync(priDir, { recursive: true });
+  const priFile = path.join(priDir, "kilo.json");
+  write(); // 确保默认目录 deployed 为干净基线
+
+  // ① pri 非 loopback http baseURL + 非法 sseIdleTimeoutMs：运行时跳过 pri 回退默认目录，审计也必须跳过 pri。
+  const priNonLoopback = JSON.parse(JSON.stringify(cfg));
+  priNonLoopback.provider.openllamas.options.baseURL = "http://remote.evil.example/v1";
+  priNonLoopback.provider.openllamas.options.sseIdleTimeoutMs = true;
+  fs.writeFileSync(priFile, JSON.stringify(priNonLoopback, null, 2));
+  const nonLoopbackPicked = run({ KILO_CONFIG_DIR: priDir, KILO_HX_NO_CFG_FALLBACK: "" });
+  assert.equal(nonLoopbackPicked.status, 0, `non-loopback http pri must be skipped for default config:\n${nonLoopbackPicked.stdout}\n${nonLoopbackPicked.stderr}`);
+  assert.match(nonLoopbackPicked.stdout, /PASS R12c /);
+
+  // ② pri loopback http baseURL（允许）+ 非法 sseIdleTimeoutMs：审计选中 pri 并报 R12c。
+  const priLoopback = JSON.parse(JSON.stringify(priNonLoopback));
+  priLoopback.provider.openllamas.options.baseURL = "http://127.0.0.1:9/v1";
+  fs.writeFileSync(priFile, JSON.stringify(priLoopback, null, 2));
+  const loopbackPicked = run({ KILO_CONFIG_DIR: priDir, KILO_HX_NO_CFG_FALLBACK: "" });
+  assert.equal(loopbackPicked.status, 1, loopbackPicked.stdout);
+  assert.match(loopbackPicked.stdout, /FAIL R12c .*部署\.sseIdleTimeoutMs=true/);
+
+  // ③ pri 无 baseURL + 非法 sseIdleTimeoutMs：NO_CFG_FALLBACK=1 时运行时只查 pri 目录（候选全部不合规则用 firstExisting），
+  //    审计同口径审 pri（R12c FAIL）；不设 NO_CFG_FALLBACK 时回退默认目录干净基线 PASS。
+  const priNoBase = JSON.parse(JSON.stringify(priNonLoopback));
+  delete priNoBase.provider.openllamas.options.baseURL;
+  fs.writeFileSync(priFile, JSON.stringify(priNoBase, null, 2));
+  const fbDefault = run({ KILO_CONFIG_DIR: priDir, KILO_HX_NO_CFG_FALLBACK: "" });
+  assert.equal(fbDefault.status, 0, `default fallback to clean config must pass:\n${fbDefault.stdout}\n${fbDefault.stderr}`);
+  const fbDisabled = run({ KILO_CONFIG_DIR: priDir, KILO_HX_NO_CFG_FALLBACK: "1" });
+  assert.equal(fbDisabled.status, 1, fbDisabled.stdout);
+  assert.match(fbDisabled.stdout, /FAIL R12c .*部署\.sseIdleTimeoutMs=true/);
+  write();
+
   console.log("[test-audit-config] clean/self-review/pins/missing-subtree/config-dir/desktop-fallback/bom/jsonc/hx-only/no-provider/disabled-tools-threshold passed");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

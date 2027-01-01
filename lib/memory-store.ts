@@ -128,6 +128,73 @@ export function maskValue(v) {
   return s.length <= 6 ? "***" : s.slice(0, 4) + "***" + s.slice(-2);
 }
 
+// 口令键后的「中文自然语言问句/题干」窄豁免判定：供 memory-store 入库脱敏与 auto-decide 外发脱敏共用同一口径（单一实现不漂移）。
+// 默认（allowShortAsciiWords=false，用于口令/令牌/裸字段）只认纯中文叙述（汉字 ≥6 且无 `=` 与任何 ASCII 字母数字），
+// 彻底排除纯字母/连字符口令嵌入中文问句绕过（如 password:\n这是中文密码correcthorse？、my-secret-pass）。
+// Cookie 题干等确含英文协议名词的问句可传 allowShortAsciiWords=true：仅放宽 cookie/http/https（不区分大小写，≤3 处），
+// 其余字符仅限汉字、空白与中英文常用标点；密码词（如 secret、correcthorse）、数字、连字符组合一律拒绝。全部正则线性 O(n)。
+export function isNaturalLanguageProseValue(val: unknown, allowShortAsciiWords = false): boolean {
+  const s = String(val ?? "").trim();
+  if (!s || s.includes("=")) return false;
+  if ((s.match(/[\u4e00-\u9fff]/g) || []).length < 6) return false;
+  if (!allowShortAsciiWords) return !/[A-Za-z0-9]/.test(s);
+  if (/[^A-Za-z\s\u4e00-\u9fff\uff00-\uffef\u3000-\u303f?!.,()（）]/.test(s)) return false;
+  const words = s.match(/[A-Za-z]+/g) || [];
+  return words.length <= 3 && words.every((w) => /^(?:cookie|http|https)$/i.test(w));
+}
+
+const QUERY_KEY_BASE_RE = /^(?:api[_.-]?key|access[_-]?token|(?:[A-Za-z0-9_.-]*[-_.])?(?:token|key|secret|signature|credential|password))$/i;
+
+// 单个 query 子段（不含前导 `?`/`&`/`#`，内部不含字面 `;`/`%3B` 分隔符）：取首个 `=` 或任意层百分号编码 `=`
+// （第 k 层编码形态为 `%` + `"25"`×(k-1) + `3D`（不区分 `D` 大小写），如 `%3D`/`%253D`/`%25253D`）为分隔符，
+// 循环百分号解码键名至不动点（以字符扫描预算和 64 趟上限兜底，超限仍未收敛或键名含残缺 % 解码抛错均 fail-closed 拒绝该参数值）后截首个 `[` 前主键判敏感。
+// 覆盖任意嵌套下标（`token[a[b]]`）、任意重百分号编码键名/下标/等号（`%74oken`/`%25252574oken`/`token%253Dval`）；
+// 返回含分隔符的前缀供调用方拼接掩码值，非敏感子段或空值返回 null。`%` 非 `2`/`5`，各 `%` 起点的 `25` 游程互不相交，扫描严格 O(seg.length)。
+export function querySensitiveParamPrefix(seg: string): string | null {
+  let sepIdx = -1;
+  let sepLen = 0;
+  for (let i = 0; i < seg.length; i++) {
+    if (seg[i] === "=") { sepIdx = i; sepLen = 1; break; }
+    if (seg[i] === "%") {
+      let j = i + 1;
+      while (seg[j] === "2" && seg[j + 1] === "5") j += 2;
+      if (seg[j] === "3" && (seg[j + 1] === "d" || seg[j + 1] === "D")) { sepIdx = i; sepLen = j - i + 2; break; }
+      i = j - 1; // `[i+1, j)` 仅含完整 `25` 对（无 `%`），跳过不遗漏后续 `%`，且 i 严格递增不死循环
+    }
+  }
+  if (sepIdx < 0 || sepIdx + sepLen >= seg.length) return null;
+  const rawKey = seg.slice(0, sepIdx);
+  let key = rawKey;
+  let budget = Math.max(16384, rawKey.length * 6);
+  let settled = !key.includes("%");
+  for (let d = 0; d < 64 && !settled && budget > 0; d++) {
+    budget -= key.length * 3; // 每趟按约 3 次 key 线性扫描计费（includes("%")、decodeURIComponent 读取与产出复制），使累计扫描字符数 <= 初始预算
+    let next = key;
+    try { next = decodeURIComponent(key); } catch { return seg.slice(0, sepIdx + sepLen); } // 键名含残缺/非法 % 编码（decode 抛错）：fail-closed 掩除参数值
+    if (next === key) { settled = true; break; }
+    key = next;
+    if (!key.includes("%")) settled = true;
+  }
+  if (!settled) return seg.slice(0, sepIdx + sepLen); // 编码层数超预算仍未收敛：fail-closed 拒绝（掩除参数值）
+  const bracket = key.indexOf("[");
+  const baseKey = bracket < 0 ? key : key.slice(0, bracket);
+  if (!QUERY_KEY_BASE_RE.test(baseKey)) return null;
+  return seg.slice(0, sepIdx + sepLen);
+}
+
+// 兼容 `;`、`%3B`/`%3b` 作查询参数分隔符（如 `?x=1;token=SECRET`、`?x=1%3Btoken=SECRET`）：param 按分隔符切子段逐段判敏感，
+// 原分隔符拼写原样保留接回；非敏感子段零改动，split 分隔模式无嵌套量词、子段互不相交，严格 O(n)。`#` fragment 参数由外层 `[?&#]` 正则切分。
+// 契约边界：子分隔符仅识别单层 `;`/`%3B`/`%3b` 与外层 `?`/`&`/`#`（`%253B`/`%2526`/`%2523` 等多层编码子分隔符不在本契约内）；
+// 等号分隔符支持多层编码（`=`/`%3D`/`%253D`...），因为「键与值的分界」必须在同一编码层不可剥离时也能定位键名。
+// `mask` 由调用方传入（`redactQueryParamSegments(param: string, mask: (v: string) => string): string`）：memory-store 用 maskValue 指纹，外发用全 `***`。
+export function redactQueryParamSegments(param: string, mask: (v: string) => string): string {
+  return param.split(/(;|%3[bB])/).map((part, idx) => {
+    if (idx % 2 === 1) return part; // 捕获组中的原分隔符（; 或 %3B/%3b）原样保留
+    const p = querySensitiveParamPrefix(part);
+    return p === null ? part : `${p}${mask(part.slice(p.length))}`;
+  }).join("");
+}
+
 // A2 写路径脱敏：sk-/eyJ 保持 v2 行为（sk-***/eyJ***，先替换防止被通用键值模式二次掩码）；
 // v3 新增（全部 /i，只掩口令值、保留键名与 scheme）：
 //   Authorization 头 / password|secret|token|api_key 类键值 / URL query token / 裸连接串 / 邮箱。
@@ -135,23 +202,47 @@ export function maskValue(v) {
 export function redactSecrets(text) {
   return String(text ?? "")
     // PEM 私钥块整段掩码（含头尾行；RSA/EC/OPENSSH/ENCRYPTED/PGP BLOCK 全覆盖）——多行密钥任何片段不入库
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, "***private-key***")
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi, "***private-key***")
+    // 截断/未闭合 PEM（无 END 行）：掩码 BEGIN 头后连续 base64 行，保留后续含空格正文行
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n[A-Za-z0-9+/=]{8,})+/gi, "***private-key***")
     .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
-    // 三段式 JWT 整串掩码（header.payload.signature 一次吞掉）——必须先于单段 eyJ 规则，防 payload/签名段漏掩
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "eyJ***")
+    // 三段式 JWT / 五段式 JWE 整串掩码（全部点分段一次吞掉）——必须先于单段 eyJ 规则，防 payload/签名或密文/tag 段漏掩
+    .replace(/\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,}/g, "eyJ***")
     .replace(/eyJ[A-Za-z0-9_-]{8,}/g, "eyJ***")
     // AWS AKID（AKIA/ASIA 前 4 + 16 位大写数字）与 ≥32 连续 hex（摘要/会话 id 类秘密）——前 4 后 2 指纹掩码
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, (m) => maskValue(m))
     .replace(/\b[0-9a-f]{32,}\b/gi, (m) => maskValue(m))
-    .replace(/(authorization\s*["'=:\s]*)(bearer\s+)?(\S+)/gi,
+    // `authorization` 后单量词 `["'=:\s]*`（`\s` 已含于字符类内，去掉冗余 `\s*` 保持语言完全等价且消除相邻重叠量词面）。
+    .replace(/(\bauthorization["'=:\s]*digest\b[^\r\n]*)/gi, (seg) =>
+      seg.replace(/\b(response\s*=\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;，。；&"']+)/gi, "$1***"))
+    .replace(/(authorization["'=:\s]*)(bearer\s+|basic\s+|digest\s+)?(\S+)/gi,
       (m, p, scheme, v) => p + (scheme ?? "") + maskValue(v))
-    .replace(/\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token)\s*["'=:\s]+(\S+)/gi,
-      (m, key, v) => `${key} ${maskValue(v)}`)
-    .replace(/([?&](?:token|key|secret|api[_-]?key|access[_-]?token|password)=)([^&\s"']+)/gi,
-      (m, p, v) => p + maskValue(v))
+    // 引号包裹的口令值先整串掩码（否则裸值 `(\S+)` 会把 `"abc def"` 拆成 `"abc` 留下 `def"` 后半明文），保留原键名与分隔符；
+    // 行内闭合引号优先、未闭合行尾兜底（对齐 auto-decide `quotedSensitiveValueEnd` 行界契约）；分支内不含 `\n`，失败也只扫本行一次，严格 O(n)。
+    .replace(/(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token)|(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[ _-]?keys?))(\s*[:=＝：]\s*|\s+)("(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])*'|["'][^\r\n]*)/gi,
+      (_m, key, sep, qv) => `${key}${sep}${qv[0]}***${qv[0]}`)
+    // 分隔符分解 `\s*(?:["'=：＝:]\s*)+|\s+` 与原 `\s*["'=:\s：＝]+` 语言及贪婪跨度完全等价（2 万随机样本 0 差异）：
+    // 含分隔符分支优先（避免 `password = secret` 先走 `\s+` 吞空格再把 `=` 当值漏掉 secret），循环内不以 `\s*` 开头消除嵌套空白回溯（80k 空格 <0.5ms）。
+    .replace(/\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token)(\s*(?:["'=：＝:]\s*)+|\s+)(\S+)/gi,
+      (m, key, sep, v) => {
+        // 冒号分隔的中文问句或跨行叙述题干保留原句；等号赋值与含凭据形态的值一律掩码（isNaturalLanguageProseValue 窄豁免）
+        if (!sep.includes("=") && isNaturalLanguageProseValue(v) && (/[?？]/.test(v) || sep.includes("\n"))) return m;
+        return `${key} ${maskValue(v)}`;
+      })
+    // 复合前缀键（client_secret/refresh_token/db_password 等）因 `\b` 在 `_` 后不成立而漏掩；要求显式 `:`/`=` 分隔符
+    // （避免空格分隔英文散文如 `tokens omega` 误掩），lookbehind 排除键内 `-`/`_` 中部起点，每段最长串只回溯一次 O(n)。
+    .replace(/(?<![A-Za-z0-9_-])((?:[A-Za-z0-9_-]*(?:passw(?:or)?ds?|pwds?|secrets?|tokens?)|(?:api|secret|private|access|signing|encryption|auth|session)[ _-]?keys?))(\s*[:=＝：]\s*["']?)(\S+)/gi,
+      (m, key, sep, v) => {
+        if (!sep.includes("=") && isNaturalLanguageProseValue(v) && (/[?？]/.test(v) || sep.includes("\n"))) return m;
+        return `${key} ${maskValue(v)}`;
+      })
+    // query/fragment 参数按 `?`/`&`/`#` 与空白/引号切段互不相交，段内再由 redactQueryParamSegments 按 `;`/`%3B` 分子段判敏感（严格 O(n)，无 `=` 或编码 `=` 或空值原样返回、长度不变）；
+    // 键侧支持任意嵌套下标、不动点循环解码（带预算与超限拒绝）与 `=`/`%3d`/`%253d` 等多层编码等号（覆盖 `token[a[b]]`、`%25252574oken`、`;signature=`、`%3Btoken=`、`#access_token=`、`token%253Dval`）。
+    .replace(/[?&#]([^\s"'&#]+)/g, (m, param) => `${m[0]}${redactQueryParamSegments(param, maskValue)}`)
     .replace(/\b(postgres(ql)?|mysql|redis|mongodb(\+srv)?|amqp):\/\/[^\s"']+/gi,
       (m, scheme) => `${scheme}://***`)
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "***@***");
+    // 负向后顾跳过前导字符集：避免长无 @ 字母/数字串（如长 token 前缀）每个起点都扫到串尾造成 O(n²) 回溯
+    .replace(/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "***@***");
 }
 
 // ── A1 lint 门禁：violations=[{sev,msg}]；sev reject → 管线不写 ──

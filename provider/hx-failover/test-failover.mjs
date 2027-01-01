@@ -251,6 +251,28 @@ console.log("PASS watchdog-fires         :", Boolean(wdError) && /chunkTimeout/.
   console.log("PASS watchdog-invalid-type-fallback :", Boolean(wdErr3a2) && /chunkTimeout 看门狗/.test(String(wdErr3a2?.message)) && el3a2 >= 150 && el3a2 < 2000);
 }
 
+// ── 回归 3a3：hex/指数/小数字符串不属于十进制整数字符串（0x10 不得变 16ms 误杀），回退旧键 chunkTimeout=200 ──
+{
+  const p3a3 = createHxFailover({
+    name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+    fetch: fakeFetch3, sseIdleTimeoutMs: "0x10", chunkTimeout: 200,
+    failover: { chain: { models: [] } },
+  });
+  let wdErr3a3 = null;
+  const t3a3_0 = Date.now();
+  const keep3a3 = setInterval(() => {}, 100);
+  try {
+    const { stream } = await p3a3.languageModel("sse-idle-hex-str-model").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+      includeRawChunks: false,
+    });
+    for await (const _ of stream) { /* 不应收到任何数据 */ }
+  } catch (e) { wdErr3a3 = e; }
+  clearInterval(keep3a3);
+  const el3a3 = Date.now() - t3a3_0;
+  console.log("PASS watchdog-hex-string-rejected :", Boolean(wdErr3a3) && /chunkTimeout 看门狗/.test(String(wdErr3a3?.message)) && el3a3 >= 150 && el3a3 < 2000);
+}
+
 // ── 回归 3b：看门狗防幽灵 timer（2026-10-01 「Tool execution aborted」专项 P0）──
 // 事故形态：流正常完成后 timer 未解除，一个 chunkTimeout 周期后对已终态的流
 // 补刀（事故链中表现为 watchBill 双触发/会话树被 180s 掐死）。修复后 timer 幂等
@@ -527,11 +549,36 @@ console.log("PASS fatal-logged           :", Boolean(fatalLine) && fatalLine.sta
 // 5e：扩展键剥除完整性（timeout/dual_review 不得流入 SDK settings —— createOpenAICompatible 只读已知键，
 // 但留在 settings 里易被误当 SDK 能力排查；SDK 源码实证 createOpenAICompatible 仅解构已知键）
 const p5e = createHxFailover({
-  name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub",
+  name: "hx", baseURL: "https://stub.local/v1", apiKey: "stub", fetch: fakeFetch5,
   timeout: 120000, dual_review: { positive: "x", negative: "y", aggregator: "z" },
+  auto_decide: { timeoutMs: 1000 }, sseIdleTimeoutMs: 180000, singleModel: "pin-model",
   reasoningEcho: true, failover: { chain: { models: [] } },
 });
 console.log("PASS strip-ext-keys         :", p5e !== null && typeof p5e.chatModel === "function");
+// 5e+（2026-12-31 查漏）：EXTENSION_KEYS 必须含 auto_decide 等扩展键，且 src 与构建产物 dist 同步
+// （防改 src 漏跑 build.mjs 导致部署态 dist 仍带旧 EXTENSION_KEYS 漂移），且 p5e 在携带这些扩展键时仍正常请求。
+const extKeysExpected = ["failover", "moa", "chunkTimeout", "sseIdleTimeoutMs", "reasoningEcho", "reasoningGate", "compactionEffort", "timeout", "dual_review", "auto_decide", "singleModel", "sseGuard"];
+const extractExtKeys = async (rel) => {
+  const code = await readFile(new URL(rel, import.meta.url), "utf8");
+  const m = code.match(/const EXTENSION_KEYS\s*=\s*(\[[^\]]*\])/);
+  return { keys: m ? JSON.parse(m[1]) : [], hasDeleteLoop: /for \(const k of EXTENSION_KEYS\) delete sdkOptions\[k\]/.test(code) };
+};
+const extSrc = await extractExtKeys("./src/index.js");
+const extDist = await extractExtKeys("./dist/index.js");
+console.log("PASS ext-keys-auto-decide-sync:", JSON.stringify(extSrc.keys) === JSON.stringify(extKeysExpected)
+  && JSON.stringify(extDist.keys) === JSON.stringify(extKeysExpected) && extSrc.hasDeleteLoop && extDist.hasDeleteLoop);
+let err5e = null;
+const beforeBodies5e = capturedBodies.length;
+try {
+  const { stream } = await p5e.languageModel("glm-5.3-flash").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    includeRawChunks: false,
+  });
+  for await (const _part of stream) { /* drain */ }
+} catch (e) { err5e = e; }
+const lastBody5e = capturedBodies[capturedBodies.length - 1] || {};
+console.log("PASS ext-keys-req-clean     :", err5e === null && capturedBodies.length === beforeBodies5e + 1
+  && !("auto_decide" in lastBody5e) && !("sseIdleTimeoutMs" in lastBody5e) && !("singleModel" in lastBody5e) && !("dual_review" in lastBody5e));
 
 // ── 回归 6：网关排队回执拦截（2026-09-24 queued-ack 专项）────────────────
 // 生产形态（07:05 实证 ses_f2dc6e20affe）：上游过载时返回 200 + JSON

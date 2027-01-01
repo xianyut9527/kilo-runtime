@@ -71,4 +71,4 @@
 ## 版本与边界
 - 配置校验以 VS Code 扩展内嵌 CLI 为准（`kilo.exe debug config`）；旧全局 npm kilo 的未知键告警不代表当前配置失效。
 - 不新建编排引擎、DAG 或阶段门禁；自动化必须可观测、可一键禁用。不得产生无意义文件或无控增长。
-- 门禁一键禁用（须在宿主进程环境设置，仅精确值 `1` 生效）：`KILO_QG_DISABLE=1` 临时停用 quality-gate 全部提醒/审查/诊断钩子（禁用期仍轻量记录编辑版本，恢复后禁用期代码改动照常待验/待审，防漏审），`KILO_PERMISSION_GUARD_DISABLE=1` 临时停用 permission-guard 钩子；删除变量并重启宿主即恢复，仅临时排障用，勿常态开启。
+- 门禁一键禁用（须在宿主进程环境设置，仅精确值 `1` 生效）：`KILO_QG_DISABLE=1` 临时停用 quality-gate 全部提醒/审查/诊断钩子（禁用期仍轻量记录编辑版本，恢复后禁用期代码改动照常待验/待审，防漏审），`KILO_PERMISSION_GUARD_DISABLE=1` 临时停用 permission-guard 钩子；删除变量并重启宿主即恢复，仅临时排障用，勿常态开启。question 自动裁决默认启用（`plugin/auto-decide.ts`，可选 `provider.openllamas.options.auto_decide.{model,fallbacks,effort}` 覆盖，缺省继承 dual_review 裁决席，hx-failover 已剥离该键），一键关闭 `KILO_AUTO_DECIDE_DISABLE=1`、预算 `KILO_AUTO_DECIDE_TIMEOUT_MS`（默认 45000ms，夹取 1000–120000ms）。

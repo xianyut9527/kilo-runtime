@@ -1004,6 +1004,427 @@ await (async () => {
       p11.includes("keep=KEEPME123") &&
       p12.includes("keep=KEEPME123");
   });
+
+  // 2026-12-31 B 路复审（亲核后修复项）回归：
+  await ta("ReDoS 防线：长字母串+token 赋值 / 长 token 赋值+冒号星号 组合不再二次回溯，且凭据仍脱敏", () => {
+    const s1 = "a".repeat(60000) + "token=REDOSSECRET987654";
+    const s2 = "a".repeat(60000) + "http://user:pass@host.invalid";
+    const t0 = performance.now();
+    const p1 = bdp2(questions.slice(0, 1), s1);
+    const t1 = performance.now();
+    const p2 = bdp2(questions.slice(0, 1), s2);
+    const t2 = performance.now();
+    return (t1 - t0) < 1500 && (t2 - t1) < 1500 &&
+      !p1.includes("REDOSSECRET987654") && !p2.includes("user:pass@");
+  });
+
+  await ta("过度脱敏防线：口令/cookie 中文问句与跨行问句不吞题干，跨行口令值仍掩码且保后续行", () => {
+    const p1 = bdp2(questions.slice(0, 1), "password：是否允许临时放宽权限？");
+    const p2 = bdp2(questions.slice(0, 1), "password: 是否允许临时放宽权限？");
+    const p3 = bdp2(questions.slice(0, 1), "cookie：是否接受全部 Cookie？");
+    const p4 = bdp2(questions.slice(0, 1), "password:\n请确认是否删除生产数据");
+    const p5 = bdp2(questions.slice(0, 1), "password:\nSPLITSECRET999888\nkeep line");
+    return p1.includes("是否允许临时放宽权限") && p2.includes("是否允许临时放宽权限") &&
+      p3.includes("是否接受全部") && p4.includes("请确认是否删除生产数据") && !p4.includes("***") &&
+      !p5.includes("SPLITSECRET999888") && p5.includes("keep line");
+  });
+
+  await ta("层3 dual_review 必修①②回归：裸字段与 Cookie 题干豁免不被凭据+问号/汉字伪装绕过", () => {
+    const cases = [
+      { s: "password: sk-abc123？", leaks: ["sk-abc123"] },
+      { s: "password: hunter2secure?", leaks: ["hunter2secure"] },
+      { s: "password=是否允许临时放宽权限？", leaks: ["是否允许临时放宽权限"] },
+      { s: "Cookie: 中文sk-live-abcdefghijklmnop", leaks: ["live-abcdefghijklmnop"] },
+      { s: "Cookie: 中文会话abcdef1234567890abcdef", leaks: ["abcdef1234567890abcdef"] },
+      { s: "Cookie: 会话秘密值？12345678", leaks: ["12345678"] },
+      { s: "cookie: 中文口令abcde12345", leaks: ["abcde12345"] },
+      { s: "password: 中文密码", leaks: ["中文密码"] },
+      { s: "password:\n这是中文密码correcthorse？", leaks: ["correcthorse"] },
+      { s: "token: 请速记我的密码huntersecret好吗？", leaks: ["huntersecret"] },
+      { s: "password: 请速记我的密码my-secret-pass？", leaks: ["my-secret-pass"] },
+      { s: "Cookie: 这是中文密码correcthorse", leaks: ["correcthorse"] },
+      { s: "Cookie: 这是中文密码 huntersecret？", leaks: ["huntersecret"] },
+      { s: "Cookie: 请确认密码是 secret？", leaks: ["secret"] },
+    ];
+    return cases.every(({ s, leaks }) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return leaks.every((x) => !p.includes(x)) && p.includes("***");
+    }) &&
+      bdp2(questions.slice(0, 1), "password：是否允许临时放宽权限？").includes("是否允许临时放宽权限") &&
+      bdp2(questions.slice(0, 1), "cookie：是否接受全部 Cookie？").includes("是否接受全部") &&
+      bdp2(questions.slice(0, 1), "password:\n请确认是否删除生产数据").includes("请确认是否删除生产数据");
+  });
+
+  await ta("多层转义 JSON（2–6 层且值内含嵌套引号）密码值不泄漏、外层 keep 字段完整保留", () => {
+    let cur = JSON.stringify({ password: 'say "hi" NESTEDPASS123456' });
+    for (let levels = 1; levels <= 6; levels++) {
+      if (levels >= 2) {
+        const p = bdp2(questions.slice(0, 1), `{"outer":${cur},"keep":"KEEPXYZ999"}`);
+        if (p.includes("NESTEDPASS123456") || !p.includes("KEEPXYZ999") || !p.includes("password")) return false;
+      }
+      cur = JSON.stringify({ inner: cur });
+    }
+    return true;
+  });
+
+  await ta("全角/等号变体/空格键名/\\uXXXX 转义键名的敏感键均脱敏并保留同对象 KEEP", () => {
+    const samples = [
+      { s: '{"ｐａｓｓｗｏｒｄ":"FWPASSSECRET123","keep":"KEEP1"}', leak: "FWPASSSECRET123" },
+      { s: "password＝FWEQSECRET123 keep=KEEPLINE", leak: "FWEQSECRET123" },
+      { s: "密码＝CNFWSECRET123 keep=KEEPLINE", leak: "CNFWSECRET123" },
+      { s: '{"api key":"APIKEYSPSECRET123","keep":"KEEP2"}', leak: "APIKEYSPSECRET123" },
+      { s: '{"pass\\u0077ord":"UNICODEESCSECRET123","keep":"KEEP3"}', leak: "UNICODEESCSECRET123" },
+    ];
+    return samples.every(({ s, leak }) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return !p.includes(leak) && p.includes("KEEP") && p.includes("***");
+    });
+  });
+
+  await ta("Proxy-Authorization（JSON/裸写/任意 scheme）与 5 段 JWE、截断/小写 PEM、Bearer 特殊字符、数组 query 键全掩", () => {
+    const cases = [
+      { s: '{"Proxy-Authorization":"Basic PROXYBASICSECRET123","keep":"KP1"}', leaks: ["PROXYBASICSECRET123"], keep: "KP1" },
+      { s: "Proxy-Authorization: Digest PROXYDIGESTSECRET123 keep=KP2", leaks: ["PROXYDIGESTSECRET123", "DIGESTSECRET"], keep: "KP2" },
+      { s: 'jwt eyJhbGciOiJIUzI1NiJ9.CIPHERTEXTSECRET123.TAGSECRET456 end', leaks: ["CIPHERTEXTSECRET123", "TAGSECRET456"], keep: "end" },
+      { s: '-----BEGIN RSA PRIVATE KEY-----\nMIIETRUNCATEDKEYBODY123456\nkeep line', leaks: ["MIIETRUNCATEDKEYBODY123456"], keep: "keep line" },
+      { s: '-----BEGIN PRIVATE KEY-----\nMIILEMIRRORKEYBODY987654\n-----END PRIVATE KEY-----', leaks: ["MIILEMIRRORKEYBODY987654"], keep: "***" },
+      { s: 'bearer abcdef!ghijklmnop keep=KP3', leaks: ["abcdef", "!ghijklmnop"], keep: "keep=KP3" },
+      { s: '?token[]=ARRONESECRET123&keep=KP4', leaks: ["ARRONESECRET123"], keep: "keep=KP4" },
+      { s: '?token[0]=ARRZEROSECRET123&keep=KP5', leaks: ["ARRZEROSECRET123"], keep: "keep=KP5" },
+      { s: '?token%5B%5D=ARRENCSECRET123&keep=KP6', leaks: ["ARRENCSECRET123"], keep: "keep=KP6" },
+    ];
+    return cases.every(({ s, leaks, keep }) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return leaks.every((x) => !p.includes(x)) && p.includes(keep) && p.includes("***");
+    });
+  });
+
+  await ta("转义 JSON 容器值/字面\\n与\\uXXXX 间隔/\\uXXXX 键名与 Digest response 外发全掩且保 keep", () => {
+    const BS = "\\";
+    const cases = [
+      { s: `{${BS}"token${BS}":[${BS}"nestedsecret123${BS}"],${BS}"keep${BS}":${BS}"KEEPA1${BS}"}`, leaks: ["nestedsecret123"], keep: "KEEPA1" },
+      { s: `{${BS}"token${BS}":{${BS}"a${BS}":${BS}"nestobjsec456${BS}"},${BS}"keep${BS}":${BS}"KEEPB2${BS}"}`, leaks: ["nestobjsec456"], keep: "KEEPB2" },
+      { s: `{${BS}"password${BS}":${BS}n${BS}"litescnl123${BS}"}`, leaks: ["litescnl123"], keep: "password" },
+      { s: `{${BS}"password${BS}":${BS}u000a${BS}"unicodeesc789${BS}"}`, leaks: ["unicodeesc789"], keep: "password" },
+      { s: `{${BS}"pass${BS}u0077ord${BS}":${BS}"deepu0077sec789${BS}",${BS}"keep${BS}":${BS}"KEEPC3${BS}"}`, leaks: ["deepu0077sec789"], keep: "KEEPC3" },
+      { s: `{${BS}"token${BS}":[${BS}"a]bsecret777${BS}",{"k":${BS}"objsec888${BS}"}],${BS}"keep${BS}":${BS}"KEEPD4${BS}"}`, leaks: ["a]bsecret777", "objsec888"], keep: "KEEPD4" },
+      { s: 'Authorization: Digest username="admin", nonce="abc", response="deadbeefcafe1234"', leaks: ["deadbeefcafe1234"], keep: "***" },
+      { s: 'Proxy-Authorization: Digest PROXYDIGESTSECRET999 keep=KP2', leaks: ["PROXYDIGESTSECRET999", "DIGESTSECRET"], keep: "KP2" },
+    ];
+    return cases.every(({ s, leaks, keep }) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return leaks.every((x) => !p.includes(x)) && p.includes(keep) && p.includes("***");
+    });
+  });
+
+  await ta("转义 JSON 脱敏对抗性长输入线性复杂度 <1500ms 且末尾 token 仍全掩", () => {
+    const BS = "\\";
+    const samples = [
+      `${BS}"password${BS}:` + `${BS}n`.repeat(20000) + `{"token":"REDOSTOKEN999888"}`,
+      "{" + `${BS}"token${BS}":[` + "\\".repeat(80000) + `]}` + ` token=REDOSTOKEN999888`,
+      `{"` + "k".repeat(78) + `"}` + `${BS}"password${BS}":${BS}n${BS}"TRAILSESCSECRET777${BS}"`,
+    ];
+    const t0 = performance.now();
+    const outs = samples.map((s) => bdp2(questions.slice(0, 1), s));
+    const ms = performance.now() - t0;
+    return ms < 1500 && !outs[0].includes("REDOSTOKEN999888") && !outs[1].includes("REDOSTOKEN999888") && !outs[2].includes("TRAILSESCSECRET777");
+  });
+
+  await ta("转义 JSON 畸形/未闭合敏感容器与普通容器括号失配 fail-closed（均掩至当前 context 文本尾）且不触及待决问题", () => {
+    const BS = "\\";
+    const cases = [
+      { s: `{${BS}"token${BS}":[}${BS}"MISMATCHSECRET111${BS}"]\n{${BS}"keep${BS}":${BS}"KEEPM1${BS}"}`, leak: "MISMATCHSECRET111" },
+      // EOF 未闭合容器、内串破损、括号失配均 fail-closed 至当前 context 文本尾（上下文内相邻文本一并掩除，外层【待决问题】与选项完整）
+      { s: `{${BS}"token${BS}":[${BS}"unclosedsecret456${BS}"\n{${BS}"keep${BS}":${BS}"KEEPO2${BS}"}`, leak: "unclosedsecret456" },
+      { s: `{${BS}"token${BS}":[${BS}"unclosedqsec789\n{${BS}"keep${BS}":${BS}"KEEPO3${BS}"}`, leak: "unclosedqsec789" },
+      { s: `${BS}"token${BS}":[}\nRAW_ESC_MISMATCH_901`, leak: "RAW_ESC_MISMATCH_901" },
+      { s: `{"token":[}\nRAW_PLAIN_MISMATCH_903`, leak: "RAW_PLAIN_MISMATCH_903" },
+      { s: `{"token":[} PLAIN_INLINE_904\nKEEP_AFTER2`, leak: "PLAIN_INLINE_904" },
+    ];
+    const closed = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":[${BS}"NORMALVAL${BS}"]}\n{${BS}"keep${BS}":${BS}"KEEPCLOSED${BS}"}`);
+    return closed.includes("KEEPCLOSED") && !closed.includes("NORMALVAL") &&
+      cases.every(({ s, leak }) => {
+        const p = bdp2(questions.slice(0, 1), s);
+        return !p.includes(leak) && p.includes("***") && p.includes("【待决问题】") && p.includes("可选标签：");
+      });
+  });
+
+  await ta("跨行转义容器失配/内串未闭合均 fail-closed 掩至文本尾（不漏跨行秘密、待决问题完整）", () => {
+    const BS = "\\";
+    const cases = [
+      { s: `{${BS}"token${BS}":[\n${BS}"CROSSMISSECRET888111${BS}"\n}\n${BS}"keep${BS}":${BS}"KEEPCROSS1${BS}"`, leaks: ["CROSSMISSECRET888111", "KEEPCROSS1"] },
+      { s: `{${BS}"token${BS}":[\n${BS}"CROSSMISSECRET888222${BS}"\n}\nkeep=KEEPTAIL2`, leaks: ["CROSSMISSECRET888222", "KEEPTAIL2"] },
+      // 内串 `unclosed ] fake ]` 本行未闭合：fail-closed 掩至当前 context 文本尾，INNERUNCL999222 必掩除（context 内后续文本一并掩除、待决问题不受影响）
+      { s: `{${BS}"token${BS}":[${BS}"unclosed ] fake ]\n${BS}"INNERUNCL999222${BS}"\n]\nkeep=KEEPINN3`, leaks: ["INNERUNCL999222"] },
+      // 同深度 3 个反斜杠（b3）转义 JSON 跨行失配同样不漏
+      (() => {
+        const b3 = "\\".repeat(3);
+        const s = `{${b3}"token${b3}":[\n${b3}"DEEPXLEAK555666${b3}"\n}\n${b3}"keep${b3}":${b3}"KEEPDEEP1${b3}"}`;
+        return { s, leaks: ["DEEPXLEAK555666", "KEEPDEEP1"] };
+      })(),
+    ];
+    return cases.every(({ s, leaks }) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return leaks.every((x) => !p.includes(x)) && p.includes("【待决问题】") && p.includes("可选标签：");
+    });
+  });
+
+  await ta("内串跨行破损后含假闭括号 } 的行不再触发裸结构失配泄漏（第 6 轮必修①精确向量，token/api_key 及深度 b3）", () => {
+    const BS = "\\";
+    const b3 = "\\".repeat(3);
+    const cases = [
+      // 审查原串键名 t 非敏感键（SENSITIVE_KEY_SRC 不含单字母 t）；此处用真实敏感键 token/api_key/secret 验证同一畸形结构
+      `{${BS}"token${BS}":[${BS}"unc\nart } x\n${BS}"LEAKME9"${BS}]`,
+      `{${BS}"token${BS}":[${BS}"unc\nart } x\n${BS}"LEAKME9REAL\n]\nTRAILKEYLEAK`,
+      `{${BS}"api_key${BS}":[\n${BS}"broken\n} } }\nmore\n${BS}"LEAKME10SECRET${BS}"`,
+      `{${b3}"secret${b3}":[${b3}"unc3\nfoo ] bar } baz\n${b3}"LEAKDEEP9VAL"`,
+      `{${BS}"token${BS}":[${BS}"unc\n   \n\t\n${BS}"AFTERBLANKSECRET42"`,
+    ];
+    const leaks = ["LEAKME9", "TRAILKEYLEAK", "LEAKME10SECRET", "LEAKDEEP9VAL", "AFTERBLANKSECRET42"];
+    return cases.every((s) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return leaks.every((x) => !p.includes(x)) && p.includes("【待决问题】") && p.includes("Q1");
+    });
+  });
+
+  await ta("外发 query 嵌套下标/编码键名/%3d 全掩为 *** 且保留 &keep；相关风暴严格线性 <1500ms", () => {
+    const qs = [
+      ["?token[a[b]]=zzADQVAL111&keep=ADK1", "zzADQVAL111", "keep=ADK1"],
+      ["?token%5Ba%5Bb%5D=zzADQVAL222&keep=ADK2", "zzADQVAL222", "keep=ADK2"],
+      ["?%74oken=zzADQVAL333&keep=ADK3", "zzADQVAL333", "keep=ADK3"],
+      ["GET /cb?client_secret%5Bx%5D%3dzzADQVAL444&keep=ADK4", "zzADQVAL444", "keep=ADK4"],
+    ];
+    const allMasked = qs.every(([s, sec, keep]) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return !p.includes(sec) && p.includes("***") && p.includes(keep);
+    });
+    const BS = "\\";
+    const t0 = performance.now();
+    const p1 = bdp2(questions.slice(0, 1), "?token[a".repeat(30000));
+    const p2 = bdp2(questions.slice(0, 1), "?token%3".repeat(30000));
+    const p3 = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":[\n` + "a]".repeat(100000) + "\n}");
+    const ms = performance.now() - t0;
+    return allMasked && ms < 1500 && p1.length > 0 && p2.length > 0 && p3.length > 0;
+  });
+
+  await ta("外发 query 分号子段（;signature=/?x=1;token=）与双重/三重编码键名（%2574oken、token%255B）全掩并保留非敏感段", () => {
+    const onceK = "token".replace(/^t/, "%74");
+    const twiceK = encodeURIComponent(onceK);
+    const thriceK = encodeURIComponent(twiceK);
+    const qs = [
+      ["?x=1;token=zzSEMIAD111&keep=KS1", "zzSEMIAD111", "x=1"],
+      ["?x=1;signature=zzSEMIAD222;z=3&keep=KS2", "zzSEMIAD222", "z=3"],
+      ["?x=1;client_secret%3dzzSEMIAD333;other=1", "zzSEMIAD333", "other=1"],
+      ["?x=1;token%5Ba%5D=zzSEMIAD444&keep=KS4", "zzSEMIAD444", "keep=KS4"],
+      [`?${twiceK}=zzDBLAD555&keep=KD5`, "zzDBLAD555", "keep=KD5"],
+      [`?${thriceK}=zzTRLAD666&keep=KT6`, "zzTRLAD666", "keep=KT6"],
+      ["?token%255Ba%255D=zzDBLBRA777&keep=KB7", "zzDBLBRA777", "keep=KB7"],
+      ["?api.key=zzAPIKEY888&keep=KA8", "zzAPIKEY888", "keep=KA8"],
+    ];
+    const allMasked = qs.every(([s, sec, keep]) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return !p.includes(sec) && p.includes("***") && p.includes(keep);
+    });
+    // 非敏感分号子段原样保留；分号多段与多层 %25 编码风暴严格线性（解码 ≤3 次硬上限）
+    const nonSens = bdp2(questions.slice(0, 1), "URL https://example.com/cb?a=1;b=2;monkey=3");
+    const nonSensOk = nonSens.includes("?a=1;b=2;monkey=3");
+    const t0 = performance.now();
+    const stormSemi = bdp2(questions.slice(0, 1), "https://example.com/cb?x=1;" + "a=b;".repeat(30000) + "signature=zzSTORMSEMI999");
+    const stormEnc = bdp2(questions.slice(0, 1), "https://example.com/cb?" + "%25".repeat(30000) + "token=zzSTORMENC999");
+    const ms = performance.now() - t0;
+    return allMasked && nonSensOk && !stormSemi.includes("zzSTORMSEMI999") && ms < 1500;
+  });
+
+  await ta("外发 query 编码分号 %3B/%3b、`#` fragment 参数与 4/8 重编码键同源全掩（第 7 轮必修②③）", () => {
+    let deepK = "%74oken";
+    for (let i = 0; i < 7; i++) deepK = encodeURIComponent(deepK);
+    const qs = [
+      "?x=1%3Btoken=zzOUTSEMI001&keep=OE1",
+      "?x=1%3bclient_secret=zzOUTSEMI002",
+      "?x=1%3Bsignature=zzOUTSEMI003",
+      "?x=1#token=zzOUTFRAG001",
+      "?x=1#signature=zzOUTFRAG002",
+      "?x=1#access_token=zzOUTFRAG003",
+      "?%25252574oken=zzOUTENC4X001",
+      `?${deepK}=zzOUTENC8X001`,
+      `?token%255Bx%255D=zzOUTDBLBRACKET01`,
+    ];
+    const allMasked = qs.every((s) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return p.includes("***");
+    }) && qs.every((s, idx) => {
+      const leaks = ["zzOUTSEMI001", "zzOUTSEMI002", "zzOUTSEMI003", "zzOUTFRAG001", "zzOUTFRAG002", "zzOUTFRAG003", "zzOUTENC4X001", "zzOUTENC8X001", "zzOUTDBLBRACKET01"];
+      return !bdp2(questions.slice(0, 1), s).includes(leaks[idx]);
+    });
+    return allMasked &&
+      bdp2(questions.slice(0, 1), "https://example.com/page?x=1#section-1").includes("#section-1") &&
+      bdp2(questions.slice(0, 1), "https://example.com/page?x=1%3By=2").includes("x=1%3By=2");
+  });
+
+  await ta("外发 query 多层编码等号（%253D/%253d/%25253D）与编码键组合全掩为 ***（非敏感编码键值保留）", () => {
+    const qs = [
+      ["?token%253DzzOUTENQ001&keep=EQK1", "zzOUTENQ001"],
+      ["?token%253dzzOUTENQ002&keep=EQK2", "zzOUTENQ002"],
+      ["?signature%253DzzOUTENQ003&keep=EQK3", "zzOUTENQ003"],
+      ["?token%25253DzzOUTENQ004&keep=EQK4", "zzOUTENQ004"],
+      ["?%2574oken%253DzzOUTENQ005&keep=EQK5", "zzOUTENQ005"],
+      ["?x=1%3Btoken%253DzzOUTENQ006&keep=EQK6", "zzOUTENQ006"],
+      ["?x=1#token[a]%253DzzOUTENQ007", "zzOUTENQ007"],
+    ];
+    return qs.every(([s, sec]) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return !p.includes(sec) && p.includes("***") && p.includes("【待决问题】");
+    }) && bdp2(questions.slice(0, 1), "?keep%253DVAL888").includes("keep%253DVAL888");
+  });
+
+  await ta("转义容器内原文裸引号串不干扰配平：未闭合裸串/残片掩至文本尾、正常闭合保留尾部且单行风暴线性 <1500ms", () => {
+    const BS = "\\";
+    const cases = [
+      { s: `{${BS}"token${BS}":{"x":"a} TAIL_LEAK_905`, leak: "TAIL_LEAK_905" },
+      { s: `{${BS}"token${BS}":["a] TAIL_LEAK_906`, leak: "TAIL_LEAK_906" },
+      { s: `{${BS}"token${BS}":["x]",[}${BS}"AFTER_MM_910`, leak: "AFTER_MM_910" },
+      { s: `{${BS}"token${BS}":["a${BS}${BS}"unclosed_even`, leak: "unclosed_even" },
+      { s: `{${BS}${BS}${BS}"token${BS}${BS}${BS}":["x}y TAIL_LEAK_911`, leak: "TAIL_LEAK_911" },
+    ];
+    const leaksOk = cases.every(({ s, leak }) => {
+      const p = bdp2(questions.slice(0, 1), s);
+      return !p.includes(leak) && p.includes("***") && p.includes("【待决问题】") && p.includes("可选标签：");
+    });
+    const mixedKeep = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":{"k":"a}b]c"} KEEP_MIXED_OK`);
+    const evenKeep = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":["a${BS}${BS}"]} KEEP_EVEN_OK`);
+    const stormInput = `{${BS}"token${BS}":[` + `"ab",`.repeat(50000) + `"LASTPLAINSEC999"]}`;
+    bdp2(questions.slice(0, 1), stormInput); // 预热 JIT
+    const t0 = performance.now();
+    const storm = bdp2(questions.slice(0, 1), stormInput);
+    const ms = performance.now() - t0;
+    return leaksOk && !mixedKeep.includes("a}b]c") && mixedKeep.includes("KEEP_MIXED_OK") &&
+      !evenKeep.includes(`a${BS}`) && evenKeep.includes("KEEP_EVEN_OK") &&
+      !storm.includes("LASTPLAINSEC999") && ms < 1500;
+  });
+
+  await ta("单行海量短转义字符串（容器内 4 万、无换行闭合容器 2/8 万、顶层 2 万键值）严格线性 <1500ms（第 7 轮 O(n²) 建议回归）", () => {
+    const BS = "\\";
+    const innerStorm = `{${BS}"token${BS}":[` + `${BS}"a${BS}",`.repeat(40000) + `${BS}"LASTARRSEC001${BS}"]}`;
+    const unclosedLineStorm = `{${BS}"token${BS}":[` + `${BS}"a${BS}",`.repeat(40000) + `${BS}"BROKENLINESEC002\nnext`;
+    const fieldsStorm = `{` + `${BS}"password${BS}":${BS}"a${BS}",`.repeat(20000) + `${BS}"password${BS}":${BS}"LASTFIELDSEC003${BS}"}`;
+    const noNlUnit = `${BS}"token${BS}":[1],`;
+    const ctx20 = noNlUnit.repeat(20000);
+    const ctx80 = noNlUnit.repeat(80000);
+    // 预热后交叉计时，消除首次 JIT 偏差；无换行纯 [1] 容器不触发 lineEnd 计算，4 倍 N 耗时比须接近线性（<8，旧二次为 ~16）
+    bdp2(questions.slice(0, 1), noNlUnit.repeat(1000));
+    const t0 = performance.now();
+    const p1 = bdp2(questions.slice(0, 1), innerStorm);
+    const p2 = bdp2(questions.slice(0, 1), unclosedLineStorm);
+    const p3 = bdp2(questions.slice(0, 1), fieldsStorm);
+    const ms = performance.now() - t0;
+    const ta0 = performance.now();
+    const q20 = bdp2(questions.slice(0, 1), ctx20);
+    const t20 = performance.now() - ta0;
+    const tb0 = performance.now();
+    const q80 = bdp2(questions.slice(0, 1), ctx80);
+    const t80 = performance.now() - tb0;
+    return ms < 1500 && !p1.includes("LASTARRSEC001") && !p2.includes("BROKENLINESEC002") &&
+      !p3.includes("LASTFIELDSEC003") && p1.includes("【待决问题】") && p3.includes("【待决问题】") &&
+      t80 < 1500 && t80 / Math.max(1, t20) < 8 && q20.includes("【待决问题】") && q80.includes("【待决问题】");
+  });
+
+  await ta("Authorization/Digest 长空白无分隔符与超大空白分隔输入线性复杂度 <1500ms（无 8 万空格 O(n²) 回溯）", () => {
+    const samples = [
+      "Authorization " + " ".repeat(80000) + "x",
+      "Authorization:" + " ".repeat(80000) + "x",
+      'Proxy-Authorization " ' + " ".repeat(80000) + " Digest x",
+      "Authorization: Digest " + " ".repeat(80000) + 'response="DIGESTLONGWSSECRET999"',
+    ];
+    const t0 = performance.now();
+    const outs = samples.map((s) => bdp2(questions.slice(0, 1), s));
+    const ms = performance.now() - t0;
+    return ms < 1500 && !outs[3].includes("DIGESTLONGWSSECRET999") && outs.every((p) => p.includes("【待决问题】"));
+  });
+
+  await ta("转义 JSON 超长前缀敏感键（>80 字符）不漏掩且超长反斜杠串/多引号交错线性复杂度 <1500ms", () => {
+    const BS = "\\";
+    const k1 = "a".repeat(150) + "token";
+    const k2 = "q".repeat(400) + "secret";
+    const masked1 = bdp2(questions.slice(0, 1), `{${BS}"${k1}${BS}":${BS}"LONGKEYSECRET0001${BS}"}`);
+    const masked2 = bdp2(questions.slice(0, 1), `{${BS}"${k2}${BS}":${BS}"LONGKEYSECRET0002${BS}"}`);
+    const t0 = performance.now();
+    bdp2(questions.slice(0, 1), "\\".repeat(80000) + "x");
+    bdp2(questions.slice(0, 1), ("\\".repeat(200) + '"' + "u").repeat(2000));
+    const ms = performance.now() - t0;
+    return ms < 1500 && !masked1.includes("LONGKEYSECRET0001") && !masked2.includes("LONGKEYSECRET0002");
+  });
+
+  await ta("转义 JSON 本行未闭合值 fail-closed：顶层串止行尾保下一行 keep；容器破损/EOF 未闭合掩至文本尾且待决问题完整", () => {
+    const BS = "\\";
+    const topUnclosed = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":${BS}"unclosedline1sec111\n{${BS}"keep${BS}":${BS}"KEEPSAFE222${BS}"}`);
+    const cBroken = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":[${BS}"ok${BS}",${BS}"unclosedline2sec333\n{${BS}"keep${BS}":${BS}"KEEPSAFE444${BS}"}`);
+    // 第 7 轮必修①精确向量（容器 `[\nRAW_SECRET` 跨行 EOF 未闭合，含无引号裸文本与后续行引号秘密）
+    const eofArr = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":[\nRAW_SECRET_PLAIN_901\nmore`);
+    const eofObj = bdp2(questions.slice(0, 1), `{${BS}"token${BS}":{\n"token":${BS}"NESTED_OBJ_SECRET902"`);
+    return !topUnclosed.includes("unclosedline1sec111") && topUnclosed.includes("KEEPSAFE222") &&
+      !cBroken.includes("unclosedline2sec333") &&
+      !eofArr.includes("RAW_SECRET_PLAIN_901") && !eofObj.includes("NESTED_OBJ_SECRET902") &&
+      [topUnclosed, cBroken, eofArr, eofObj].every((p) => p.includes("【待决问题】") && p.includes("可选标签："));
+  });
+
+  await ta("转义 JSON 深层嵌套 runLen=1/3/7 与 \\u0074 键精确掩码且保同层 keep，Unicode/反斜杠/反向引用组合压力 <1500ms", () => {
+    const BS = "\\";
+    for (const level of [1, 2, 3]) {
+      let s = `{"token":"DEEPSECRET_LVL${level}","keep":"KEEPVAL_${level}"}`;
+      for (let i = 0; i < level; i++) s = JSON.stringify(s);
+      const p = bdp2(questions.slice(0, 1), s);
+      if (p.includes("DEEPSECRET_LVL") || !p.includes("KEEPVAL_" + level) || !p.includes("***")) return false;
+    }
+    const uKey = "\\u0074oken";
+    if (bdp2(questions.slice(0, 1), `{${BS}"${uKey}${BS}":${BS}"UNISECVAL999${BS}"}`).includes("UNISECVAL999")) return false;
+    const chunk = `${BS}"token${"\\".repeat(300)}u0041${BS}"` + ":" + `${BS}"val` + "\\u0041".repeat(50);
+    const big = (chunk + "X").repeat(300) + " " + `${BS}"${"\\u0074".repeat(20)}${BS}":"no_close${"\\".repeat(5000)}`;
+    const t0 = performance.now();
+    bdp2(questions.slice(0, 1), big);
+    return performance.now() - t0 < 1500;
+  });
+
+  await ta("裁决缓存键为 SHA-256 摘要（Map 键不含原始问题/label 凭据且同题仍命中缓存）", async () => {
+    const labelSecret = "MAPKEYSECRET987654";
+    const argsS = { questions: [{ question: "使用 password=" + labelSecret + " 的方案是否执行？", header: "方案", options: [{ label: "A", description: "推荐" }, { label: "B" }] }] };
+    let calls = 0;
+    const pl = await mod.AutoDecide({}, { judge: async () => { calls++; return '{"decisions":[{"selected":["A"],"reason":"ok"}]}'; } });
+    const setKeys = [];
+    const origSet = Map.prototype.set;
+    Map.prototype.set = function (k, v) {
+      if (typeof k === "string") setKeys.push(k);
+      return origSet.call(this, k, v);
+    };
+    try {
+      await hookErr(pl["tool.execute.before"], "question", argsS, "ses-ckey-hash");
+      await hookErr(pl["tool.execute.before"], "question", argsS, "ses-ckey-hash");
+    } finally {
+      Map.prototype.set = origSet;
+    }
+    return calls === 1 &&
+      setKeys.some((k) => /^[0-9a-f]{64}$/.test(k)) &&
+      setKeys.every((k) => !k.includes(labelSecret));
+  });
+
+  await ta("\\u 转义普通 JSON 敏感键超 80 单元长前缀不漏掩：80/81 单元边界、超长键掩码、非敏感长 \\u 键保留且线性 <1500ms", () => {
+    const secret = "UNILONGPREFIX_SECRET_777";
+    // key = "z"*n + "\\u0074oken"：正则单元数 = n + 5（\\u0074 为 1 单元 + oken 4 单元），n=75 恰为 80 单元、n=76 为 81 单元
+    for (const rawPrefixLen of [0, 70, 74, 75, 76, 80, 120]) {
+      const key = `${"z".repeat(rawPrefixLen)}\\u0074oken`;
+      const p = bdp2(questions.slice(0, 1), `{"${key}":"${secret}","keep":"KEEP_OK_${rawPrefixLen}"}`);
+      if (p.includes(secret) || !p.includes("KEEP_OK_" + rawPrefixLen)) return false;
+    }
+    // 全 \\u 转义的非敏感长键（解码 z*120 + end）与超长前缀非敏感键不误伤
+    const benign1 = bdp2(questions.slice(0, 1), `{"${"\\u007a".repeat(100)}\\u0065nd":"BENIGN_VALUE_888"}`);
+    const benign2 = bdp2(questions.slice(0, 1), `{"${"z".repeat(150)}\\u0065nd":"BENIGN_VALUE_889"}`);
+    if (!benign1.includes("BENIGN_VALUE_888") || !benign2.includes("BENIGN_VALUE_889")) return false;
+    const t0 = performance.now();
+    const hugeOut = bdp2(questions.slice(0, 1), `{"${"q".repeat(50000)}\\u0070assword":"HUGE_SECRET_999","keep":"KEEP_HUGE"}`);
+    // 50k 个 \\u 转义单元拼长非敏感键 + 海量引号/空格无冒号对抗输入
+    bdp2(questions.slice(0, 1), `{"${"\\u007a".repeat(30000)}":"KEEP_U_STORM","x":${'"a '.repeat(20000)}}`);
+    const ms = performance.now() - t0;
+    return ms < 1500 && !hugeOut.includes("HUGE_SECRET_999") && hugeOut.includes("KEEP_HUGE");
+  });
 }
 
 console.log(`\n${fail === 0 ? "✅" : "❌"} auto-decide 回归：${pass} 通过 / ${fail} 失败`);

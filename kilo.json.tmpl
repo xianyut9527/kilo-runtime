@@ -797,7 +797,7 @@
         "baseURL": "https://openllamas.com/v1",
         // 仅限 moa/dual_review 总时长与主链路 fetch 头超时；主链路流空闲由 sseIdleTimeoutMs 看门狗控制。
         "timeout": 300000,
-        // 流式空闲看门狗，也用作 moa/dual_review 的首字节/空闲超时。
+        // 流式空闲看门狗（覆盖响应头等待与 chunk 间空闲），也用作 moa/dual_review 与插件 hx-client ask 的首字节/空闲超时。
         // 禁改回 chunkTimeout：宿主 WLe.timeout 会把它映射成 streamText timeout.chunkMs，
         // 该定时器在工具执行期不解除，会把超过时长的 bash 等工具掐成假「User aborted」（2026-12-31 实弹实证）。
         "sseIdleTimeoutMs": 180000,
@@ -865,6 +865,11 @@
           "boundary_timeout_ms": 120000,
           "boundary_grace_ms": 15000,
         },
+        // auto_decide（可选，覆盖 question 自动裁决席参数；缺省继承 dual_review.aggregator / aggregator_fallbacks /
+        // aggregator_effort；hx-failover 已将该扩展键列入 EXTENSION_KEYS 剥离，不透传给上游模型）：
+        // 形如 { "model": "kimi-k3.1-pro", "fallbacks": ["minimax-m3.1-flash"], "effort": "low" }。
+        // 环境开关：KILO_AUTO_DECIDE_DISABLE=1 临时关闭 question 自动裁决（默认启用）；
+        // KILO_AUTO_DECIDE_TIMEOUT_MS 调整单次裁决预算毫秒数（默认 45000，夹取范围 1000–120000）。
       },
       // variants 必须显式声明，否则选择器没有思考强度选项；
       // key=reasoningEffort 会映射为请求体 reasoning_effort。
